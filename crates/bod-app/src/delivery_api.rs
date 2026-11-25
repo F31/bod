@@ -82,6 +82,51 @@ pub trait TrackingRead: Send + Sync {
         company_id: &str,
         tracking_id: &str,
     ) -> Result<Option<crate::delivery_tracking::TrackingView>, StageFactsError>;
+
+    /// 缺少实现时拒绝，不能退回公司级接续视图。
+    fn project_resume(
+        &self,
+        _company_id: &str,
+        _project_id: &str,
+        _principal: &crate::authorization::Principal,
+    ) -> Result<ProjectResumeRead, StageFactsError> {
+        Ok(ProjectResumeRead::NotFound)
+    }
+}
+
+#[derive(Debug)]
+pub enum ProjectResumeRead {
+    Visible(crate::resume_inspect::ResumeSnapshot),
+    NotFound,
+    Revoked,
+}
+
+fn read_project_resume(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let actor = server
+        .delivery_actor()
+        .ok_or_else(|| deny(RecordRejection::ApiDenied))?;
+    let reader = server
+        .tracking_read()
+        .ok_or_else(|| deny(RecordRejection::ApiDenied))?;
+    let project = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let result = reader
+        .project_resume(&actor.company_id, project, &actor.principal)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    match result {
+        ProjectResumeRead::Visible(snapshot) => {
+            let value = serde_json::to_value(snapshot)
+                .map_err(|_| RouteError::new(500, "BOD_RESUME_UNREADABLE"))?;
+            Ok(Reply::ok(value))
+        }
+        ProjectResumeRead::NotFound => Err(deny(RecordRejection::NotFound)),
+        ProjectResumeRead::Revoked => Err(deny(RecordRejection::ApiDenied)),
+    }
 }
 
 /// 未实现的 handler：按契约返回 501，不读请求体、不碰状态。
@@ -153,6 +198,13 @@ fn evaluate_read(
             );
             RouteError::new(err.http_status(), err.as_code())
         })?;
+
+    // 撤权即时生效：事实里带着撤权修订，说明这个主体此刻不再可信。
+    // 不放进 `read_container`——那是「按范围判可见」，撤权是主体级判定，
+    // 两类理由混一处，日志里就分不清「没权限」和「已被撤权」。
+    if facts.revoked_at_revision.is_some() {
+        return Err(deny(RecordRejection::ApiDenied));
+    }
 
     let Some(mut view) = reader
         .tracking_view(&actor.company_id, tracking_id)
@@ -248,6 +300,27 @@ macro_rules! planned_responses {
 
 /// §11 的 6 个操作。顺序与规格 §11 接口表一致，便于逐行对照。
 static ROUTES: &[Route<HostServer>] = &[
+    Route {
+        method: Method::Get,
+        pattern: "/api/v1/projects/{id}/resume",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "只允许当前项目内部成员；客户绑定主体、未归属动作及其他项目动作不返回。授权与事实在同一只读快照中读取；撤权即时拒绝。",
+        contract: Contract {
+            summary: "按当前授权读取项目接续视图",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "项目接续视图，不包含未归属或其他项目的未知动作",
+                Some(ContractBody::json(
+                    "ResumeSnapshot",
+                    crate::openapi::schema_of::<crate::resume_inspect::ResumeSnapshot>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: read_project_resume,
+    },
     Route {
         method: Method::Post,
         pattern: "/api/v1/delivery-tracking/imports",
@@ -402,6 +475,8 @@ pub fn routes() -> &'static [Route<HostServer>] {
 /// 字段与承诺不符。三件事分开记，是为了让「视图说能做」和「这个主体真能做」不能分家。
 pub const ACTION_LINK_SOURCE: &str = "link-source";
 pub const ACTION_DRAFT: &str = "draft";
+/// 发送有对外后果，需要发布操作人授权；不在视图候选里出现直到草稿投影能证明它有草稿可发。
+pub const ACTION_SEND: &str = "send";
 
 /// 调用面。同一个动作码在两个面上能不能做是不同的：HTTP 看路由是否 `served`，
 /// CLI 看有没有对应子命令。合成一个布尔，就等于把两者都说成「已支持」。
@@ -429,7 +504,14 @@ pub enum ActionSurface {
 /// 「对这条**已有**跟踪项能做什么」，而 import 是创建跟踪项的入口——它甚至可能在
 /// 一条跟踪项都还没有的时候跑。上一轮为了让 CLI 面非空把它登记成 `link-source`，
 /// 那是权宜：视图说「你能 link」而命令在 import，两边指的都不是同一件事。
-pub const CLI_ENTRIES: &[(&str, &str)] = &[(ACTION_LINK_SOURCE, "bod tracking link")];
+/// 有真实 CLI 入口的动作码。草稿保存不外发，与 `link` 一样有操作者能跑的命令；
+/// `send` 已落地（7.5.3.5），但要求 Release 且视图候选暂不列——读模型没有草稿可见性，
+/// 列出来会宣称「有草稿可发」而实际可能没有。
+pub const CLI_ENTRIES: &[(&str, &str)] = &[
+    (ACTION_LINK_SOURCE, "bod tracking link"),
+    (ACTION_DRAFT, "bod tracking draft"),
+    (ACTION_SEND, "bod tracking send"),
+];
 
 /// 该调用面上真有入口的动作码。
 pub fn available_on(surface: ActionSurface) -> Vec<&'static str> {
@@ -449,9 +531,11 @@ pub fn action_requirement(code: &str) -> Option<crate::authorization::StageRequi
     use crate::authorization::StageRequirement;
     match code {
         // 关联来源与起草都是项目成员的日常职责：都不产生对外后果（起草不外发），
-        // 因此不需要批准权或发布权。`send` 将来进入候选时必须给更强的需求，
-        // 不得沿用这一条——它有对外后果。
+        // 因此不需要批准权或发布权。`send` 有对外后果，已单独给 Release，
+        // 绝不沿用这一条。
         ACTION_LINK_SOURCE | ACTION_DRAFT => Some(StageRequirement::Membership),
+        // 有对外后果：发布操作人名单，跨段不派生，也不接受项目成员身份顶替。
+        ACTION_SEND => Some(StageRequirement::Release),
         _ => None,
     }
 }
@@ -479,7 +563,8 @@ pub fn select_allowed(
         .collect()
 }
 
-/// 动作码 → 承载它的路由。`send` 暂不在此列：草稿能审完之前它连候选都不该出现。
+/// 动作码 → 承载它的路由。`send` 不在 HTTP 表里：那条路由仍是 planned；
+/// CLI 面已有入口，但读视图候选暂不列（见 `CLI_ENTRIES` 的说明）。
 const ACTIONS: &[(&str, Method, &str)] = &[
     (
         ACTION_LINK_SOURCE,
@@ -573,6 +658,11 @@ pub struct ArtifactRef {
 /// `pending-verification` 已提供但缺部署观察或验证结论；
 /// `pending-install` 缺安装回执（离线安装、人群未知）。
 ///
+/// 另两值 `stale` / `unknown` 不是新的覆盖判定，而是**对外新鲜度**：
+/// 委任到期、预算耗尽或观测中断时，上次成立的结论只能算陈旧；主体被撤权时连
+/// 「是谁的结论」都不可信，算未知。两者都不携带旧结论的 `evidence_revision`，
+/// 防止客户端拿它当当前依据。
+///
 /// 变体上不写注释：`schemars` 会把「带注释的变体」编译成 `oneOf` + `const`，
 /// 客户端生成器便得到 union 而不是 enum。说明统一写在类型注释里，
 /// schema 保持为朴素字符串枚举（ADR-0004 的撤销条件因此仍然不成立）。
@@ -582,6 +672,8 @@ pub enum CoverageVerdictCode {
     Covered,
     PendingVerification,
     PendingInstall,
+    Stale,
+    Unknown,
 }
 
 /// 单个目标上的覆盖状态。
@@ -841,7 +933,24 @@ mod tests {
     /// 路由表必须覆盖规格 §11 的 6 个操作，且路径都在产品前缀下。
     #[test]
     fn every_route_sits_under_the_product_prefix() {
-        assert_eq!(routes().len(), 6, "§11 的 6 个操作要一条不少");
+        for (method, path) in [
+            (Method::Post, "/api/v1/delivery-tracking/imports"),
+            (Method::Post, "/api/v1/delivery-tracking/{id}/links"),
+            (Method::Get, "/api/v1/delivery-tracking/{id}"),
+            (Method::Post, "/api/v1/delivery-observations"),
+            (Method::Post, "/api/v1/feedback-receipts/{id}/drafts"),
+            (
+                Method::Post,
+                "/api/v1/feedback-receipts/{id}/drafts/{draft_id}/send",
+            ),
+        ] {
+            assert!(
+                routes()
+                    .iter()
+                    .any(|route| route.method == method && route.pattern == path),
+                "§11 缺少 {method:?} {path}"
+            );
+        }
         for route in routes() {
             assert!(
                 route.pattern.starts_with(PREFIX),
@@ -1129,6 +1238,40 @@ mod tests {
             .expect_err("装配失败必须报错");
         assert_eq!(err.status, 503, "取不到事实是服务方的问题，不是权限问题");
         assert_eq!(err.code, "BOD_FACTS_UNAVAILABLE");
+    }
+
+    /// 撤权主体即便事实仍在（例如快照回放），读取也必须在读视图之前被拒。
+    struct RevokedFacts(crate::store::read_port::StoreTrackingRead);
+
+    impl TrackingRead for RevokedFacts {
+        fn stage_facts(
+            &self,
+            company_id: &str,
+            principal: &crate::authorization::Principal,
+        ) -> Result<crate::authorization::StageFacts, StageFactsError> {
+            let mut facts = self.0.stage_facts(company_id, principal)?;
+            facts.revoked_at_revision = Some(1);
+            Ok(facts)
+        }
+
+        fn tracking_view(
+            &self,
+            company_id: &str,
+            tracking_id: &str,
+        ) -> Result<Option<crate::delivery_tracking::TrackingView>, StageFactsError> {
+            self.0.tracking_view(company_id, tracking_id)
+        }
+    }
+
+    #[test]
+    fn a_revoked_subject_is_denied_before_any_view_is_read() {
+        let reader = RevokedFacts(crate::store::read_port::StoreTrackingRead::new(
+            store_with_two_customers(),
+        ));
+        let err =
+            evaluate_read(&actor("user-dev"), &reader, "tracking-1").expect_err("撤权后不得读视图");
+        assert_eq!(err.status, 401);
+        assert_eq!(err.code, "BOD_API_DENIED");
     }
 
     /// 未装配主体的宿主一律拒绝，且**对任何 id 同答**。

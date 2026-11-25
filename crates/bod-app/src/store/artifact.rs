@@ -755,6 +755,12 @@ impl<'a> UnitOfWork<'a> {
         issue_uid: &str,
         state: &WorkPackageState,
     ) -> Result<(), StoreError> {
+        // 代次围栏（P9 1.8）：该包改组后，写旧修订的推进状态一律拒。
+        // 这是 B 类四条里唯一能诚实落地的一条——它的入参本来就带着 revision，
+        // 而 `work_package_tiers.revision_id` 是「该包当前的业务修订」。
+        // 其余三条（接受指针、取代指针）不携带修订，硬加守卫只能靠调用方传回当前代次，
+        // 那是个恒真的比对，见 design D16。
+        self.ensure_current_revision(issue_uid, state.revision.as_str())?;
         self.conn.execute(
             "INSERT INTO work_package_states (
                 company_id, issue_uid, revision_id, required, accepted_revision, running, blockers

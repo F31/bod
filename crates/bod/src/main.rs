@@ -63,9 +63,59 @@ const USAGE: &str = "\
   bod observe --db <path>          读现有表算 §9 观测读数（算不出的项单列，不填 0）
   bod observe --db <path> --company <id>   指定公司（默认 company-default）
   bod observe --db <path> --json   同上，输出机器可读结果
+  bod coordination gaps --db <path> --package <工作包>   列该包还开着的缺口（只读），
+      每条给出可直接粘贴的 --gap；改组必须挂在一条真实缺口上（组级代次行的复合外键）
+  bod coordination resume --db <path> --project <项目>   从持久记录装配接续视图（只读），
+      列出当前代次、工作包、开放缺口与结果未知的外部动作；不写库、不派发
+  bod coordination regroup --db <path> --package <工作包> --revision <当前修订>
+      --next-revision <新修订>   跑一次协调运行：装配 → 研判 → 规划 → 提交（写命令）
+      退出码 0 表示「运行跑完并留下了记录」，**不表示改组成功**：看「结论」与 commit_outcome
+      --evidence-revision <n>   本次依据的证据修订；不得低于触发缺口的 last_seen_revision
+      --budget <范围类>:<范围>:<维度>[:<币种>]   预算维度由调用方给，命令不替你挑（§11.1）
+      --trigger <研判侧来源>     十种「为什么现在要研判」之一
+      --run-trigger <运行来源>   五种「这次运行谁发起」之一；与 --trigger 不互相映射
+      --gap <主体类>:<主体>:<规则修订>:<触发来源>:<窗口>   五段；用 gaps 子命令拿写法
+      --in-flight-runs <n>   必填（可给 0）：在途 Run 决定释放与拆包能不能做，
+      而库里没有这件事的单一权威口径，所以不默认成 0
+      --expected-generation <n>   你**规划时看到的**组织代次（可选）。给了就把它当 CAS 值
+      与库层当前代次比，不等即拒（`STALE_GENERATION`，运行记录记 rejected）。
+      不传则取本次装配的快照——那是「刚刚读到的」，不是「你做判断时看到的」；
+      要表达「我按第 1 代规划，期间别人改组了」，必须显式给这个参数。
+      它只增加拒绝：声明值大于当前值同样被拒，不构成放行路径
+      --reinforcement-package <新工作包>   容量不足时拆分出来的新包
+      --revoke-grant <授权 ID>   可重复；释放时一并撤销的临时授权
+      --allow-release   无人可接时允许放弃该包（默认不允许：失权不能悄悄变成放弃交付）
+      --json   机器可读（branch / wiring / decision / commit_outcome / 前后代次 / 候选四类事实）
+  bod tier decide --db <path> --issue <工作包> --window <观察窗口>
+      [--required G0..G3]   判一次计算档位，并把结论写进 work_package_tiers（写命令）
+      主体按本机账户认（USERNAME / USER / LOGNAME），**不提供 --as**：能改写主体
+      就等于把审计归属交给调用方
+      三列一起写：compute_tier / autonomy_level / risk_class；审计动作 change-compute-tier
+      依据必须含触发事实与观察窗口，缺任一项**写入前拒绝**（§4.1）
+      --required <G0..G3>   任务事实要求的最低档位；**不给就是「判不了」**，不当成 G0
+      --current / --ceiling   已记录档位 / 配置上限（上限只能压，不能抬）
+      --trigger <事实名>     可重复：该触发事实成立（13 个名字见下）
+      --missing <事实名>     可重复：查过但没有这条记录
+      --unknown <事实名>     可重复：记录在但不足以判定
+      事实名：deterministic-input / evidence-valid / required-checks-available /
+      counter-evidence / evidence-gap / incumbent-eligible / capability-missing /
+      authorization-missing / handover-requested / check-value-declining /
+      window-exhausted / budget-exhausted / rounds-exhausted；三个开关都没提到的事实
+      按「没观察到」处理（只会让结论更保守）
+      --autonomy <L1..L3> --risk <low|medium|high>   另两轴：只记录，不参与档位推理
+      --policy <策略版本>     默认 policy-r1；与 --window 一起构成 StopOrEscalate 的去重键
+      --resume-condition / --resume-owner   待决（stop-or-escalate）时必须成对给
+      --dry-run   只判定不写库
+      退出码 0 表示「判定跑完了」；是否写了库看输出里的「写入」一行
   bod tracking --db <path>         列交付跟踪项与目标数（只读；结论不在列表里给）
   bod tracking --db <path> --id <跟踪项>   看单个跟踪项的逐目标结论、证据与缺口
   bod tracking --db <path> --json [--id <跟踪项>]   机器可读；带 --id 时与 GET 的响应体同形
+  bod tracking evidence --db <path> --id <跟踪项> --target <目标>
+     看单个客户目标的三证（验收 / 送达 / 部署）并列，各自带来源表与不可得原因；
+     只读。三证不可互推：某一组在，不等于另一组成立，也不等于已覆盖。
+  bod tracking versions --db <path> --id <跟踪项> --target <目标>
+     看该目标验收过哪版 / 分发过哪版 / 生效哪版；各带不可得原因。只读，不算覆盖结论。
+     分发指制品分发意图，不是发送草稿。
   bod tracking import --db <path> --key <幂等键> --project <项目> --locator <定位>
       登记一个外部来源并挂到跟踪项上（写命令：会建库、跑迁移）
       --connection <id> / --object-type <类型> / --provider-object-id <稳定 ID>  连接器来源的身份
@@ -87,9 +137,64 @@ const USAGE: &str = "\
       --source-revision <来源修订>   声称 connector 时必填，否则「连接器观察」只是自报
       --source-ref <定位> / --revision <部署修订> / --digest <摘要> / --artifact-revision <制品修订>
       --note <备注>   人工补证的授权范围与复验依据（空备注由写入原语拒绝）
+      --delegation <委任 ID>   持续观察才给；到期/撤权/目标不符会拒绝，一次性补证不用给
       本命令不写 authorized：授权范围由 §34.12 判定，未实现前一律 0
       --correlation <id> / --decided-at <RFC3339>   审计用
       --json   机器可读
+  bod tracking draft --db <path> --id <跟踪项> --key <幂等键> --purpose <用途>
+      装配草稿（写命令）：--target <客户>:<环境>[:<部署单元>] 恰好一个
+      --recipient <收件人>   至少一个，可重复；--reference / --gap 可重复
+      --text <正文>   缺省用规则摘要装配（无模型路径）；不外发——发送是 send 的事
+      证据修订与缺口由当前事实派生，不接受命令行自报
+      --correlation <id> / --decided-at <RFC3339>   审计用
+      --json   机器可读（draft_id、evidence_revision、summary 等）
+  bod tracking send --db <path> --id <跟踪项> --draft <草稿 ID> --key <幂等键>
+      提交发送意图：--text-revision <已审修订> --evidence-revision <已审证据修订>
+      --target-channel <渠道标识>   只登记意图，不调用渠道；送达状态恒为 unknown
+      需要发布操作人授权（Release），项目成员身份不够
+      --correlation <id> / --decided-at <RFC3339>   审计用
+      --json   机器可读（send_intent_id、registered、delivery_status）
+  bod tracking send-check --db <path> --intent <发送意图>
+      出站前重验点：授权/证据/目标/账号任一变化即转待重审；放行也不代表已外发
+      --json   机器可读（ready、note）
+  bod tracking send-reconcile --db <path> --intent <发送意图>
+      --result unknown|not-dispatched   回包丢失先对账；不重发、不记失败、不写送达
+      --json   机器可读（result、intent_status、delivery_status）
+  bod tracking dispatch --db <path> --id <跟踪项> --target <目标 ID>
+      --project <项目> --artifact-revision <已接受制品版本>
+      --verdict <当前判定> --verdict-evidence <判定依据的证据修订>
+      --channel deploy --dest-environment <环境> --dest-identity <部署身份>
+      受理分发意图：六项任一缺失即拒，不留下可外调意图，不调用渠道
+      --correlation <id> / --decided-at <RFC3339>   审计用
+      --json   机器可读（dispatch_id、replayed、delivery_status）
+  bod tracking dispatch-check --db <path> --dispatch <分发意图>
+      出站前按原绑定重验：通道策略或判定失效即转待复核；放行也不代表已外发
+      --json   机器可读（ready、status、note）
+  bod tracking deploy-correct --db <path> --dispatch <原分发意图>
+      --revision <获准修订> --grant <部署授予> [--approval <逐次批准>] --key <幂等键>
+      部署纠正（MP-T6）：新动作，关联原分发行，独立授权，不改写原行、不外发
+      目标与目的地由原动作决定，不接受调用方另填；原动作结果未知则拒并要求先对账
+      --correlation <id> / --decided-at <RFC3339>   审计用
+      --json   机器可读（correction_id、replayed、original_dispatch_id）
+  bod tracking correct --db <path> --id <跟踪项> --key <幂等键>
+      追加更正对象：--previous <发送意图> --operation withdraw|supersede --reason <原因>
+      --target <客户>:<环境>[:<部署单元>]   至少一个受影响目标，可重复
+      --replacement <草稿 ID>   supersede 必填、withdraw 不接受
+      --downstream <坐标>   已知下游，可重复；只生成待通知行，不宣称已投递
+      --downstream-open   还有列不出来的下游；覆盖范围由系统判定，调用方无 coverage 参数
+      --correlation <id> / --decided-at <RFC3339>   审计用
+      --json   机器可读（correction_id、coverage、downstream_count）
+  bod tracking delegate --db <path> --id <跟踪项> --key <幂等键>
+      登记持续观察委任：--target <客户>:<环境>[:<部署单元>] 恰好一个
+      --principal <主体>   被委任的主体；与执行指派分开记录
+      --expires-at <RFC3339> / --frequency-secs <秒> / --budget <条数>   必填，六要素之三
+      --allowed-action <动作> / --stop-condition <条件>   可重复，各至少一条
+      --correlation <id> / --decided-at <RFC3339>   审计用
+      --json   机器可读（delegation_id、target_id、state）
+  bod tracking delegate-revoke --db <path> --delegation <委任 ID> --key <幂等键>
+      --reason <原因>   必填；原委任不改写，撤权另起追加事件
+      --correlation <id> / --decided-at <RFC3339>   审计用
+      --json   机器可读（delegation_id、revoked、revoked_at）
   bod sources --db <path>          列已确认的来源身份与修订条数（只读；候选不计入）
   bod sources --db <path> --project <id>   只看某个项目的来源
   bod sources --db <path> --candidates     附上来源候选（pending 在前，未确认的不能支撑结论）
@@ -319,6 +424,8 @@ fn run(args: &[String]) -> Result<String, String> {
             Ok(bod_app::capacity_evaluation::render_markdown(&report, &[]))
         }
         [cmd, rest @ ..] if cmd == "observe" => observe(rest),
+        [cmd, rest @ ..] if cmd == "coordination" => coordination(rest),
+        [cmd, rest @ ..] if cmd == "tier" => tier(rest),
         [cmd, rest @ ..] if cmd == "tracking" => tracking(rest),
         [cmd, rest @ ..] if cmd == "sources" => sources(rest),
         [cmd, sub] if cmd == "adapter" && sub == "describe" => {
@@ -1126,6 +1233,18 @@ fn tracking(flags: &[String]) -> Result<String, String> {
         Some("import") => return tracking_import(&flags[1..]),
         Some("link") => return tracking_link(&flags[1..]),
         Some("observe") => return tracking_observe(&flags[1..]),
+        Some("draft") => return tracking_draft(&flags[1..]),
+        Some("send") => return tracking_send(&flags[1..]),
+        Some("send-check") => return tracking_send_check(&flags[1..]),
+        Some("send-reconcile") => return tracking_send_reconcile(&flags[1..]),
+        Some("dispatch") => return tracking_dispatch(&flags[1..]),
+        Some("dispatch-check") => return tracking_dispatch_check(&flags[1..]),
+        Some("deploy-correct") => return tracking_deploy_correct(&flags[1..]),
+        Some("correct") => return tracking_correct(&flags[1..]),
+        Some("delegate") => return tracking_delegate(&flags[1..]),
+        Some("delegate-revoke") => return tracking_delegate_revoke(&flags[1..]),
+        Some("evidence") => return tracking_evidence(&flags[1..]),
+        Some("versions") => return tracking_versions(&flags[1..]),
         _ => {}
     }
     let mut db: Option<std::path::PathBuf> = None;
@@ -1230,6 +1349,118 @@ fn tracking(flags: &[String]) -> Result<String, String> {
     Ok(bod_app::delivery_tracking::render_list(&company, &rows))
 }
 
+/// `bod tracking evidence`：读单个客户目标的三证（v1.3.3 §一之一；阶段 3）。
+///
+/// 只读。三组证据并列输出，**不给覆盖结论**：覆盖只有 `bod tracking --id` 那条判定链
+/// 能算，这里再算一次就会长出第二份会漂移的结论（I-72）。
+///
+/// 为什么要求显式 `--target`：三证是**逐目标**的。一个跟踪项下多个目标时，
+/// 「这条跟踪项三证齐了吗」没有答案——把第一个目标的结果当跟踪项结论，是这类
+/// 读模型最常见的撒谎方式。
+fn tracking_evidence(flags: &[String]) -> Result<String, String> {
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut tracking_id: Option<String> = None;
+    let mut target_id: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--id" => {
+                tracking_id = Some(flag_arg(flags, index, "--id")?);
+                index += 2;
+            }
+            "--target" => {
+                target_id = Some(flag_arg(flags, index, "--target")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => return Err(format!("tracking evidence 不支持参数 {other}\n\n{USAGE}")),
+        }
+    }
+    let db = db.ok_or_else(|| format!("tracking evidence 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let tracking_id =
+        tracking_id.ok_or_else(|| format!("tracking evidence 需要 --id <跟踪项>\n\n{USAGE}"))?;
+    let target_id =
+        target_id.ok_or_else(|| format!("tracking evidence 需要 --target <目标>\n\n{USAGE}"))?;
+
+    let store = open_readonly_for(&db, "tracking evidence")?;
+    let view = store
+        .delivery_evidence_view(&company, &tracking_id, &target_id)
+        .map_err(|err| format!("读取失败：{err}"))?
+        .ok_or_else(|| {
+            format!("{company} 下没有跟踪项 {tracking_id} 的目标 {target_id}（先 `bod tracking --id {tracking_id}` 看目标清单）")
+        })?;
+    if json {
+        let rendered =
+            serde_json::to_string(&view.to_json()).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    Ok(view.render())
+}
+
+/// `bod tracking versions`：目标级验收 / 分发 / 生效各列哪一版（P10 2.3）。
+fn tracking_versions(flags: &[String]) -> Result<String, String> {
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut tracking_id: Option<String> = None;
+    let mut target_id: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--id" => {
+                tracking_id = Some(flag_arg(flags, index, "--id")?);
+                index += 2;
+            }
+            "--target" => {
+                target_id = Some(flag_arg(flags, index, "--target")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => return Err(format!("tracking versions 不支持参数 {other}\n\n{USAGE}")),
+        }
+    }
+    let db = db.ok_or_else(|| format!("tracking versions 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let tracking_id =
+        tracking_id.ok_or_else(|| format!("tracking versions 需要 --id <跟踪项>\n\n{USAGE}"))?;
+    let target_id =
+        target_id.ok_or_else(|| format!("tracking versions 需要 --target <目标>\n\n{USAGE}"))?;
+    let store = open_readonly_for(&db, "tracking versions")?;
+    let view = store
+        .dispatch_version_view(&company, &tracking_id, &target_id)
+        .map_err(|err| format!("读取失败：{err}"))?
+        .ok_or_else(|| format!("{company} 下没有跟踪项 {tracking_id} 的目标 {target_id}"))?;
+    if json {
+        let rendered =
+            serde_json::to_string(&view.to_json()).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    Ok(view.render())
+}
+
 /// CLI 面的主体：本机账户名，与 `serve` 读同一个来源（ADR-0007 第 6 条）。
 ///
 /// **不提供 `--as`**：命令行上能改写主体，等于把审计归属交给调用方。取不到就报错，
@@ -1291,6 +1522,101 @@ fn write_failure(err: &bod_app::store::StoreError, hint: String) -> String {
     match err.as_code() {
         Some(code) => format!("{err}（{code}）{hint}"),
         None => format!("{err}{hint}"),
+    }
+}
+
+/// 拒绝留痕所需的上下文：只有调用方知道「谁、在哪家公司、哪条链、什么时刻」。
+///
+/// 不给默认值：这四个字段都能从命令自身的参数取到（`--company`、本机账户、
+/// `--correlation`、`--decided-at`）。拿空串顶上会让审计行看起来齐全但什么都没说，
+/// 而 `AuditEvent::validate` 会在写库那一刻才拒收——错误离现场太远。
+struct RejectionTrace<'a> {
+    company_id: &'a str,
+    actor_id: &'a str,
+    correlation_id: &'a str,
+    decided_at: &'a str,
+    /// 命令确实知道项目时带上；只知道跟踪项时留 `None`。
+    ///
+    /// 很多拒绝恰恰是「这条跟踪项不存在」——为了凑一个项目 ID 去读一行刚被判定
+    /// 不能操作的数据，就是拿猜测填审计。范围列可空（`audit_events.scope_project`），
+    /// 所以「不知道」可以如实写成空。
+    project_id: Option<&'a str>,
+}
+
+/// 业务写入被拒后补一条拒绝审计（P8 3.5「拒绝路径留痕」）。
+///
+/// **必须在事务之外调用**：拒绝会让业务事务回滚，同事务里的审计行跟着消失，
+/// 于是「谁在什么时候被拒绝、因为什么」反而查不到。`UnitOfWork` 持有
+/// `&mut Connection`，它活着时编译不过——顺序不是靠自觉。
+///
+/// 三条判定，每条都对应一种会让人误读的做法：
+/// - **没有稳定码的错误不记 `denied`**：IO/SQL/pragma 是故障，记成拒绝等于把
+///   「重试可能有用」写成「这件事不该做」；
+/// - **留痕失败只加一句告警，不换掉原错误**：拒绝已经发生，改报别的错会误导调用方；
+/// - **沿用命令自己的 `--correlation`**：同一次动作的拒绝与后续回执要能串成一条链，
+///   另起一个 ID 等于把一次动作劈成两件。
+///
+/// 返回 `Some(告警)` 表示这次拒绝没能留痕。**不吞掉**：审计是 §8 的要求，
+/// 静默失败会让「拒绝无痕」从已知缺口变成看不见的缺口。
+fn trace_write_rejection(
+    store: &bod_app::store::SqliteStore,
+    action: bod_app::audit_log::AuditAction,
+    trace: &RejectionTrace<'_>,
+    err: &bod_app::store::StoreError,
+) -> Option<String> {
+    let code = err.as_code()?;
+    let reason = err.rejection_reason().unwrap_or_else(|| err.to_string());
+    let event = bod_app::audit_log::AuditEvent::for_rejection(
+        trace.company_id,
+        trace.correlation_id,
+        bod_app::domain::DomainId::new(trace.actor_id),
+        action,
+        bod_app::domain::Scope {
+            company_id: bod_app::domain::DomainId::new(trace.company_id),
+            project_id: trace.project_id.map(bod_app::domain::DomainId::new),
+            issue_id: None,
+        },
+        code,
+        reason,
+        trace.decided_at,
+    );
+    let event = match event {
+        Ok(event) => event,
+        Err(rejection) => {
+            return Some(format!(
+                "\n拒绝已发生，但没能构造留痕事件：{}",
+                rejection.explain()
+            ));
+        }
+    };
+    match store.record_write_rejection(&event, now_ms()) {
+        Ok(_) => None,
+        Err(err) => Some(format!(
+            "\n拒绝已发生，但审计留痕失败：{err}（这次拒绝只存在于本机输出里）"
+        )),
+    }
+}
+
+/// 写命令的事务壳：成功就提交，失败就让 `UnitOfWork` 析构回滚，把错误原样交回。
+///
+/// 单独抽出来是为了让「拒绝留痕必须在事务之外」在调用点看得见：这里先结束事务，
+/// 调用方再补审计。顺序反过来的话，审计行会跟着业务行一起回滚——正是这条缺口
+/// 原本的样子。
+fn commit_or_rollback<T>(
+    store: &mut bod_app::store::SqliteStore,
+    body: impl FnOnce(&bod_app::store::UnitOfWork<'_>) -> Result<T, bod_app::store::StoreError>,
+) -> Result<T, bod_app::store::StoreError> {
+    let uow = store.transaction()?;
+    match body(&uow) {
+        Ok(value) => {
+            uow.commit()?;
+            Ok(value)
+        }
+        Err(err) => {
+            // 显式丢弃：`Drop` 里发的 ROLLBACK 才是这段事务真正的结局。
+            drop(uow);
+            Err(err)
+        }
     }
 }
 
@@ -1437,15 +1763,33 @@ fn tracking_import(flags: &[String]) -> Result<String, String> {
     // 写入走事务而不是直连：`import_delivery_source` 内部用 SAVEPOINT 保证
     // 「业务写入 + 回执 + 审计」同生共死，但外层事务仍要由调用方开——回执与审计
     // 的可见性以提交为准，半途失败不许留下「命令已生效」的印象。
-    let outcome = {
-        let uow = store
-            .transaction()
-            .map_err(|err| format!("开启事务失败：{err}"))?;
-        let outcome = uow
-            .import_delivery_source(&command, now_ms())
-            .map_err(|err| write_failure(&err, String::new()))?;
-        uow.commit().map_err(|err| format!("提交失败：{err}"))?;
-        outcome
+    //
+    // 拒绝则相反：事务回滚会把审计一起带走，所以拒绝留痕在事务**之外**补写。
+    // 这两句合起来才是 3.5 的全部：成功同生共死，失败另起一段。
+    let trace = RejectionTrace {
+        company_id: command.company_id.as_str(),
+        actor_id: command.imported_by.as_str(),
+        correlation_id: command.correlation_id.as_str(),
+        decided_at: command.decided_at.as_str(),
+        // 导入命令必须给 `--project`，所以这里的项目是已知事实，不是猜的。
+        project_id: Some(command.project_id.as_str()),
+    };
+    let outcome = match commit_or_rollback(&mut store, |uow| {
+        uow.import_delivery_source(&command, now_ms())
+    }) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let mut message = write_failure(&err, String::new());
+            if let Some(note) = trace_write_rejection(
+                &store,
+                bod_app::audit_log::AuditAction::ImportSource,
+                &trace,
+                &err,
+            ) {
+                message.push_str(&note);
+            }
+            return Err(message);
+        }
     };
 
     if json {
@@ -1637,29 +1981,45 @@ fn tracking_link(flags: &[String]) -> Result<String, String> {
 
     let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
         .map_err(|err| format!("tracking link 打开数据库失败：{err}"))?;
-    let outcome = {
-        let uow = store
-            .transaction()
-            .map_err(|err| format!("开启事务失败：{err}"))?;
-        let outcome = uow.append_delivery_link(&command, now).map_err(|err| {
-            // 版本冲突是这条命令**预期会**给出的答案，不是「系统坏了」：
-            // 把下一步动作写进提示里，否则它会被当成 bug 报上来。
-            let hint = match &err {
-                bod_app::store::StoreError::Link(
-                    bod_app::delivery_link::LinkError::VersionConflict { current, .. },
-                ) => format!(
-                    "\n当前版本是 {current}。下一步：重跑 `bod tracking --db {} --id {}` \
-                     确认状态仍是你以为的那样，再带 --expected-version {current} 重试。",
-                    db.display(),
-                    tracking_id
-                ),
-                _ => String::new(),
-            };
-            write_failure(&err, hint)
-        })?;
-        uow.commit().map_err(|err| format!("提交失败：{err}"))?;
-        outcome
+    // 项目留空：本命令只知道跟踪项 ID，项目是事务里才解析出来的。
+    // 版本冲突这类拒绝恰恰可能发生在「这条跟踪项不存在」时——为凑一个项目 ID
+    // 去读一行刚被判定不能操作的数据，就是拿猜测填审计。
+    let trace = RejectionTrace {
+        company_id: command.company_id.as_str(),
+        actor_id: command.linked_by.as_str(),
+        correlation_id: command.correlation_id.as_str(),
+        decided_at: command.decided_at.as_str(),
+        project_id: None,
     };
+    let outcome =
+        match commit_or_rollback(&mut store, |uow| uow.append_delivery_link(&command, now)) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // 版本冲突是这条命令**预期会**给出的答案，不是「系统坏了」：
+                // 把下一步动作写进提示里，否则它会被当成 bug 报上来。
+                let hint = match &err {
+                    bod_app::store::StoreError::Link(
+                        bod_app::delivery_link::LinkError::VersionConflict { current, .. },
+                    ) => format!(
+                        "\n当前版本是 {current}。下一步：重跑 `bod tracking --db {} --id {}` \
+                     确认状态仍是你以为的那样，再带 --expected-version {current} 重试。",
+                        db.display(),
+                        tracking_id
+                    ),
+                    _ => String::new(),
+                };
+                let mut message = write_failure(&err, hint);
+                if let Some(note) = trace_write_rejection(
+                    &store,
+                    bod_app::audit_log::AuditAction::AppendLink,
+                    &trace,
+                    &err,
+                ) {
+                    message.push_str(&note);
+                }
+                return Err(message);
+            }
+        };
 
     if json {
         let mut value =
@@ -1748,6 +2108,7 @@ fn tracking_observe(flags: &[String]) -> Result<String, String> {
     let mut digest = String::new();
     let mut revision = String::new();
     let mut note = String::new();
+    let mut delegation_id: Option<String> = None;
     let mut correlation: Option<String> = None;
     let mut decided_at: Option<String> = None;
     let mut json = false;
@@ -1772,6 +2133,10 @@ fn tracking_observe(flags: &[String]) -> Result<String, String> {
             }
             "--target" => {
                 targets.push(parse_target(&flag_arg(flags, index, "--target")?)?);
+                index += 2;
+            }
+            "--delegation" => {
+                delegation_id = Some(flag_arg(flags, index, "--delegation")?);
                 index += 2;
             }
             "--kind" => {
@@ -1881,6 +2246,7 @@ fn tracking_observe(flags: &[String]) -> Result<String, String> {
         company_id: company.clone(),
         tracking_id: tracking_id.clone(),
         target: target.clone(),
+        delegation_id,
         kind,
         source_kind: source_kind
             .unwrap_or_else(|| bod_app::delivery_observation::default_source_kind(kind)),
@@ -1900,16 +2266,21 @@ fn tracking_observe(flags: &[String]) -> Result<String, String> {
 
     let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
         .map_err(|err| format!("tracking observe 打开数据库失败：{err}"))?;
-    let outcome = {
-        let uow = store
-            .transaction()
-            .map_err(|err| format!("开启事务失败：{err}"))?;
-        let outcome = uow
-            .record_delivery_observation(&command, now)
-            .map_err(|err| {
-                // 三种拒绝各给一条可照抄的下一步。它们的处置完全不同：
-                // 改请求（补时间）、先建目标、或补来源修订——不写出来就会被当成系统坏了。
-                let hint = match &err {
+    let trace = RejectionTrace {
+        company_id: command.company_id.as_str(),
+        actor_id: command.actor_id.as_str(),
+        correlation_id: command.correlation_id.as_str(),
+        decided_at: command.decided_at.as_str(),
+        project_id: None,
+    };
+    let outcome = match commit_or_rollback(&mut store, |uow| {
+        uow.record_delivery_observation(&command, now)
+    }) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            // 三种拒绝各给一条可照抄的下一步。它们的处置完全不同：
+            // 改请求（补时间）、先建目标、或补来源修订——不写出来就会被当成系统坏了。
+            let hint = match &err {
                     bod_app::store::StoreError::Delivery(
                         bod_app::delivery_tracking::DeliveryError::TargetNotInTracking { .. },
                     ) => format!(
@@ -1934,12 +2305,34 @@ fn tracking_observe(flags: &[String]) -> Result<String, String> {
                     ) => "\n下一步：要么给 --source-revision <来源修订>（先 `bod sources --db <库>` 找到它），\
                            要么用 --source-kind manual 声明这是人工观察。"
                         .to_string(),
+                    bod_app::store::StoreError::Delegation(
+                        bod_app::delivery_delegation::DelegationError::NotActive { .. },
+                    ) => "\n下一步：这条委任已到期/耗尽/中断。历史观察仍可查；\
+                           要继续持续观察请用新的 `--key` 登记一条新委任。"
+                        .to_string(),
+                    bod_app::store::StoreError::Delegation(
+                        bod_app::delivery_delegation::DelegationError::PrincipalRevoked { .. },
+                    ) => "\n下一步：委任主体已被撤权。先重新授权并登记新委任；\
+                           不要把一次补证当成恢复持续观察。"
+                        .to_string(),
+                    bod_app::store::StoreError::Delegation(
+                        bod_app::delivery_delegation::DelegationError::TargetMismatch { .. },
+                    ) => "\n下一步：这条委任不覆盖该目标；为这个目标单独登记委任，\
+                           不要拿别的客户的授权来记这条观察。"
+                        .to_string(),
                     _ => String::new(),
                 };
-                write_failure(&err, hint)
-            })?;
-        uow.commit().map_err(|err| format!("提交失败：{err}"))?;
-        outcome
+            let mut message = write_failure(&err, hint);
+            if let Some(note) = trace_write_rejection(
+                &store,
+                bod_app::audit_log::AuditAction::RecordObservation,
+                &trace,
+                &err,
+            ) {
+                message.push_str(&note);
+            }
+            return Err(message);
+        }
     };
 
     if json {
@@ -1995,6 +2388,13 @@ fn tracking_observe(flags: &[String]) -> Result<String, String> {
             "本次是重放：同一幂等键的命令已经执行过，返回的是当时的结果。"
         );
     }
+    if let Some(correction) = &outcome.correction_id {
+        let _ = writeln!(
+            out,
+            "已追加更正 {correction}：原答复标为失效（覆盖范围 partial，已知下游只到「待通知」）。\
+             原答复正文、原证据引用与原时点确认逐字未改。"
+        );
+    }
     let _ = writeln!(
         out,
         "版本：{}（未推进——追加事实不需要乐观并发闸门，所以也没有 --expected-version）",
@@ -2006,6 +2406,1818 @@ fn tracking_observe(flags: &[String]) -> Result<String, String> {
             "授权：authorized=0。授权范围由 §34.12 的主体与目标判定给出，当前未实现；\
              这条补证只会留下 install-receipt-unauthorized，不会让覆盖变成「已覆盖」。"
         );
+    }
+    Ok(out)
+}
+
+/// `bod tracking draft`：装配一份草稿，**不外发**（P8 7.5.3.4）。
+///
+/// 与 `observe` 一样，它不是「推进状态」，而是往时间轴上加一个可审的对象；
+/// 与 `link` 不同，它**没有 `--expected-version`**：草稿不推进跟踪项版本，
+/// 两个人同时起草不会互相吞掉决定（版本是给「改关系集合」用的闸门）。
+///
+/// 证据修订与缺口都不由命令行给出：前者从当前决定性观察派生，后者是事实缺口与
+/// 人工补充的并集。让他们自己填，等于让被审者自己写「我依据哪一版」。
+///
+/// 命令**不判项目成员资格**，与 import/link/observe 同一条已知缺口——
+/// `project_members` 没有生产写入者，加了闸门会让所有人（包括该起草的人）都失败。
+/// 但 `allowed_actions` 已经把 `draft` 列为成员可见动作：那就是「推荐可做」，
+/// 不是「写入侧已放行」，两者不能混为一谈。
+fn tracking_draft(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_draft::{CreateDraftCommand, DraftError};
+    use bod_app::delivery_tracking::DeliveryError;
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut tracking_id: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut targets: Vec<bod_app::delivery_api::TargetRef> = Vec::new();
+    let mut purpose: Option<String> = None;
+    let mut recipients: Vec<String> = Vec::new();
+    let mut references: Vec<String> = Vec::new();
+    let mut gaps: Vec<String> = Vec::new();
+    let mut text = String::new();
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--id" => {
+                tracking_id = Some(flag_arg(flags, index, "--id")?);
+                index += 2;
+            }
+            "--key" => {
+                key = Some(flag_arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--target" => {
+                targets.push(parse_target(&flag_arg(flags, index, "--target")?)?);
+                index += 2;
+            }
+            "--purpose" => {
+                purpose = Some(flag_arg(flags, index, "--purpose")?);
+                index += 2;
+            }
+            "--recipient" => {
+                recipients.push(flag_arg(flags, index, "--recipient")?);
+                index += 2;
+            }
+            "--reference" => {
+                references.push(flag_arg(flags, index, "--reference")?);
+                index += 2;
+            }
+            "--gap" => {
+                gaps.push(flag_arg(flags, index, "--gap")?);
+                index += 2;
+            }
+            "--text" => {
+                text = flag_arg(flags, index, "--text")?;
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            // 与其余写命令同源：主体由本机账户确定，命令行不得自报。
+            "--as" => {
+                return Err(
+                    "draft 不接受 --as：主体由本机账户确定，自报会让审计归属可被调用方改写。\
+                     用运行本命令的 OS 账户区分起草人。"
+                        .to_string(),
+                );
+            }
+            other => return Err(format!("tracking draft 不支持参数 {other}\n\n{USAGE}")),
+        }
+    }
+
+    let db = db.ok_or_else(|| format!("tracking draft 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let tracking_id =
+        tracking_id.ok_or_else(|| format!("tracking draft 需要 --id <跟踪项>\n\n{USAGE}"))?;
+    let key = key.ok_or_else(|| format!("tracking draft 需要 --key <幂等键>\n\n{USAGE}"))?;
+    let purpose = purpose.ok_or_else(|| {
+        format!("tracking draft 需要 --purpose <用途>，例如 fixed-notice\n\n{USAGE}")
+    })?;
+    // 恰好一个目标：一条答复对应一个客户目标；写多个会让判定按目标收窄时出错。
+    if targets.len() != 1 {
+        return Err(format!(
+            "tracking draft 的 --target 必须恰好一个，收到 {} 个。\
+             一条事实落在多个目标上时请分条装配，否则打错的目标会被同一份答复顺带覆盖。",
+            targets.len()
+        ));
+    }
+    let target = targets.remove(0);
+
+    let principal = cli_principal()?;
+    let actor_id = principal.id.as_str().to_string();
+    let now = now_ms();
+    let command = CreateDraftCommand {
+        idempotency_key: key,
+        company_id: company.clone(),
+        tracking_id: tracking_id.clone(),
+        target: target.clone(),
+        purpose,
+        recipients,
+        references,
+        gaps,
+        text,
+        actor_id,
+        correlation_id: correlation
+            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now)),
+        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now)),
+        // 由存储层从当前决定性观察派生；命令行不接受这个字段。
+        evidence_revision: String::new(),
+    };
+
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("tracking draft 打开数据库失败：{err}"))?;
+    let trace = RejectionTrace {
+        company_id: command.company_id.as_str(),
+        actor_id: command.actor_id.as_str(),
+        correlation_id: command.correlation_id.as_str(),
+        decided_at: command.decided_at.as_str(),
+        project_id: None,
+    };
+    let outcome =
+        match commit_or_rollback(&mut store, |uow| uow.create_delivery_draft(&command, now)) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let hint = match &err {
+                    bod_app::store::StoreError::Delivery(DeliveryError::TargetNotInTracking {
+                        target_id,
+                        tracking_id,
+                    }) => format!(
+                        "\n目标 {target_id} 不在跟踪项 {tracking_id} 里。\
+                     下一步：先挂上它——`bod tracking link --db {} --id {} \
+                     --key <新键> --expected-version <版本> --target {}:{}`；\
+                     本命令不会凭一份草稿替你建客户记录。",
+                        db.display(),
+                        tracking_id,
+                        target.customer_id,
+                        target.environment,
+                    ),
+                    bod_app::store::StoreError::Draft(DraftError::NoEvidence) => format!(
+                        "\n下一步：先给这个目标登记一条观察，例如 `bod tracking observe --db {} \
+                     --id {} --key <新键> --target {}:{} --kind deployment \
+                     --observed-at <RFC3339>`；没有证据修订就无法在发送时重验。",
+                        db.display(),
+                        tracking_id,
+                        target.customer_id,
+                        target.environment,
+                    ),
+                    bod_app::store::StoreError::Draft(DraftError::RecipientRequired) => {
+                        "\n下一步：至少给一个 --recipient <收件人>；没有收件人的草稿不可审。"
+                            .to_string()
+                    }
+                    _ => String::new(),
+                };
+                let mut message = write_failure(&err, hint);
+                if let Some(note) = trace_write_rejection(
+                    &store,
+                    bod_app::audit_log::AuditAction::CreateDraft,
+                    &trace,
+                    &err,
+                ) {
+                    message.push_str(&note);
+                }
+                return Err(message);
+            }
+        };
+
+    if json {
+        let mut value =
+            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "company_id".to_string(),
+                serde_json::Value::String(company.clone()),
+            );
+            object.insert(
+                "target".to_string(),
+                serde_json::json!({
+                    "customer_id": target.customer_id,
+                    "environment": target.environment,
+                    "deployment_unit": target.deployment_unit,
+                }),
+            );
+        }
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
+    let _ = writeln!(
+        out,
+        "草稿 {}  跟踪项 {}  目标 {}  版本 {}",
+        outcome.draft_id, outcome.tracking_id, outcome.target_id, outcome.version
+    );
+    let _ = writeln!(
+        out,
+        "依据证据修订 {}  草稿修订 {}  状态 {}",
+        outcome.evidence_revision, outcome.revision, outcome.status
+    );
+    let _ = writeln!(out, "起草人 {}", outcome.authored_by);
+    let _ = writeln!(out, "规则摘要：\n{}", outcome.summary);
+    if outcome.recorded {
+        let _ = writeln!(
+            out,
+            "草稿已保存。**本次没有任何外发或渠道调用**；发送是 `bod tracking send` 的事。"
+        );
+    } else {
+        let _ = writeln!(out, "同 ID 草稿已在库里，本次没有写第二份。");
+    }
+    if outcome.replayed {
+        let _ = writeln!(
+            out,
+            "本次是重放：同一幂等键的命令已经执行过，返回当时的结果。"
+        );
+    }
+    Ok(out)
+}
+
+/// `bod tracking send`：受理发送意图（P8 7.5.3.5）。**只登记，不调用渠道。**
+///
+/// 回传已审的文本修订与证据修订，两者任一与库里/当前事实不一致就拒绝。
+/// 授权需求是发布操作人（Release），不是项目成员（Membership）：发送有对外后果。
+fn tracking_send(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_send::SendDraftCommand;
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut tracking_id: Option<String> = None;
+    let mut draft_id: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut revision: Option<u64> = None;
+    let mut evidence: Option<String> = None;
+    let mut channel: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--id" => {
+                tracking_id = Some(flag_arg(flags, index, "--id")?);
+                index += 2;
+            }
+            "--draft" => {
+                draft_id = Some(flag_arg(flags, index, "--draft")?);
+                index += 2;
+            }
+            "--key" => {
+                key = Some(flag_arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--text-revision" => {
+                let text = flag_arg(flags, index, "--text-revision")?;
+                revision =
+                    Some(text.parse::<u64>().map_err(|_| {
+                        format!("--text-revision 需要正整数，收到 {text}\n\n{USAGE}")
+                    })?);
+                index += 2;
+            }
+            "--evidence-revision" => {
+                evidence = Some(flag_arg(flags, index, "--evidence-revision")?);
+                index += 2;
+            }
+            "--target-channel" => {
+                channel = Some(flag_arg(flags, index, "--target-channel")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--as" => {
+                return Err(
+                    "send 不接受 --as：主体由本机账户确定，自报会让对外动作归属可改写。"
+                        .to_string(),
+                );
+            }
+            other => return Err(format!("tracking send 不支持参数 {other}\n\n{USAGE}")),
+        }
+    }
+    let db = db.ok_or_else(|| format!("tracking send 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let tracking_id =
+        tracking_id.ok_or_else(|| format!("tracking send 需要 --id <跟踪项>\n\n{USAGE}"))?;
+    let draft_id =
+        draft_id.ok_or_else(|| format!("tracking send 需要 --draft <草稿 ID>\n\n{USAGE}"))?;
+    let key = key.ok_or_else(|| format!("tracking send 需要 --key <幂等键>\n\n{USAGE}"))?;
+    let revision = revision
+        .ok_or_else(|| format!("tracking send 需要 --text-revision <已审修订>\n\n{USAGE}"))?;
+    let evidence = evidence.ok_or_else(|| {
+        format!("tracking send 需要 --evidence-revision <已审证据修订>\n\n{USAGE}")
+    })?;
+    let channel = channel
+        .ok_or_else(|| format!("tracking send 需要 --target-channel <渠道标识>\n\n{USAGE}"))?;
+    // 对账结果不在这里提供：发送永不写送达结论。
+
+    let principal = cli_principal()?;
+    let actor_id = principal.id.as_str().to_string();
+    let now = now_ms();
+    let command = SendDraftCommand {
+        idempotency_key: key,
+        company_id: company.clone(),
+        tracking_id: tracking_id.clone(),
+        draft_id: draft_id.clone(),
+        text_revision: revision,
+        evidence_revision: evidence.clone(),
+        target_channel: channel.clone(),
+        actor_id: actor_id.clone(),
+        correlation_id: correlation
+            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now)),
+        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now)),
+    };
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("tracking send 打开数据库失败：{err}"))?;
+    let facts = store.stage_facts(&company, &principal.id).map_err(|err| {
+        format!(
+            "授权事实装配失败（{}）：{}\n\n下一步：发送需要发布操作人授权；\\
+             名单无生产写入者，先在 release_operators 里登记本机主体。",
+            err.as_code(),
+            err.explain()
+        )
+    })?;
+    // 项目留空：发送只带跟踪项 ID。意图登记成功时项目由事务解析，拒绝时也未必解析成功。
+    let trace = RejectionTrace {
+        company_id: command.company_id.as_str(),
+        actor_id: command.actor_id.as_str(),
+        correlation_id: command.correlation_id.as_str(),
+        decided_at: command.decided_at.as_str(),
+        project_id: None,
+    };
+    let attempted = {
+        let uow = store
+            .transaction()
+            .map_err(|err| format!("开启事务失败：{err}"))?;
+        // 注意顺序：受理前证据失效时，存储层已经把草稿转待重审并记了审计。
+        // 必须先提交这份状态变更，再把拒绝呈现给调用方——在 `map_err` 里提前返回
+        // 会让 UnitOfWork 走析构回滚，把「已转待重审」变成「什么都没发生」。
+        //
+        // 提交之后再补拒绝审计，于是「证据失效」会留两行：`block-send`（allowed，
+        // 记状态变更发生了）与 `send-draft`（denied，记这次请求被拒）。两件事不合并——
+        // 把拒绝写成 allowed，拒绝率统计就再也读不出来了。
+        let attempted = uow.send_delivery_draft(&command, &facts, now);
+        uow.commit().map_err(|err| format!("提交失败：{err}"))?;
+        attempted
+    };
+    let outcome = match attempted {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            use bod_app::delivery_send::SendError;
+            let hint = match &err {
+                bod_app::store::StoreError::Send(SendError::NotReleaseOperator) => {
+                    format!(
+                        "\n下一步：本机主体 {actor_id} 不在 {company} 的发布操作人名单里；\
+                     写入侧按 Release 判定，项目成员身份不够。"
+                    )
+                }
+                bod_app::store::StoreError::Send(SendError::EvidenceChanged { .. }) => {
+                    "\n下一步：证据已变，旧草稿已转待重审。重新登记观察并重新装配、审签草稿。"
+                        .to_string()
+                }
+                bod_app::store::StoreError::Send(SendError::DraftNotFound(_)) => {
+                    "\n下一步：用 `bod tracking --db <path> --id <跟踪项> --json` 查草稿；\
+                     草稿 ID 由 draft 命令返回。"
+                        .to_string()
+                }
+                bod_app::store::StoreError::Send(SendError::RevisionMismatch { .. })
+                | bod_app::store::StoreError::Send(SendError::EvidenceMismatch { .. }) => {
+                    "\n下一步：回传草稿里实际存的 text_revision 与 evidence_revision；\
+                     发送命令不能替你改这两项。"
+                        .to_string()
+                }
+                _ => String::new(),
+            };
+            let mut message = write_failure(&err, hint);
+            if let Some(note) = trace_write_rejection(
+                &store,
+                bod_app::audit_log::AuditAction::SendDraft,
+                &trace,
+                &err,
+            ) {
+                message.push_str(&note);
+            }
+            return Err(message);
+        }
+    };
+    let _ = db;
+
+    if json {
+        let mut value =
+            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "company_id".to_string(),
+                serde_json::Value::String(company.clone()),
+            );
+            object.insert(
+                "tracking_id".to_string(),
+                serde_json::Value::String(tracking_id.clone()),
+            );
+        }
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
+    let _ = writeln!(
+        out,
+        "发送意图 {}  草稿 {}  文本修订 {}",
+        outcome.send_intent_id, outcome.draft_id, outcome.text_revision
+    );
+    let _ = writeln!(
+        out,
+        "依据证据修订 {}  渠道 {}  状态 {}",
+        outcome.evidence_revision, outcome.target_channel, outcome.status
+    );
+    let _ = writeln!(
+        out,
+        "送达状态 unknown：本次只登记意图，**没有渠道调用、没有外发**；渠道结果要另查。"
+    );
+    if outcome.replayed {
+        let _ = writeln!(out, "本次是重放：返回首次受理的结果，没有第二个意图。");
+    }
+    Ok(out)
+}
+
+/// `bod tracking dispatch`：受理制品分发意图（P10 2.1）。只登记六项绑定，不外调。
+fn tracking_dispatch(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_dispatch::{AcceptDispatchCommand, NewDispatch};
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut tracking_id: Option<String> = None;
+    let mut target_id: Option<String> = None;
+    let mut project_id: Option<String> = None;
+    let mut artifact_revision: Option<String> = None;
+    let mut verdict: Option<String> = None;
+    let mut verdict_evidence: Option<String> = None;
+    let mut channel: Option<String> = None;
+    let mut dest_environment: Option<String> = None;
+    let mut dest_identity: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--id" => {
+                tracking_id = Some(flag_arg(flags, index, "--id")?);
+                index += 2;
+            }
+            "--target" => {
+                target_id = Some(flag_arg(flags, index, "--target")?);
+                index += 2;
+            }
+            "--project" => {
+                project_id = Some(flag_arg(flags, index, "--project")?);
+                index += 2;
+            }
+            "--artifact-revision" => {
+                artifact_revision = Some(flag_arg(flags, index, "--artifact-revision")?);
+                index += 2;
+            }
+            "--verdict" => {
+                verdict = Some(flag_arg(flags, index, "--verdict")?);
+                index += 2;
+            }
+            "--verdict-evidence" => {
+                verdict_evidence = Some(flag_arg(flags, index, "--verdict-evidence")?);
+                index += 2;
+            }
+            "--channel" => {
+                channel = Some(flag_arg(flags, index, "--channel")?);
+                index += 2;
+            }
+            "--dest-environment" => {
+                dest_environment = Some(flag_arg(flags, index, "--dest-environment")?);
+                index += 2;
+            }
+            "--dest-identity" => {
+                dest_identity = Some(flag_arg(flags, index, "--dest-identity")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--as" => {
+                return Err(
+                    "dispatch 不接受 --as：主体由本机账户确定，自报会让对外动作归属可改写。"
+                        .to_string(),
+                );
+            }
+            other => return Err(format!("tracking dispatch 不支持参数 {other}\n\n{USAGE}")),
+        }
+    }
+    let db = db.ok_or_else(|| format!("tracking dispatch 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let tracking_id =
+        tracking_id.ok_or_else(|| format!("tracking dispatch 需要 --id <跟踪项>\n\n{USAGE}"))?;
+    let target_id =
+        target_id.ok_or_else(|| format!("tracking dispatch 需要 --target <目标 ID>\n\n{USAGE}"))?;
+    let project_id =
+        project_id.ok_or_else(|| format!("tracking dispatch 需要 --project <项目>\n\n{USAGE}"))?;
+    let artifact_revision = artifact_revision.ok_or_else(|| {
+        format!("tracking dispatch 需要 --artifact-revision <已接受制品版本>\n\n{USAGE}")
+    })?;
+    let verdict =
+        verdict.ok_or_else(|| format!("tracking dispatch 需要 --verdict <当前判定>\n\n{USAGE}"))?;
+    let verdict_evidence = verdict_evidence.ok_or_else(|| {
+        format!("tracking dispatch 需要 --verdict-evidence <判定依据的证据修订>\n\n{USAGE}")
+    })?;
+    let channel =
+        channel.ok_or_else(|| format!("tracking dispatch 需要 --channel <获准通道>\n\n{USAGE}"))?;
+    let dest_environment = dest_environment
+        .ok_or_else(|| format!("tracking dispatch 需要 --dest-environment <环境>\n\n{USAGE}"))?;
+    let dest_identity = dest_identity
+        .ok_or_else(|| format!("tracking dispatch 需要 --dest-identity <部署身份>\n\n{USAGE}"))?;
+
+    let principal = cli_principal()?;
+    let actor_id = principal.id.as_str().to_string();
+    let now = now_ms();
+    let command = AcceptDispatchCommand {
+        dispatch: NewDispatch {
+            company_id: company.clone(),
+            project_id: project_id.clone(),
+            tracking_id: tracking_id.clone(),
+            target_id: target_id.clone(),
+            artifact_revision: artifact_revision.clone(),
+            verdict: verdict.clone(),
+            verdict_evidence_revision: verdict_evidence.clone(),
+            channel: channel.clone(),
+            dest_environment: dest_environment.clone(),
+            dest_identity: dest_identity.clone(),
+            actor_id: actor_id.clone(),
+        },
+        correlation_id: correlation
+            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now)),
+        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now)),
+    };
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("tracking dispatch 打开数据库失败：{err}"))?;
+    let trace = RejectionTrace {
+        company_id: command.dispatch.company_id.as_str(),
+        actor_id: command.dispatch.actor_id.as_str(),
+        correlation_id: command.correlation_id.as_str(),
+        decided_at: command.decided_at.as_str(),
+        project_id: Some(command.dispatch.project_id.as_str()),
+    };
+    // 2.4：拒绝必须先回滚业务事务，再在事务外 `trace_write_rejection`。
+    let outcome = match commit_or_rollback(&mut store, |uow| {
+        uow.accept_delivery_dispatch(&command, now)
+    }) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let hint = match &err {
+                bod_app::store::StoreError::Dispatch(
+                    bod_app::delivery_dispatch::DispatchError::ArtifactNotAccepted { .. },
+                ) => "\n下一步：先接受该制品版本，再带着同一修订来分发。".to_string(),
+                bod_app::store::StoreError::Dispatch(
+                    bod_app::delivery_dispatch::DispatchError::VerdictMissing { .. }
+                    | bod_app::delivery_dispatch::DispatchError::VerdictMismatch { .. },
+                ) => {
+                    "\n下一步：用 `bod tracking --db <path> --id <跟踪项> --json` 读当前判定再回传。"
+                        .to_string()
+                }
+                bod_app::store::StoreError::Dispatch(
+                    bod_app::delivery_dispatch::DispatchError::TargetUnauthorized { .. }
+                    | bod_app::delivery_dispatch::DispatchError::ApprovalRequired { .. }
+                    | bod_app::delivery_dispatch::DispatchError::PolicyMissing { .. },
+                ) => "\n下一步：由项目负责人授予该目的地（必要时留下逐次批准）后再受理。".to_string(),
+                _ => String::new(),
+            };
+            let mut message = write_failure(&err, hint);
+            if let Some(note) = trace_write_rejection(
+                &store,
+                bod_app::audit_log::AuditAction::CreateDispatch,
+                &trace,
+                &err,
+            ) {
+                message.push_str(&note);
+            }
+            return Err(message);
+        }
+    };
+
+    if json {
+        let value = serde_json::json!({
+            "dispatch_id": outcome.dispatch_id,
+            "company_id": company,
+            "project_id": outcome.project_id,
+            "tracking_id": outcome.tracking_id,
+            "target_id": outcome.target_id,
+            "artifact_revision": outcome.artifact_revision,
+            "verdict": outcome.verdict,
+            "verdict_evidence_revision": outcome.verdict_evidence_revision,
+            "channel": outcome.channel,
+            "dest_environment": outcome.dest_environment,
+            "dest_identity": outcome.dest_identity,
+            "replayed": outcome.replayed,
+            "delivery_status": "unknown",
+        });
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
+    let _ = writeln!(
+        out,
+        "分发意图 {}  目标 {}  制品 {}",
+        outcome.dispatch_id, outcome.target_id, outcome.artifact_revision
+    );
+    let _ = writeln!(
+        out,
+        "判定 {}  通道 {}  目的地 {}:{}",
+        outcome.verdict, outcome.channel, outcome.dest_environment, outcome.dest_identity
+    );
+    let _ = writeln!(
+        out,
+        "送达状态 unknown：本次只登记意图，**没有渠道调用、没有外发**。"
+    );
+    if outcome.replayed {
+        let _ = writeln!(
+            out,
+            "本次是重放：同一组绑定返回首次受理的结果，没有第二行。"
+        );
+    }
+    Ok(out)
+}
+
+/// `bod tracking dispatch-check`：出站前按原绑定重验（P10 2.2）。不外发。
+fn tracking_dispatch_check(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_dispatch::RecheckDispatchCommand;
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut dispatch_id: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--dispatch" => {
+                dispatch_id = Some(flag_arg(flags, index, "--dispatch")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => {
+                return Err(format!(
+                    "tracking dispatch-check 不支持参数 {other}\n\n{USAGE}"
+                ));
+            }
+        }
+    }
+    let db =
+        db.ok_or_else(|| format!("tracking dispatch-check 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let dispatch_id = dispatch_id
+        .ok_or_else(|| format!("tracking dispatch-check 需要 --dispatch <分发意图>\n\n{USAGE}"))?;
+    let principal = cli_principal()?;
+    let actor_id = principal.id.as_str().to_string();
+    let now = now_ms();
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("tracking dispatch-check 打开数据库失败：{err}"))?;
+    let correlation_id =
+        correlation.unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now));
+    let decided_at = decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now));
+    let command = RecheckDispatchCommand {
+        company_id: company.clone(),
+        dispatch_id: dispatch_id.clone(),
+        actor_id: actor_id.clone(),
+        correlation_id: correlation_id.clone(),
+        decided_at: decided_at.clone(),
+    };
+    let attempted = {
+        let uow = store
+            .transaction()
+            .map_err(|err| format!("开启事务失败：{err}"))?;
+        let attempted = uow.recheck_delivery_dispatch(&command, now);
+        uow.commit().map_err(|err| format!("提交失败：{err}"))?;
+        attempted
+    };
+    let outcome = match attempted {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let note = if err.as_code() == Some(bod_app::delivery_dispatch::BLOCKED_CODE) {
+                None
+            } else {
+                trace_write_rejection(
+                    &store,
+                    bod_app::audit_log::AuditAction::BlockDispatch,
+                    &RejectionTrace {
+                        company_id: &company,
+                        actor_id: &actor_id,
+                        correlation_id: &correlation_id,
+                        decided_at: &decided_at,
+                        project_id: None,
+                    },
+                    &err,
+                )
+            };
+            let mut message = write_failure(
+                &err,
+                "\n下一步：分发意图已转待复核、仍可查；核对通道策略或当前判定后再重新受理。\
+                     不要重发旧意图。"
+                    .to_string(),
+            );
+            if let Some(note) = note {
+                message.push_str(&note);
+            }
+            return Err(message);
+        }
+    };
+    if json {
+        let rendered =
+            serde_json::to_string(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "分发意图 {}  重验通过 {}",
+        outcome.dispatch_id, outcome.ready
+    );
+    let _ = writeln!(out, "{}", outcome.note);
+    Ok(out)
+}
+
+/// `bod tracking deploy-correct`：受理部署纠正意图（P11 2.2 / MP-T6）。只登记，不外发。
+///
+/// 与 `tracking correct`（P8 答复更正）是两条命令：那边改的是「发给客户的答复」，
+/// 绑发送意图与替代草稿；这边是「已落到环境的部署要回滚或重部署」，绑原分发行、
+/// 要独立授权，原行只被引用不被改写（design D3）。
+///
+/// 安装点接受的四项输入**刻意很少**：原动作、获准修订、授权、幂等键。目标与目的地
+/// 由原动作决定，不接受调用方另填——MP-T6 要防的正是「纠正时把东西投到另一个地方」。
+fn tracking_deploy_correct(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_deploy_correction::{AcceptDeployCorrectionCommand, NewDeployCorrection};
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut original: Option<String> = None;
+    let mut revision: Option<String> = None;
+    let mut grant: Option<String> = None;
+    let mut approval: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--dispatch" => {
+                original = Some(flag_arg(flags, index, "--dispatch")?);
+                index += 2;
+            }
+            "--revision" => {
+                revision = Some(flag_arg(flags, index, "--revision")?);
+                index += 2;
+            }
+            "--grant" => {
+                grant = Some(flag_arg(flags, index, "--grant")?);
+                index += 2;
+            }
+            "--approval" => {
+                approval = Some(flag_arg(flags, index, "--approval")?);
+                index += 2;
+            }
+            "--key" => {
+                key = Some(flag_arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--as" => {
+                return Err(
+                    "deploy-correct 不接受 --as：纠正的请求人由本机账户确定，自报会让这次部署的\
+                     归属可改写。"
+                        .to_string(),
+                );
+            }
+            "--target" | "--dest-environment" | "--dest-identity" => {
+                return Err(
+                    "deploy-correct 不接受目标或目的地参数：纠正只能针对原动作的那个目标与\
+                     目的地，另行指定就等于把纠正变成一次新分发。"
+                        .to_string(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "tracking deploy-correct 不支持参数 {other}\n\n{USAGE}"
+                ));
+            }
+        }
+    }
+    let db =
+        db.ok_or_else(|| format!("tracking deploy-correct 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let original = original.ok_or_else(|| {
+        format!("tracking deploy-correct 需要 --dispatch <原分发意图>\n\n{USAGE}")
+    })?;
+    let revision = revision
+        .ok_or_else(|| format!("tracking deploy-correct 需要 --revision <获准修订>\n\n{USAGE}"))?;
+    let grant = grant
+        .ok_or_else(|| format!("tracking deploy-correct 需要 --grant <部署授予>\n\n{USAGE}"))?;
+    let key =
+        key.ok_or_else(|| format!("tracking deploy-correct 需要 --key <幂等键>\n\n{USAGE}"))?;
+
+    let principal = cli_principal()?;
+    let actor_id = principal.id.as_str().to_string();
+    let now = now_ms();
+    let command = AcceptDeployCorrectionCommand {
+        correction: NewDeployCorrection {
+            company_id: company.clone(),
+            original_dispatch_id: original.clone(),
+            approved_revision: revision.clone(),
+            grant_id: grant.clone(),
+            approval_id: approval.clone(),
+            idempotency_key: key.clone(),
+            requested_by: actor_id.clone(),
+        },
+        correlation_id: correlation
+            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now)),
+        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now)),
+    };
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("tracking deploy-correct 打开数据库失败：{err}"))?;
+    // 拒绝留痕要挂到项目上，但拒绝发生时原动作可能根本不存在——那时 `None` 是事实。
+    let project = store
+        .dispatch_project_of(company.as_str(), original.as_str())
+        .map_err(|err| format!("tracking deploy-correct 读原动作失败：{err}"))?;
+    let trace = RejectionTrace {
+        company_id: company.as_str(),
+        actor_id: actor_id.as_str(),
+        correlation_id: command.correlation_id.as_str(),
+        decided_at: command.decided_at.as_str(),
+        project_id: project.as_deref(),
+    };
+    let outcome = match commit_or_rollback(&mut store, |uow| {
+        uow.accept_deploy_correction(&command, now)
+    }) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            use bod_app::delivery_deploy_correction::DeployCorrectionError as Dce;
+            let hint = match &err {
+                bod_app::store::StoreError::DeployCorrection(Dce::OriginalOutcomeUnknown {
+                    ..
+                }) => "\n下一步：先用回执或环境证据确认这次分发到底有没有落地；对账完成前既不要重发，也不要另起纠正。"
+                    .to_string(),
+                bod_app::store::StoreError::DeployCorrection(Dce::OriginalNotFound {
+                    ..
+                }) => "\n下一步：核对 --dispatch 是否抄错；该跟踪项的分发记录可用 `bod tracking versions` 查看。"
+                    .to_string(),
+                bod_app::store::StoreError::DeployCorrection(Dce::RevisionNotAccepted {
+                    ..
+                }) => "\n下一步：先接受该制品版本（验收记录未被取代），再带着同一修订来纠正。"
+                    .to_string(),
+                bod_app::store::StoreError::DeployCorrection(
+                    Dce::GrantNotLive { .. }
+                    | Dce::ApprovalRequired { .. }
+                    | Dce::ApprovalNotOfGrant { .. }
+                    | Dce::PolicyMissing { .. }
+                    | Dce::PolicyDisabled { .. },
+                ) => "\n下一步：由项目负责人为该目的地补一条当前有效的授予（必要时留下逐次批准）后再提交。"
+                    .to_string(),
+                bod_app::store::StoreError::DeployCorrection(Dce::IdempotencyConflict {
+                    ..
+                }) => "\n下一步：重放请原样重提；要改内容就换 --key。".to_string(),
+                _ => String::new(),
+            };
+            let mut message = write_failure(&err, hint);
+            if let Some(note) = trace_write_rejection(
+                &store,
+                bod_app::audit_log::AuditAction::CreateDeployCorrection,
+                &trace,
+                &err,
+            ) {
+                message.push_str(&note);
+            }
+            return Err(message);
+        }
+    };
+
+    if json {
+        let value = serde_json::json!({
+            "correction_id": outcome.correction_id,
+            "company_id": outcome.company_id,
+            "project_id": outcome.project_id,
+            "tracking_id": outcome.tracking_id,
+            "target_id": outcome.target_id,
+            "original_dispatch_id": outcome.original_dispatch_id,
+            "approved_revision": outcome.approved_revision,
+            "grant_id": outcome.grant_id,
+            "approval_id": outcome.approval_id,
+            "dest_environment": outcome.dest_environment,
+            "dest_identity": outcome.dest_identity,
+            "replayed": outcome.replayed,
+            "outbound": "none",
+        });
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
+    let _ = writeln!(
+        out,
+        "纠正 {}  原分发 {}  目标 {}",
+        outcome.correction_id, outcome.original_dispatch_id, outcome.target_id
+    );
+    let _ = writeln!(
+        out,
+        "获准修订 {}  目的地 {}:{}",
+        outcome.approved_revision, outcome.dest_environment, outcome.dest_identity
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        if outcome.replayed {
+            "同一幂等键重放：未新增行，原分发行也未改写。"
+        } else {
+            "已登记纠正意图：原分发行未被改写；本次未外发，落地与否要看环境证据。"
+        }
+    );
+    Ok(out)
+}
+
+/// `bod tracking send-check`：出站工作者的重验点，**不执行外发**。
+/// 重验通过只表示可以进入渠道；本仓没有渠道调用点，所以输出会明说「未外发」。
+fn tracking_send_check(flags: &[String]) -> Result<String, String> {
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut intent: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--intent" => {
+                intent = Some(flag_arg(flags, index, "--intent")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => return Err(format!("tracking send-check 不支持参数 {other}\n\n{USAGE}")),
+        }
+    }
+    let db = db.ok_or_else(|| format!("tracking send-check 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let intent =
+        intent.ok_or_else(|| format!("tracking send-check 需要 --intent <发送意图>\n\n{USAGE}"))?;
+    let principal = cli_principal()?;
+    let actor_id = principal.id.as_str().to_string();
+    let now = now_ms();
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("tracking send-check 打开数据库失败：{err}"))?;
+    let facts = store
+        .stage_facts(&company, &principal.id)
+        .map_err(|err| format!("授权事实装配失败（{}）：{}", err.as_code(), err.explain()))?;
+    // 链 ID 与时刻先算成 String：拒绝留痕要用同一份，`unwrap_or_else` 就地消费掉
+    // `Option` 之后，事后补审计就只能另起一个 ID——那会把一次动作劈成两件。
+    let correlation_id =
+        correlation.unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now));
+    let decided_at = decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now));
+    let attempted = {
+        let uow = store
+            .transaction()
+            .map_err(|err| format!("开启事务失败：{err}"))?;
+        // 与受理点同理：阻断时状态变更先提交，再返回错误。
+        let attempted = uow.recheck_send_intent(
+            &company,
+            &intent,
+            &facts,
+            &actor_id,
+            &correlation_id,
+            &decided_at,
+            now,
+        );
+        uow.commit().map_err(|err| format!("提交失败：{err}"))?;
+        attempted
+    };
+    let outcome = match attempted {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            // 阻断路径已在同一段已提交事务里写过 `block-send` 审计（带真实原因），
+            // 这里再补一条 `denied` 会把一次阻断记成两条。只有**零写入**的拒绝
+            // （意图不存在、状态本就不适用）才需要补留痕。
+            let note = if err.as_code() == Some(bod_app::delivery_send::BLOCKED_CODE) {
+                None
+            } else {
+                trace_write_rejection(
+                    &store,
+                    bod_app::audit_log::AuditAction::BlockSend,
+                    &RejectionTrace {
+                        company_id: &company,
+                        actor_id: &actor_id,
+                        correlation_id: &correlation_id,
+                        decided_at: &decided_at,
+                        // 走到这里还没读到跟踪项：项目范围如实留空。
+                        project_id: None,
+                    },
+                    &err,
+                )
+            };
+            let mut message = write_failure(
+                &err,
+                "\n下一步：意图与草稿已转待重审、仍可查；核对差异后重新审签。\
+                     不要重发旧意图。"
+                    .to_string(),
+            );
+            if let Some(note) = note {
+                message.push_str(&note);
+            }
+            return Err(message);
+        }
+    };
+    if json {
+        let rendered =
+            serde_json::to_string(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "发送意图 {}  重验通过 {}",
+        outcome.send_intent_id, outcome.ready
+    );
+    let _ = writeln!(out, "{}", outcome.note);
+    Ok(out)
+}
+
+/// `bod tracking send-reconcile`：回包丢失后的对账登记，不推断送达。
+fn tracking_send_reconcile(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_send::ReconcileResult;
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut intent: Option<String> = None;
+    let mut result: Option<ReconcileResult> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--intent" => {
+                intent = Some(flag_arg(flags, index, "--intent")?);
+                index += 2;
+            }
+            "--result" => {
+                let text = flag_arg(flags, index, "--result")?;
+                result =
+                    Some(ReconcileResult::parse(&text).map_err(|err| {
+                        format!("{}（{}）\n\n{USAGE}", err.explain(), err.code())
+                    })?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => {
+                return Err(format!(
+                    "tracking send-reconcile 不支持参数 {other}\n\n{USAGE}"
+                ));
+            }
+        }
+    }
+    let db =
+        db.ok_or_else(|| format!("tracking send-reconcile 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let intent = intent
+        .ok_or_else(|| format!("tracking send-reconcile 需要 --intent <发送意图>\n\n{USAGE}"))?;
+    let result = result.ok_or_else(|| {
+        format!("tracking send-reconcile 需要 --result unknown|not-dispatched\n\n{USAGE}")
+    })?;
+    let principal = cli_principal()?;
+    let actor_id = principal.id.as_str().to_string();
+    let now = now_ms();
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("tracking send-reconcile 打开数据库失败：{err}"))?;
+    let correlation_id =
+        correlation.unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now));
+    let decided_at = decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now));
+    let attempted = {
+        let uow = store
+            .transaction()
+            .map_err(|err| format!("开启事务失败：{err}"))?;
+        let attempted = uow.reconcile_send_intent(
+            &company,
+            &intent,
+            result,
+            &actor_id,
+            &correlation_id,
+            &decided_at,
+            now,
+        );
+        match attempted {
+            Ok(_) => {
+                uow.commit().map_err(|err| format!("提交失败：{err}"))?;
+            }
+            // 对账被拒时一行都没写：让 `uow` 析构回滚，再在事务之外补留痕。
+            Err(_) => drop(uow),
+        }
+        attempted
+    };
+    let outcome = match attempted {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let note = trace_write_rejection(
+                &store,
+                bod_app::audit_log::AuditAction::ReconcileSend,
+                &RejectionTrace {
+                    company_id: &company,
+                    actor_id: &actor_id,
+                    correlation_id: &correlation_id,
+                    decided_at: &decided_at,
+                    // 对账被拒多半是「意图不存在」：项目范围无从得知，如实留空。
+                    project_id: None,
+                },
+                &err,
+            );
+            let mut message = write_failure(&err, String::new());
+            if let Some(note) = note {
+                message.push_str(&note);
+            }
+            return Err(message);
+        }
+    };
+    if json {
+        let rendered =
+            serde_json::to_string(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "发送意图 {}  对账 {}",
+        outcome.send_intent_id, outcome.result
+    );
+    let _ = writeln!(out, "意图状态 {}  送达状态 unknown", outcome.intent_status);
+    let _ = writeln!(out, "{}", outcome.note);
+    Ok(out)
+}
+
+/// `bod tracking correct`：追加更正对象（P8 7.2.1）。
+///
+/// **谁在什么时候跑它**：原先那版答复的依据被撤回、或需要用新答复替代旧答复时，
+/// 本机操作者用它留下一条独立更正记录。它不是「重发」，也不是「改草稿」：
+/// 原答复、原证据引用、原时点确认全部保留。
+///
+/// 刻意不提供 `--coverage`：覆盖范围由系统判定。仓里没有渠道登记表，
+/// 一份下游列表不能证明穷举，所以当前恒 `partial`——调用方说「已全部通知」无效。
+/// 也不提供投递动作：没有渠道适配器时写「已送达」就是造数据。
+fn tracking_correct(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_correction::{
+        CorrectionError, CorrectionOperation, CreateCorrectionCommand,
+    };
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut tracking_id: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut previous: Option<String> = None;
+    let mut operation: Option<CorrectionOperation> = None;
+    let mut reason: Option<String> = None;
+    let mut replacement = String::new();
+    let mut targets: Vec<bod_app::delivery_api::TargetRef> = Vec::new();
+    let mut downstreams: Vec<String> = Vec::new();
+    let mut downstream_open = false;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--id" => {
+                tracking_id = Some(flag_arg(flags, index, "--id")?);
+                index += 2;
+            }
+            "--key" => {
+                key = Some(flag_arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--previous" => {
+                previous = Some(flag_arg(flags, index, "--previous")?);
+                index += 2;
+            }
+            "--operation" => {
+                let text = flag_arg(flags, index, "--operation")?;
+                operation = Some(CorrectionOperation::parse(&text).ok_or_else(|| {
+                    format!("--operation 只接受 withdraw 或 supersede，收到 {text}")
+                })?);
+                index += 2;
+            }
+            "--reason" => {
+                reason = Some(flag_arg(flags, index, "--reason")?);
+                index += 2;
+            }
+            "--replacement" => {
+                replacement = flag_arg(flags, index, "--replacement")?;
+                index += 2;
+            }
+            "--target" => {
+                targets.push(parse_target(&flag_arg(flags, index, "--target")?)?);
+                index += 2;
+            }
+            "--downstream" => {
+                downstreams.push(flag_arg(flags, index, "--downstream")?);
+                index += 2;
+            }
+            "--downstream-open" => {
+                downstream_open = true;
+                index += 1;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--as" => {
+                return Err(
+                    "correct 不接受 --as：主体由本机账户确定，自报会让更正归属可改写。".to_string(),
+                );
+            }
+            other => return Err(format!("tracking correct 不支持参数 {other}\n\n{USAGE}")),
+        }
+    }
+    let db = db.ok_or_else(|| format!("tracking correct 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let tracking_id =
+        tracking_id.ok_or_else(|| format!("tracking correct 需要 --id <跟踪项>\n\n{USAGE}"))?;
+    let key = key.ok_or_else(|| format!("tracking correct 需要 --key <幂等键>\n\n{USAGE}"))?;
+    let previous = previous
+        .ok_or_else(|| format!("tracking correct 需要 --previous <发送意图>\n\n{USAGE}"))?;
+    let operation =
+        operation.ok_or_else(|| format!("tracking correct 需要 --operation\n\n{USAGE}"))?;
+    let reason =
+        reason.ok_or_else(|| format!("tracking correct 需要 --reason <原因>\n\n{USAGE}"))?;
+
+    let principal = cli_principal()?;
+    let actor_id = principal.id.as_str().to_string();
+    let now = now_ms();
+    let command = CreateCorrectionCommand {
+        idempotency_key: key,
+        company_id: company.clone(),
+        tracking_id: tracking_id.clone(),
+        previous_send_intent_id: previous,
+        operation,
+        reason,
+        affected: targets,
+        replacement_draft_id: replacement,
+        known_downstreams: downstreams,
+        downstreams_open: downstream_open,
+        actor_id,
+        correlation_id: correlation
+            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now)),
+        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now)),
+    };
+
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("tracking correct 打开数据库失败：{err}"))?;
+    let trace = RejectionTrace {
+        company_id: command.company_id.as_str(),
+        actor_id: command.actor_id.as_str(),
+        correlation_id: command.correlation_id.as_str(),
+        decided_at: command.decided_at.as_str(),
+        project_id: None,
+    };
+    let attempted = {
+        let uow = store
+            .transaction()
+            .map_err(|err| format!("开启事务失败：{err}"))?;
+        let attempted = uow.create_delivery_correction(&command, now);
+        uow.commit().map_err(|err| format!("提交失败：{err}"))?;
+        attempted
+    };
+    let outcome = match attempted {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let hint = match &err {
+                bod_app::store::StoreError::Correction(
+                    CorrectionError::PreviousNotFound(_),
+                ) => "\n下一步：--previous 必须是 `bod tracking send` 返回的 send_intent_id，且属于这条跟踪项。".to_string(),
+                bod_app::store::StoreError::Correction(
+                    CorrectionError::ReplacementNotFound(_),
+                ) => "\n下一步：supersede 的 --replacement 必须是同一跟踪项下 `bod tracking draft` 产出的草稿 ID。".to_string(),
+                bod_app::store::StoreError::Correction(
+                    CorrectionError::TargetNotFound(_),
+                ) => "\n下一步：先用 `bod tracking link` 把该客户目标挂到这条跟踪项；更正不会凭空建客户记录。".to_string(),
+                bod_app::store::StoreError::Correction(
+                    CorrectionError::SupersedeNeedsReplacement,
+                ) => "\n下一步：supersede 必须给 --replacement；只要撤回请用 --operation withdraw。".to_string(),
+                _ => String::new(),
+            };
+            let mut message = write_failure(&err, hint);
+            if let Some(note) = trace_write_rejection(
+                &store,
+                bod_app::audit_log::AuditAction::CreateCorrection,
+                &trace,
+                &err,
+            ) {
+                message.push_str(&note);
+            }
+            return Err(message);
+        }
+    };
+
+    if json {
+        let rendered =
+            serde_json::to_string(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
+    let _ = writeln!(
+        out,
+        "更正 {}  跟踪项 {}  操作 {}",
+        outcome.correction_id, outcome.tracking_id, outcome.operation
+    );
+    let _ = writeln!(
+        out,
+        "被更正意图 {}  覆盖 {}  状态 {}",
+        outcome.previous_send_intent_id, outcome.coverage, outcome.status
+    );
+    let _ = writeln!(
+        out,
+        "受影响目标 {}  已知下游 {}（均为待通知，未尝试投递）",
+        outcome.affected_count, outcome.downstream_count
+    );
+    if outcome.replayed {
+        let _ = writeln!(out, "幂等重放：返回首次执行结果，未新增记录。");
+    }
+    Ok(out)
+}
+
+/// 登记一条持续观察委任（P8 7.3.1）。
+///
+/// 六要素缺一不可：目标、期限、频率、预算、允许动作、停止条件。缺委任时
+/// `tracking observe --delegation` 无从启动；一次性补证不需要委任，也不该被这条闸门挡住。
+/// 被委任主体由 `--principal` 明写（这是委任的内容），而记录人仍由本机账户确定。
+fn tracking_delegate(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_delegation::CreateDelegationCommand;
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut tracking_id: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut target: Option<bod_app::delivery_api::TargetRef> = None;
+    let mut principal: Option<String> = None;
+    let mut expires_at_raw: Option<String> = None;
+    let mut frequency_secs: Option<i64> = None;
+    let mut budget: Option<i64> = None;
+    let mut allowed_actions: Vec<String> = Vec::new();
+    let mut stop_conditions: Vec<String> = Vec::new();
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--id" => {
+                tracking_id = Some(flag_arg(flags, index, "--id")?);
+                index += 2;
+            }
+            "--key" => {
+                key = Some(flag_arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--target" => {
+                if target.is_some() {
+                    return Err(
+                        "delegate 只接受一个 --target：一条委任对应一个客户目标".to_string()
+                    );
+                }
+                target = Some(parse_target(&flag_arg(flags, index, "--target")?)?);
+                index += 2;
+            }
+            "--principal" => {
+                principal = Some(flag_arg(flags, index, "--principal")?);
+                index += 2;
+            }
+            "--expires-at" => {
+                expires_at_raw = Some(flag_arg(flags, index, "--expires-at")?);
+                index += 2;
+            }
+            "--frequency-secs" => {
+                frequency_secs = Some(
+                    flag_arg(flags, index, "--frequency-secs")?
+                        .parse::<i64>()
+                        .map_err(|err| format!("--frequency-secs 必须是整数秒：{err}"))?,
+                );
+                index += 2;
+            }
+            "--budget" => {
+                budget = Some(
+                    flag_arg(flags, index, "--budget")?
+                        .parse::<i64>()
+                        .map_err(|err| format!("--budget 必须是整数条数：{err}"))?,
+                );
+                index += 2;
+            }
+            "--allowed-action" => {
+                allowed_actions.push(flag_arg(flags, index, "--allowed-action")?);
+                index += 2;
+            }
+            "--stop-condition" => {
+                stop_conditions.push(flag_arg(flags, index, "--stop-condition")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--as" => {
+                return Err("delegate 不接受 --as：记录人由本机账户确定。--principal 是委任的主体，不是自报记录人。".to_string());
+            }
+            other => return Err(format!("tracking delegate 不支持参数 {other}\n\n{USAGE}")),
+        }
+    }
+    let db = db.ok_or_else(|| format!("tracking delegate 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let tracking_id =
+        tracking_id.ok_or_else(|| format!("tracking delegate 需要 --id <跟踪项>\n\n{USAGE}"))?;
+    let key = key.ok_or_else(|| format!("tracking delegate 需要 --key <幂等键>\n\n{USAGE}"))?;
+    let target = target.ok_or_else(|| {
+        format!("tracking delegate 需要恰好一个 --target <客户>:<环境>[:<部署单元>]\n\n{USAGE}")
+    })?;
+    let principal =
+        principal.ok_or_else(|| format!("tracking delegate 需要 --principal <主体>\n\n{USAGE}"))?;
+    let expires_at_raw = expires_at_raw.ok_or_else(|| {
+        format!(
+            "tracking delegate 需要 --expires-at <RFC3339>：没有期限的持续观察不会自己停\n\n{USAGE}"
+        )
+    })?;
+    // 解析在 CLI 做一次，模块再解析一次：两处都从同一个纯函数取结果，不会分叉。
+    let (expires_at, _) = bod_app::delivery_observation::parse_observed_at(&expires_at_raw)
+        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
+    let frequency_secs = frequency_secs
+        .ok_or_else(|| format!("tracking delegate 需要 --frequency-secs <秒>\n\n{USAGE}"))?;
+    let budget =
+        budget.ok_or_else(|| format!("tracking delegate 需要 --budget <条数>\n\n{USAGE}"))?;
+
+    let actor = cli_principal()?;
+    let now = now_ms();
+    let command = CreateDelegationCommand {
+        idempotency_key: key,
+        company_id: company.clone(),
+        tracking_id: tracking_id.clone(),
+        target: target.clone(),
+        principal_id: principal,
+        expires_at,
+        frequency_secs,
+        budget,
+        allowed_actions,
+        stop_conditions,
+        actor_id: actor.id.as_str().to_string(),
+        correlation_id: correlation
+            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now)),
+        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now)),
+    };
+
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("tracking delegate 打开数据库失败：{err}"))?;
+    let trace = RejectionTrace {
+        company_id: command.company_id.as_str(),
+        actor_id: command.actor_id.as_str(),
+        correlation_id: command.correlation_id.as_str(),
+        decided_at: command.decided_at.as_str(),
+        project_id: None,
+    };
+    let attempted = {
+        let uow = store
+            .transaction()
+            .map_err(|err| format!("开启事务失败：{err}"))?;
+        let attempted = uow.create_observation_delegation(&command, now);
+        uow.commit().map_err(|err| format!("提交失败：{err}"))?;
+        attempted
+    };
+    let outcome = match attempted {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let hint = match &err {
+                bod_app::store::StoreError::Delegation(
+                    bod_app::delivery_delegation::DelegationError::TargetNotFound(_),
+                ) => "\n下一步：先用 `bod tracking link` 把该目标挂到这条跟踪项；委任不会凭空建客户记录。".to_string(),
+                _ => String::new(),
+            };
+            let mut message = write_failure(&err, hint);
+            if let Some(note) = trace_write_rejection(
+                &store,
+                bod_app::audit_log::AuditAction::CreateDelegation,
+                &trace,
+                &err,
+            ) {
+                message.push_str(&note);
+            }
+            return Err(message);
+        }
+    };
+
+    if json {
+        let rendered =
+            serde_json::to_string(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
+    let _ = writeln!(
+        out,
+        "委任 {}  跟踪项 {}  主体 {}",
+        outcome.delegation_id, outcome.tracking_id, outcome.principal_id
+    );
+    let _ = writeln!(
+        out,
+        "目标 {}  至 {}  当前状态 {}",
+        outcome.target_id, outcome.expires_at, outcome.state
+    );
+    if outcome.replayed {
+        let _ = writeln!(out, "幂等重放：返回首次执行结果，未新增记录。");
+    }
+    Ok(out)
+}
+
+/// 撤销持续观察委任（P8 7.3.3）。原委任不改写，撤权是另一条追加事件。
+fn tracking_delegate_revoke(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_delegation::RevokeDelegationCommand;
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut delegation_id: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--delegation" => {
+                delegation_id = Some(flag_arg(flags, index, "--delegation")?);
+                index += 2;
+            }
+            "--key" => {
+                key = Some(flag_arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--reason" => {
+                reason = Some(flag_arg(flags, index, "--reason")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--as" => {
+                return Err("delegate-revoke 不接受 --as：记录人由本机账户确定。".to_string());
+            }
+            other => {
+                return Err(format!(
+                    "tracking delegate-revoke 不支持参数 {other}\n\n{USAGE}"
+                ));
+            }
+        }
+    }
+    let db =
+        db.ok_or_else(|| format!("tracking delegate-revoke 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let delegation_id = delegation_id.ok_or_else(|| {
+        format!("tracking delegate-revoke 需要 --delegation <委任 ID>\n\n{USAGE}")
+    })?;
+    let key =
+        key.ok_or_else(|| format!("tracking delegate-revoke 需要 --key <幂等键>\n\n{USAGE}"))?;
+    let reason = reason
+        .ok_or_else(|| format!("tracking delegate-revoke 需要 --reason <原因>\n\n{USAGE}"))?;
+
+    let actor = cli_principal()?;
+    let now = now_ms();
+    let command = RevokeDelegationCommand {
+        idempotency_key: key,
+        company_id: company.clone(),
+        delegation_id: delegation_id.clone(),
+        reason,
+        actor_id: actor.id.as_str().to_string(),
+        correlation_id: correlation
+            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now)),
+        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now)),
+    };
+
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("tracking delegate-revoke 打开数据库失败：{err}"))?;
+    let trace = RejectionTrace {
+        company_id: command.company_id.as_str(),
+        actor_id: command.actor_id.as_str(),
+        correlation_id: command.correlation_id.as_str(),
+        decided_at: command.decided_at.as_str(),
+        project_id: None,
+    };
+    let attempted = {
+        let uow = store
+            .transaction()
+            .map_err(|err| format!("开启事务失败：{err}"))?;
+        let attempted = uow.revoke_observation_delegation(&command, now);
+        uow.commit().map_err(|err| format!("提交失败：{err}"))?;
+        attempted
+    };
+    let outcome = match attempted {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let hint = match &err {
+                bod_app::store::StoreError::Delegation(
+                    bod_app::delivery_delegation::DelegationError::AlreadyRevoked(_),
+                ) => "\n下一步：这条委任已撤销；历史仍可查。要恢复持续观察请登记一条新委任。"
+                    .to_string(),
+                _ => String::new(),
+            };
+            let mut message = write_failure(&err, hint);
+            if let Some(note) = trace_write_rejection(
+                &store,
+                bod_app::audit_log::AuditAction::RevokeDelegation,
+                &trace,
+                &err,
+            ) {
+                message.push_str(&note);
+            }
+            return Err(message);
+        }
+    };
+
+    if json {
+        let rendered =
+            serde_json::to_string(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
+    let _ = writeln!(
+        out,
+        "委任 {}  已撤销 {}  时间 {}",
+        outcome.delegation_id, outcome.revoked, outcome.revoked_at
+    );
+    if outcome.replayed {
+        let _ = writeln!(out, "幂等重放：返回首次执行结果，未新增记录。");
     }
     Ok(out)
 }
@@ -2378,6 +4590,1315 @@ fn serve(flags: &[String]) -> Result<String, String> {
 
     server.run().map_err(|err| format!("宿主运行失败：{err}"))?;
     Ok("控制面已停止，连接描述已移除\n".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// 项目协调（P9 4.5b）：装配 → 研判 → 规划 → 提交
+// ---------------------------------------------------------------------------
+//
+// 为什么这三步挤在**一个**命令里：§4.1 把研判定为「事务外」判定，而提交要在事务内
+// 做复核。拆成三个命令，就会有人把「研判时说的」当成「提交时的」，中间隔着的证据修订
+// 与授权变化没有任何地方能发现。前三步用只读连接读，提交在**一个**事务里做，
+// 保存点保证「业务写入与运行记录同生共死」（4.4）。
+//
+// 这个命令的退出码表示「这次运行跑完了并留下了记录」，**不表示改组成功**：
+// 结论可能是不提交（`Continue` / `Blocked`）或被拒（`Rejected`），三者都会写
+// `coordination_runs`。要不要据此做下一步，看输出里的「结论」与 `commit_outcome`。
+
+/// `bod tier`：计算档位的判定与记录（P9 §4.1 / tasks 5.2）。
+///
+/// 为什么需要这个入口：`bod-core::compute_tier` 是纯判定、`store::tiers` 是写入路径，
+/// 两者之间若没有生产入口，「档位会被记录」就只是一句计划——而 reach 也会把新模块
+/// 记成孤岛。
+fn tier(flags: &[String]) -> Result<String, String> {
+    match flags.first().map(String::as_str) {
+        Some("decide") => tier_decide(&flags[1..]),
+        None => Err(format!(
+            "tier 需要子命令：decide（按给定事实判一次档位，并按需写库）\n\n{USAGE}"
+        )),
+        Some(other) => Err(format!("tier 不支持子命令 {other}\n\n{USAGE}")),
+    }
+}
+
+/// 13 个触发事实的合法名。
+///
+/// **必须校验**：拼错一个名字会被当成「没观察到」，于是结论从「缺能力」悄悄变成
+/// 「快路径」——命令不报错，只是给出另一个答案。这是最不该静默的一类错误。
+const TIER_TRIGGER_NAMES: &[&str] = &[
+    "deterministic-input",
+    "evidence-valid",
+    "required-checks-available",
+    "counter-evidence",
+    "evidence-gap",
+    "incumbent-eligible",
+    "capability-missing",
+    "authorization-missing",
+    "handover-requested",
+    "check-value-declining",
+    "window-exhausted",
+    "budget-exhausted",
+    "rounds-exhausted",
+];
+
+/// `bod tier decide`。
+///
+/// 三个「事实开关」的分工：`--trigger` 表示该事实成立，`--missing` 表示查过但没有这条记录，
+/// `--unknown` 表示记录在但不足以判定。**都没写的事实按「没观察到」处理**（`Known(false)`），
+/// 这是安全的默认方向——它只会让结论更保守，不会凭空触发一次升档。
+fn tier_decide(flags: &[String]) -> Result<String, String> {
+    use bod_app::domain::compute_tier::{
+        self, AutonomyLevel, ComputeTier, ResumeCondition, RiskClass, TierInput, Triggers,
+    };
+    use bod_app::domain::coordination::Fact;
+    use bod_app::store::tiers::TierChangeRequest;
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut project: Option<String> = None;
+    let mut issue: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut required_raw: Option<String> = None;
+    let mut current_raw: Option<String> = None;
+    let mut ceiling_raw: Option<String> = None;
+    let mut autonomy_raw: Option<String> = None;
+    let mut risk_raw: Option<String> = None;
+    let mut window: Option<String> = None;
+    let mut policy = "policy-r1".to_string();
+    let mut resume_condition: Option<String> = None;
+    let mut resume_owner: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut fired: Vec<String> = Vec::new();
+    let mut unsettled: Vec<String> = Vec::new();
+    let mut absent: Vec<String> = Vec::new();
+    let mut dry_run = false;
+    let mut index = 0;
+
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--project" => {
+                project = Some(flag_arg(flags, index, "--project")?);
+                index += 2;
+            }
+            "--issue" => {
+                issue = Some(flag_arg(flags, index, "--issue")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--required" => {
+                required_raw = Some(flag_arg(flags, index, "--required")?);
+                index += 2;
+            }
+            "--current" => {
+                current_raw = Some(flag_arg(flags, index, "--current")?);
+                index += 2;
+            }
+            "--ceiling" => {
+                ceiling_raw = Some(flag_arg(flags, index, "--ceiling")?);
+                index += 2;
+            }
+            "--autonomy" => {
+                autonomy_raw = Some(flag_arg(flags, index, "--autonomy")?);
+                index += 2;
+            }
+            "--risk" => {
+                risk_raw = Some(flag_arg(flags, index, "--risk")?);
+                index += 2;
+            }
+            "--window" => {
+                window = Some(flag_arg(flags, index, "--window")?);
+                index += 2;
+            }
+            "--policy" => {
+                policy = flag_arg(flags, index, "--policy")?;
+                index += 2;
+            }
+            "--resume-condition" => {
+                resume_condition = Some(flag_arg(flags, index, "--resume-condition")?);
+                index += 2;
+            }
+            "--resume-owner" => {
+                resume_owner = Some(flag_arg(flags, index, "--resume-owner")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--trigger" => {
+                fired.push(flag_arg(flags, index, "--trigger")?);
+                index += 2;
+            }
+            "--unknown" => {
+                unsettled.push(flag_arg(flags, index, "--unknown")?);
+                index += 2;
+            }
+            "--missing" => {
+                absent.push(flag_arg(flags, index, "--missing")?);
+                index += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                index += 1;
+            }
+            other => return Err(format!("tier decide 不认识参数 {other}\n\n{USAGE}")),
+        }
+    }
+
+    for name in fired.iter().chain(unsettled.iter()).chain(absent.iter()) {
+        if !TIER_TRIGGER_NAMES.contains(&name.as_str()) {
+            return Err(format!(
+                "未知的触发事实 {name}：可用的是 {}\n\n{USAGE}",
+                TIER_TRIGGER_NAMES.join(", ")
+            ));
+        }
+    }
+
+    let db = db.ok_or_else(|| format!("tier decide 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let issue = issue.ok_or_else(|| format!("tier decide 需要 --issue <工作包>\n\n{USAGE}"))?;
+    // 主体从本机账户认，**不给命令行自报的口子**（与 `cli_principal` 同一条理由：
+    // 能改写主体就等于把审计归属交给调用方）。
+    let principal = cli_principal()?;
+    let actor = principal.id.as_str().to_string();
+    let window =
+        window.ok_or_else(|| format!("tier decide 需要 --window <观察窗口>\n\n{USAGE}"))?;
+
+    // 先打开库读当前档位：调用方手填 `--current` 是最容易错的一格——
+    // 填旧了会把「维持」判成「升档」，填新了会把「升档」判成「维持」。
+    // 所以默认从库里读，`--current` 只在需要显式覆盖时给。
+    // 代价：`--dry-run` 也会开库（不存在就建），因为它同样要知道当前档位才能判。
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("打开数据库失败：{err}"))?;
+    let existing = store
+        .latest_tier(&issue)
+        .map_err(|err| format!("读当前档位失败：{err}"))?;
+
+    let tier_arg = |flag: &str, raw: Option<&str>| -> Result<Option<ComputeTier>, String> {
+        match raw {
+            None => Ok(None),
+            Some(text) => ComputeTier::parse(text)
+                .map(Some)
+                .ok_or_else(|| format!("{flag} 只能是 G0 / G1 / G2 / G3，收到 {text}\n\n{USAGE}")),
+        }
+    };
+
+    let triggers = Triggers {
+        deterministic_input: fact_value("deterministic-input", &fired, &absent, &unsettled),
+        evidence_valid: fact_value("evidence-valid", &fired, &absent, &unsettled),
+        required_checks_available: fact_value(
+            "required-checks-available",
+            &fired,
+            &absent,
+            &unsettled,
+        ),
+        counter_evidence: fact_value("counter-evidence", &fired, &absent, &unsettled),
+        evidence_gap: fact_value("evidence-gap", &fired, &absent, &unsettled),
+        incumbent_eligible: fact_value("incumbent-eligible", &fired, &absent, &unsettled),
+        capability_missing: fact_value("capability-missing", &fired, &absent, &unsettled),
+        authorization_missing: fact_value("authorization-missing", &fired, &absent, &unsettled),
+        handover_requested: fired.iter().any(|item| item == "handover-requested"),
+        check_value_declining: fact_value("check-value-declining", &fired, &absent, &unsettled),
+        window_exhausted: fact_value("window-exhausted", &fired, &absent, &unsettled),
+        budget_exhausted: fact_value("budget-exhausted", &fired, &absent, &unsettled),
+        rounds_exhausted: fact_value("rounds-exhausted", &fired, &absent, &unsettled),
+    };
+
+    // 恢复条件与责任人必须成对：只给一半的话，「写明责任人」这条要求会落空一半。
+    let resume = match (resume_condition, resume_owner) {
+        (None, None) => None,
+        (Some(condition), Some(owner)) => Some(ResumeCondition { condition, owner }),
+        _ => {
+            return Err(format!(
+                "--resume-condition 与 --resume-owner 必须同时给（只给一半等于没写恢复条件）\n\n{USAGE}"
+            ));
+        }
+    };
+
+    let input = TierInput {
+        required: match tier_arg("--required", required_raw.as_deref())? {
+            Some(tier) => Fact::Known(tier),
+            // 不给 --required 就是「判不了」：判不了不该被当成 G0，那会让结论偏乐观。
+            None => Fact::Missing,
+        },
+        current: match tier_arg("--current", current_raw.as_deref())? {
+            // 显式给了就用给的（用于演练或纠正库里明显不对的值）。
+            Some(tier) => Some(tier),
+            // 否则取库里那行的值：这才让「重复触发且无新证据 → 维持」自然成立，
+            // 而不是每次都要调用方自己记住上次是哪一档。
+            None => existing.as_ref().and_then(|row| row.compute_tier),
+        },
+        ceiling: tier_arg("--ceiling", ceiling_raw.as_deref())?,
+        autonomy: match autonomy_raw.as_deref() {
+            None => Fact::Missing,
+            Some(text) => Fact::Known(AutonomyLevel::parse(text).ok_or_else(|| {
+                format!("--autonomy 只能是 L1 / L2 / L3，收到 {text}\n\n{USAGE}")
+            })?),
+        },
+        risk: match risk_raw.as_deref() {
+            None => Fact::Missing,
+            Some(text) => Fact::Known(RiskClass::parse(text).ok_or_else(|| {
+                format!("--risk 只能是 low / medium / high，收到 {text}\n\n{USAGE}")
+            })?),
+        },
+        triggers,
+        observation_window: window,
+        policy_revision: policy,
+        resume,
+    };
+
+    let decision = compute_tier::decide(&input);
+
+    let mut lines = vec![
+        format!(
+            "判定：{}（{}）",
+            decision.conversion.as_str(),
+            decision.disposition.as_str()
+        ),
+        match (input.current, decision.tier) {
+            (Some(before), Some(after)) => {
+                format!("档位：{} → {}", before.as_str(), after.as_str())
+            }
+            (None, Some(after)) => format!("档位：首次写定 {}", after.as_str()),
+            (_, None) => "档位：（待决，不写库）".to_string(),
+        },
+        format!(
+            "上限截断：{}",
+            if decision.capped_by_ceiling {
+                "是"
+            } else {
+                "否"
+            }
+        ),
+        format!("依据：{}", decision.basis),
+        format!(
+            "退出边界：保留 [{}]；更新 [{}]",
+            decision.exit.keeps.join(", "),
+            decision.exit.updates.join(", ")
+        ),
+    ];
+    if let Some(key) = decision.exit.dedupe_key.as_deref() {
+        lines.push(format!("去重键：{key}"));
+    }
+    if let Some(text) = decision.exit.resume_condition.as_deref() {
+        lines.push(format!("恢复条件：{text}"));
+    }
+
+    if dry_run {
+        lines.push("写入：跳过（--dry-run）".to_string());
+        return Ok(lines.join("\n"));
+    }
+    if !decision.disposition.writes_tier() {
+        lines.push("写入：跳过（结论是待决，不写库）".to_string());
+        return Ok(lines.join("\n"));
+    }
+
+    let now = now_ms();
+    let decided_at = decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now));
+    let correlation = correlation.unwrap_or_else(|| format!("tier-{issue}-{now}"));
+    let uow = store
+        .transaction()
+        .map_err(|err| format!("开启事务失败：{err}"))?;
+    let request = TierChangeRequest {
+        company_id: company.as_str(),
+        project_id: project.as_deref(),
+        issue_uid: issue.as_str(),
+        actor: actor.as_str(),
+        correlation_id: correlation.as_str(),
+        decision: &decision,
+        decided_at: decided_at.as_str(),
+        recorded_at_ms: now,
+    };
+    let row = uow
+        .record_tier_change(&request)
+        .map_err(|err| match err.as_code() {
+            Some(code) => format!("写档位被拒（{code}）：{err}"),
+            None => format!("写档位失败：{err}"),
+        })?;
+    uow.commit()
+        .map_err(|err| format!("提交档位变化失败：{err}"))?;
+
+    lines.push(format!(
+        "写入：issue={} 代次={} 档位={}",
+        row.issue_uid,
+        row.generation,
+        row.compute_tier
+            .map(ComputeTier::as_str)
+            .unwrap_or("（未写）")
+    ));
+    Ok(lines.join("\n"))
+}
+
+/// 把一个事实名映射成三态。写在命令层而不是 `compute_tier` 里，
+/// 是因为「没写这个参数」只有命令行知道它的含义。
+fn fact_value(
+    name: &str,
+    fired: &[String],
+    absent: &[String],
+    unsettled: &[String],
+) -> bod_app::domain::coordination::Fact<bool> {
+    use bod_app::domain::coordination::Fact;
+    if fired.iter().any(|item| item == name) {
+        Fact::Known(true)
+    } else if absent.iter().any(|item| item == name) {
+        Fact::Missing
+    } else if unsettled.iter().any(|item| item == name) {
+        Fact::Unknown
+    } else {
+        Fact::Known(false)
+    }
+}
+
+fn coordination(flags: &[String]) -> Result<String, String> {
+    match flags.first().map(String::as_str) {
+        Some("gaps") => coordination_gaps(&flags[1..]),
+        Some("resume") => coordination_resume(&flags[1..]),
+        Some("regroup") => coordination_regroup(&flags[1..]),
+        None => Err(format!(
+            "coordination 需要子命令：gaps（列开放缺口，只读）| resume（接续投影，只读）| regroup（跑一次协调运行）\n\n{USAGE}"
+        )),
+        Some(other) => Err(format!("coordination 不支持子命令 {other}\n\n{USAGE}")),
+    }
+}
+
+/// `bod coordination resume`：从持久记录装配接续视图（P11 / LR01）。
+///
+/// 只读。工作包和缺口按项目装配；未知动作按公司列出，不折成已确认。
+fn coordination_resume(flags: &[String]) -> Result<String, String> {
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut project: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--project" => {
+                project = Some(flag_arg(flags, index, "--project")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => return Err(format!("coordination resume 不支持参数 {other}\n\n{USAGE}")),
+        }
+    }
+    let db = db.ok_or_else(|| format!("coordination resume 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let project = project.ok_or_else(|| {
+        format!("coordination resume 需要 --project <项目>：工作包和缺口按项目装配\n\n{USAGE}")
+    })?;
+    let store = open_readonly_for(&db, "coordination resume")?;
+    let snapshot = store
+        .inspect_resume(&company, &project)
+        .map_err(|err| format!("coordination resume 装配失败：{err}"))?;
+
+    if json {
+        let packages: Vec<serde_json::Value> = snapshot
+            .packages
+            .iter()
+            .map(|pkg| {
+                serde_json::json!({
+                    "issue_uid": &pkg.issue_uid,
+                    "generation": pkg.generation,
+                    "revision_id": pkg.revision_id,
+                    "owner_id": pkg.owner_id,
+                    "phase": &pkg.phase,
+                })
+            })
+            .collect();
+        let gaps: Vec<serde_json::Value> = snapshot
+            .open_gaps
+            .iter()
+            .map(|gap| {
+                serde_json::json!({
+                    "subject_id": &gap.subject_id,
+                    "state": &gap.state,
+                    "rule_revision": &gap.rule_revision,
+                    "trigger_source": &gap.trigger_source,
+                    "window_key": &gap.window_key,
+                })
+            })
+            .collect();
+        let unknown: Vec<serde_json::Value> = snapshot
+            .unknown_actions
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "event_or_command_id": &row.event_or_command_id,
+                    "destination_id": &row.destination_id,
+                    "attempts": row.attempts,
+                    "project_id": &row.project_id,
+                    "target_id": &row.target_id,
+                    "status": "unknown",
+                })
+            })
+            .collect();
+        let rendered = serde_json::json!({
+            "company_id": snapshot.company_id,
+            "project_id": snapshot.project_id,
+            "generation": snapshot.generation,
+            "packages": packages,
+            "open_gaps": gaps,
+            "unknown_actions_scope": "company",
+            "unknown_actions": unknown,
+        });
+        return Ok(format!("{rendered}\n"));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "接续：company={} project={} 代次={}",
+        snapshot.company_id, snapshot.project_id, snapshot.generation
+    );
+    let _ = writeln!(out, "工作包：{} 个", snapshot.packages.len());
+    for pkg in &snapshot.packages {
+        let revision = pkg.revision_id.as_deref().unwrap_or("-");
+        let owner = pkg.owner_id.as_deref().unwrap_or("-");
+        let _ = writeln!(
+            out,
+            "  {} 代次={} 修订={} 责任人={} 阶段={}",
+            pkg.issue_uid, pkg.generation, revision, owner, pkg.phase
+        );
+    }
+    let _ = writeln!(out, "开放缺口：{} 个", snapshot.open_gaps.len());
+    for gap in &snapshot.open_gaps {
+        let _ = writeln!(
+            out,
+            "  {} {} {}:{}:{}",
+            gap.subject_id, gap.state, gap.rule_revision, gap.trigger_source, gap.window_key
+        );
+    }
+    let _ = writeln!(
+        out,
+        "结果未知的外部动作（全公司，未按项目归属）：{} 个（未折成已确认）",
+        snapshot.unknown_actions.len()
+    );
+    for row in &snapshot.unknown_actions {
+        let _ = writeln!(
+            out,
+            "  {} → {} attempts={} 项目={} 目标={}",
+            row.event_or_command_id,
+            row.destination_id,
+            row.attempts,
+            row.project_id.as_deref().unwrap_or("未归属"),
+            row.target_id.as_deref().unwrap_or("未归属")
+        );
+    }
+    Ok(out)
+}
+
+/// `bod coordination gaps`：列出某工作包还开着的缺口，并给出可直接粘贴的 `--gap`。
+///
+/// 只读。缺口是改组的**触发对象**（组级代次行的复合外键），没有它就没有代次可写，
+/// 所以列缺口不是辅助功能：没有这一步，调用方只能自己读库凑那五段键。
+fn coordination_gaps(flags: &[String]) -> Result<String, String> {
+    use bod_app::store::gaps::SubjectKind;
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut package: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--package" => {
+                package = Some(flag_arg(flags, index, "--package")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => return Err(format!("coordination gaps 不支持参数 {other}\n\n{USAGE}")),
+        }
+    }
+    let db = db.ok_or_else(|| format!("coordination gaps 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let package = package.ok_or_else(|| {
+        format!(
+            "coordination gaps 需要 --package <工作包>：缺口按主体列出，不跨主体汇总\n\n{USAGE}"
+        )
+    })?;
+    let store = open_readonly_for(&db, "coordination gaps")?;
+    let gaps = {
+        let mut store = store;
+        let uow = store
+            .transaction()
+            .map_err(|err| write_failure(&err, String::new()))?;
+        // 只读连接上的事务：读完即丢（`Drop` 发 ROLLBACK），不提交任何东西。
+        uow.list_open_gaps(&company, SubjectKind::WorkPackage, &package)
+            .map_err(|err| write_failure(&err, String::new()))?
+    };
+
+    if json {
+        let items: Vec<serde_json::Value> = gaps
+            .iter()
+            .map(|gap| {
+                serde_json::json!({
+                    "subject_kind": gap.key.subject_kind.as_str(),
+                    "subject_id": &gap.key.subject_id,
+                    "rule_revision": &gap.key.rule_revision,
+                    "trigger_source": &gap.key.trigger_source,
+                    "window_key": &gap.key.window_key,
+                    "state": gap.state.as_str(),
+                    "first_seen_revision": gap.first_seen_revision,
+                    "last_seen_revision": gap.last_seen_revision,
+                    "gap_arg": gap_arg(&gap.key),
+                })
+            })
+            .collect();
+        let rendered = serde_json::json!({
+            "company_id": &company,
+            "package": &package,
+            "gaps": items,
+        });
+        return Ok(format!("{rendered}\n"));
+    }
+
+    let mut out = String::new();
+    if gaps.is_empty() {
+        let _ = writeln!(
+            out,
+            "{company} / {package} 没有开着的缺口。\n\
+             改组必须挂在一条真实缺口上（组级代次行的复合外键），所以现在没有可提交的改组。"
+        );
+        return Ok(out);
+    }
+    let _ = writeln!(
+        out,
+        "{company} / {package} 的开放缺口 {} 条：\n",
+        gaps.len()
+    );
+    for (at, gap) in gaps.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "{}. {} / 规则 {} / 触发 {} / 窗口 {}",
+            at + 1,
+            gap.state.as_str(),
+            gap.key.rule_revision,
+            gap.key.trigger_source,
+            gap.key.window_key
+        );
+        let _ = writeln!(
+            out,
+            "   证据修订 {} → {}（改组带的 --evidence-revision 不得低于后者）",
+            gap.first_seen_revision, gap.last_seen_revision
+        );
+        let _ = writeln!(out, "   --gap {}", gap_arg(&gap.key));
+    }
+    Ok(out)
+}
+
+/// `--gap` 的五段写法：`主体类:主体:规则修订:触发来源:窗口`。
+fn gap_arg(key: &bod_app::store::gaps::GapKey) -> String {
+    format!(
+        "{}:{}:{}:{}:{}",
+        key.subject_kind.as_str(),
+        key.subject_id,
+        key.rule_revision,
+        key.trigger_source,
+        key.window_key
+    )
+}
+
+/// 解析 `--gap`。段内不得含冒号：`rule_revision` 与 `window_key` 都是调用方给的键，
+/// 若允许段内含冒号，「五段」就会变成「四段或六段」，而错误会拖到写库那一刻才暴露。
+fn parse_gap_arg(company: &str, raw: &str) -> Result<bod_app::store::gaps::GapKey, String> {
+    use bod_app::store::gaps::SubjectKind;
+
+    let parts: Vec<&str> = raw.split(':').collect();
+    let [kind, subject_id, rule_revision, trigger_source, window_key] = parts.as_slice() else {
+        return Err(format!(
+            "--gap 需要五段（主体类:主体:规则修订:触发来源:窗口），收到 {} 段：{raw}\n\
+             用 `bod coordination gaps --db <库> --package <工作包>` 可以拿到可直接粘贴的写法",
+            parts.len()
+        ));
+    };
+    let subject_kind = SubjectKind::parse(kind).ok_or_else(|| {
+        format!("--gap 的第一段只接受 work_package / issue / project，收到 {kind}")
+    })?;
+    if subject_id.is_empty()
+        || rule_revision.is_empty()
+        || trigger_source.is_empty()
+        || window_key.is_empty()
+    {
+        return Err(format!("--gap 的五段都不能为空：{raw}"));
+    }
+    Ok(bod_app::store::gaps::GapKey {
+        company_id: company.to_string(),
+        subject_kind,
+        subject_id: (*subject_id).to_string(),
+        rule_revision: (*rule_revision).to_string(),
+        trigger_source: (*trigger_source).to_string(),
+        window_key: (*window_key).to_string(),
+    })
+}
+
+/// 解析 `--budget`：`范围类:范围:维度[:币种]`。
+///
+/// 为什么不给默认值：六种库存维度单位不可比（§11.1），替调用方挑一维等于替它决定
+/// 「这个包受哪一维预算约束」。挑错了不报错，只给一个**看起来合理**的结论。
+fn parse_budget_arg(
+    raw: &str,
+) -> Result<
+    (
+        bod_app::domain::budget::BudgetScopeKind,
+        String,
+        bod_app::domain::budget::Dimension,
+        String,
+    ),
+    String,
+> {
+    use bod_app::domain::budget::{BudgetScopeKind, Dimension};
+
+    let parts: Vec<&str> = raw.split(':').collect();
+    let (kind, scope, dimension, currency) = match parts.as_slice() {
+        [kind, scope, dimension] => (*kind, *scope, *dimension, ""),
+        [kind, scope, dimension, currency] => (*kind, *scope, *dimension, *currency),
+        _ => {
+            return Err(format!(
+                "--budget 需要三段或四段（范围类:范围:维度[:币种]），收到 {} 段：{raw}",
+                parts.len()
+            ));
+        }
+    };
+    let scope_kind = BudgetScopeKind::parse(kind).ok_or_else(|| {
+        format!(
+            "--budget 的范围类只接受 company / project / agent / run / work_package，收到 {kind}"
+        )
+    })?;
+    let dimension = Dimension::parse(dimension).ok_or_else(|| {
+        format!(
+            "--budget 的维度只接受 money_micros / tokens / calls / duration_ms / disk_bytes / \
+             concurrency，收到 {dimension}"
+        )
+    })?;
+    if dimension.requires_currency() && currency.trim().is_empty() {
+        return Err(format!(
+            "--budget 的维度 {} 需要币种（第四段）：金额类不与其它维度混算",
+            dimension.as_str()
+        ));
+    }
+    if !dimension.requires_currency() && !currency.trim().is_empty() {
+        return Err(format!(
+            "--budget 的维度 {} 不带币种，第四段必须为空",
+            dimension.as_str()
+        ));
+    }
+    if scope.trim().is_empty() {
+        return Err(format!("--budget 的第二段（范围 id）不能为空：{raw}"));
+    }
+    Ok((
+        scope_kind,
+        scope.to_string(),
+        dimension,
+        currency.to_string(),
+    ))
+}
+
+/// 规划要核的能力项：研判说「能力不满足」时，失败的那个槽名就是这一项。
+///
+/// 只有这一支给出非空列表：别的缺口（授权/容量/独立性/无现任）不是「能力不够」，
+/// 给一个空要求不是「已覆盖」，而是「本次没有能力要求要核」（见 `ReorgCandidate` 的文档）。
+fn required_capabilities(
+    snapshot: &bod_app::domain::coordination::CoordinationSnapshot,
+    assessment: &bod_app::domain::Assessment,
+) -> Result<Vec<String>, String> {
+    use bod_app::domain::coordination::{Capability, Fact, NextAction, UnmetCondition};
+
+    let NextAction::RequestAdjustment { unmet } = &assessment.next else {
+        return Ok(Vec::new());
+    };
+    if *unmet != UnmetCondition::Capability {
+        return Ok(Vec::new());
+    }
+    match &snapshot.incumbent.capability {
+        Fact::Known(Capability::Insufficient {
+            missing_capability, ..
+        }) => Ok(vec![missing_capability.clone()]),
+        Fact::Known(Capability::Expired { slot, .. }) => Ok(vec![slot.clone()]),
+        other => Err(format!(
+            "研判说「能力不满足」，但快照里没有失败的那个槽名（{other:?}）：\
+             规划要核的正是这一项，编不出来就不提交"
+        )),
+    }
+}
+
+/// 本次改组要盖号的包。`Release` 不改写修订（差量里没有新修订可落）。
+///
+/// 增援的新包 `expected_revision` 为 `None`：它还没有过任何一次改组，
+/// 库侧指针本来就是空的，填一个「我看到的修订」反而是假话。
+fn packages_for(
+    outcome: &bod_app::collaboration_plan::ReorgOutcome,
+    package_id: &str,
+    next_revision: &str,
+    current_revision: &str,
+    reinforcement: Option<&str>,
+) -> Vec<bod_app::store::generations::PackageAssignment> {
+    use bod_app::collaboration_plan::{DeltaKind, ReorgOutcome};
+    use bod_app::store::generations::PackageAssignment;
+
+    let ReorgOutcome::Changes(delta) = outcome else {
+        return Vec::new();
+    };
+    match delta.kind {
+        DeltaKind::Transfer => vec![PackageAssignment {
+            issue_uid: package_id.to_string(),
+            revision_id: Some(next_revision.to_string()),
+            expected_revision: Some(current_revision.to_string()),
+        }],
+        DeltaKind::Reinforcement => vec![PackageAssignment {
+            issue_uid: reinforcement.unwrap_or(package_id).to_string(),
+            revision_id: Some(next_revision.to_string()),
+            expected_revision: None,
+        }],
+        DeltaKind::Release => vec![PackageAssignment {
+            issue_uid: package_id.to_string(),
+            revision_id: None,
+            expected_revision: Some(current_revision.to_string()),
+        }],
+    }
+}
+
+fn coordination_regroup(flags: &[String]) -> Result<String, String> {
+    use bod_app::collaboration_plan::{ReorgInput, ReorgOutcome, ReorgPlan};
+    use bod_app::coordination_run::{Branch, TriggerKind};
+    use bod_app::domain::coordination::{
+        Fact, NextAction, TaskAssessment, TriggerReason, WorkPackageRef,
+    };
+    use bod_app::store::coordination_facts::{BudgetProbe, CoordinationFactsRequest};
+    use bod_app::store::generations::{RegroupRequest, RunContext, RunOutcome};
+
+    let mut db: Option<std::path::PathBuf> = None;
+    let mut company = "company-default".to_string();
+    let mut package: Option<String> = None;
+    let mut revision: Option<String> = None;
+    let mut next_revision: Option<String> = None;
+    let mut evidence_revision: Option<i64> = None;
+    let mut budget_raw: Option<String> = None;
+    let mut trigger: Option<TriggerReason> = None;
+    let mut run_trigger: Option<TriggerKind> = None;
+    let mut gap_raw: Option<String> = None;
+    let mut reinforcement: Option<String> = None;
+    let mut temporary_grants: Vec<String> = Vec::new();
+    let mut allow_release = false;
+    let mut in_flight_runs: Option<usize> = None;
+    let mut declared_generation: Option<u64> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--db" => {
+                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+                index += 2;
+            }
+            "--company" => {
+                company = flag_arg(flags, index, "--company")?;
+                index += 2;
+            }
+            "--package" => {
+                package = Some(flag_arg(flags, index, "--package")?);
+                index += 2;
+            }
+            "--revision" => {
+                revision = Some(flag_arg(flags, index, "--revision")?);
+                index += 2;
+            }
+            "--next-revision" => {
+                next_revision = Some(flag_arg(flags, index, "--next-revision")?);
+                index += 2;
+            }
+            "--evidence-revision" => {
+                let raw = flag_arg(flags, index, "--evidence-revision")?;
+                evidence_revision = Some(
+                    raw.parse::<i64>()
+                        .map_err(|_| format!("--evidence-revision 需要整数，收到 {raw}"))?,
+                );
+                index += 2;
+            }
+            "--budget" => {
+                budget_raw = Some(flag_arg(flags, index, "--budget")?);
+                index += 2;
+            }
+            "--trigger" => {
+                let raw = flag_arg(flags, index, "--trigger")?;
+                trigger = Some(TriggerReason::parse(&raw).ok_or_else(|| {
+                    let values: Vec<&str> = TriggerReason::ALL
+                        .iter()
+                        .map(|item| item.as_str())
+                        .collect();
+                    format!(
+                        "--trigger 只接受研判侧的十种来源（{}），收到 {raw}",
+                        values.join(" / ")
+                    )
+                })?);
+                index += 2;
+            }
+            "--run-trigger" => {
+                let raw = flag_arg(flags, index, "--run-trigger")?;
+                run_trigger = Some(TriggerKind::parse(&raw).ok_or_else(|| {
+                    let values: Vec<&str> =
+                        TriggerKind::ALL.iter().map(|item| item.as_str()).collect();
+                    format!(
+                        "--run-trigger 只接受运行记录的五种来源（{}），收到 {raw}",
+                        values.join(" / ")
+                    )
+                })?);
+                index += 2;
+            }
+            "--gap" => {
+                gap_raw = Some(flag_arg(flags, index, "--gap")?);
+                index += 2;
+            }
+            "--reinforcement-package" => {
+                reinforcement = Some(flag_arg(flags, index, "--reinforcement-package")?);
+                index += 2;
+            }
+            "--revoke-grant" => {
+                temporary_grants.push(flag_arg(flags, index, "--revoke-grant")?);
+                index += 2;
+            }
+            "--allow-release" => {
+                allow_release = true;
+                index += 1;
+            }
+            "--expected-generation" => {
+                let raw = flag_arg(flags, index, "--expected-generation")?;
+                let parsed = raw.parse::<u64>().map_err(|_| {
+                    format!(
+                        "--expected-generation 需要正整数，收到 {raw}：代次是序号，不是任意整数"
+                    )
+                })?;
+                // 代次从第 1 代起（`latest_generation` 无行时按 1 解释）。声明 0 必然判 stale，
+                // 而报错会说「规划时是第 0 代，当前是第 1 代」——把参数错误说成「代次变了」。
+                if parsed == 0 {
+                    return Err("--expected-generation 不接受 0：组织代次从第 1 代起，\
+                         声明 0 只会被读成「代次已变」而不是「参数写错」"
+                        .to_string());
+                }
+                declared_generation = Some(parsed);
+                index += 2;
+            }
+            "--in-flight-runs" => {
+                let raw = flag_arg(flags, index, "--in-flight-runs")?;
+                in_flight_runs = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| format!("--in-flight-runs 需要非负整数，收到 {raw}"))?,
+                );
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            other => {
+                return Err(format!(
+                    "coordination regroup 不支持参数 {other}\n\n{USAGE}"
+                ));
+            }
+        }
+    }
+
+    let db = db.ok_or_else(|| format!("coordination regroup 需要 --db <数据库路径>\n\n{USAGE}"))?;
+    let package = package
+        .ok_or_else(|| format!("coordination regroup 需要 --package <工作包>\n\n{USAGE}"))?;
+    let revision = revision.ok_or_else(|| {
+        format!(
+            "coordination regroup 需要 --revision <工作包当前修订>：\
+             研判针对的是**某一版**，不是「这个包」\n\n{USAGE}"
+        )
+    })?;
+    let next_revision = next_revision.ok_or_else(|| {
+        format!(
+            "coordination regroup 需要 --next-revision <本次要落的修订>：命令不生成标识\n\n{USAGE}"
+        )
+    })?;
+    let evidence_revision = evidence_revision.ok_or_else(|| {
+        format!(
+            "coordination regroup 需要 --evidence-revision <整数>：运行记录与证据围栏都读它\n\n{USAGE}"
+        )
+    })?;
+    let budget_raw = budget_raw.ok_or_else(|| {
+        format!(
+            "coordination regroup 需要 --budget <范围类:范围:维度[:币种]>：\
+             预算维度不由命令替调用方挑\n\n{USAGE}"
+        )
+    })?;
+    let trigger = trigger.ok_or_else(|| {
+        format!("coordination regroup 需要 --trigger <研判侧来源>：为什么现在要研判\n\n{USAGE}")
+    })?;
+    let run_trigger = run_trigger.ok_or_else(|| {
+        format!(
+            "coordination regroup 需要 --run-trigger <运行记录来源>：\
+             它与研判侧的 --trigger 是两个值域，不互相映射（design D20 四）\n\n{USAGE}"
+        )
+    })?;
+    let gap_raw = gap_raw.ok_or_else(|| {
+        format!(
+            "coordination regroup 需要 --gap <主体类:主体:规则修订:触发来源:窗口>：\
+             改组必须挂在一条真实缺口上\n\n{USAGE}"
+        )
+    })?;
+    let in_flight_runs = in_flight_runs.ok_or_else(|| {
+        format!(
+            "coordination regroup 需要 --in-flight-runs <n>（可给 0）：\
+             在途 Run 决定释放与拆包能不能做，而库里没有这件事的单一权威口径\
+             （`runs` 与 `invocations` 的终态集合不同），所以由调用方明确给出，不默认成 0\n\n{USAGE}"
+        )
+    })?;
+    let gap = parse_gap_arg(&company, &gap_raw)?;
+    let budget_parts = parse_budget_arg(&budget_raw)?;
+
+    let principal = cli_principal()?;
+    let actor = principal.id.as_str().to_string();
+    let now = now_ms();
+    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
+        .map_err(|err| format!("coordination regroup 打开数据库失败：{err}"))?;
+
+    // ---- 事务外：装配 → 研判 → 规划（三步都只读） ----
+    let (snapshot, assessment, planning) = {
+        let port = store.coordination_facts();
+        let request = CoordinationFactsRequest {
+            company_id: &company,
+            package: WorkPackageRef::new(package.clone(), revision.clone()),
+            trigger,
+            evidence_revision: Fact::Known(evidence_revision.max(0) as u64),
+            // 本次命令**不读历史研判基线**：`coordination_runs` 里有上次运行的触发修订，
+            // 但「上次运行」是否等于「上次研判」需要一条明确口径，本项不替它定。
+            // 缺基线时研判给局部重验，这个方向是安全的（多验一次，不是少验一次）。
+            last_assessed_revision: Fact::Missing,
+            impact: vec![WorkPackageRef::new(package.clone(), revision.clone())],
+            budget: BudgetProbe {
+                scope_kind: budget_parts.0,
+                scope_id: &budget_parts.1,
+                dimension: budget_parts.2,
+                currency: &budget_parts.3,
+            },
+            now_ms: now,
+        };
+        let snapshot = port
+            .assemble(&request)
+            .map_err(|err| format!("装配失败：{}（{}）", err.explain(), err.as_code()))?;
+        let assessment = TaskAssessment::assess(&snapshot);
+        let planning = port
+            .planning_candidates(&company, &package)
+            .map_err(|err| format!("候选装配失败：{}（{}）", err.explain(), err.as_code()))?;
+        (snapshot, assessment, planning)
+    };
+
+    // ---- 规划：不调规划就能定的分支先定下来，`planning_calls` 才是真话 ----
+    let (outcome, planning_calls) = match ReorgPlan::settle_without_planning(&assessment) {
+        Some(outcome) => (outcome, 0),
+        None => {
+            let required = required_capabilities(&snapshot, &assessment)?;
+            let input = ReorgInput {
+                package_id: package.clone(),
+                // 现任只认认领记录：研判的回落（认领 → 被指派者）在库层做过一次，
+                // 但那一层已经决定这条分支走不走得下去——请求调整必然有认领。
+                current_assignee: match &snapshot.incumbent.claim {
+                    Fact::Known(claim) => Fact::Known(claim.claimant.as_str().to_string()),
+                    Fact::Missing => Fact::Missing,
+                    Fact::Unknown => Fact::Unknown,
+                },
+                current_revision: revision.clone(),
+                next_revision: next_revision.clone(),
+                required_capabilities: required,
+                // 范围键取项目 id：候选的 `granted_scopes` 就是按项目键投影的。
+                scope: planning.project_id.clone(),
+                candidates: planning.candidates.clone(),
+                reinforcement_package: reinforcement.clone(),
+                temporary_grants: temporary_grants.clone(),
+                allow_release,
+                in_flight_runs,
+            };
+            (ReorgPlan::plan(&assessment, &input), 1)
+        }
+    };
+
+    let branch = Branch::parse(assessment.next.branch_str()).ok_or_else(|| {
+        format!(
+            "内部分支 {} 不在 Branch 枚举里：运行记录写不下去，不猜一个",
+            assessment.next.branch_str()
+        )
+    })?;
+    // 代次 CAS 值：调用方声明优先，没声明才取本次装配的快照。
+    //
+    // 为什么两者可以不同：研判看的是**现状**（拿过期事实去研判，分支本身就会判错），
+    // 而 CAS 比的是**规划者做判断时看到的那一版**——那是调用方才知道的事。
+    // 混成一个值，就让「我规划时看到第 1 代」无处表达，D06 的「旧代次结果不能写入」
+    // 在命令层根本没有入口（只能在库层传一个旧值，那不算端到端）。
+    //
+    // 这个参数只**增加**拒绝：库层唯一的代次围栏不变（`expected != current` → `StaleGeneration`），
+    // 不传时行为与之前逐字一致。它不构成新的放行路径——声明值比当前值大，同样被拒。
+    let expected_generation = match declared_generation {
+        Some(declared) => declared,
+        None => match snapshot.generation {
+            Fact::Known(generation) => generation,
+            Fact::Missing | Fact::Unknown => {
+                return Err("组织代次读不出来：没有代次就没有可递交的 CAS 值".to_string());
+            }
+        },
+    };
+    let considered: Vec<String> = planning
+        .candidates
+        .iter()
+        .map(|candidate| candidate.principal_id.clone())
+        .collect();
+    let request = RegroupRequest {
+        company_id: company.clone(),
+        project_id: planning.project_id.clone(),
+        actor: actor.clone(),
+        gap,
+        evidence_revision,
+        expected_generation,
+        packages: packages_for(
+            &outcome,
+            &package,
+            &next_revision,
+            &revision,
+            reinforcement.as_deref(),
+        ),
+        candidates: considered,
+        // 排除理由只有一句：`choose` 的结论就是一句话（谁缺哪一项 / 几个明确不合格）。
+        // 不在这里逐人编造理由——那会变成第二份判定。
+        exclusions: match &outcome {
+            ReorgOutcome::Blocked { reason } => vec![reason.clone()],
+            _ => Vec::new(),
+        },
+        created_at_ms: now,
+    };
+    let run = RunContext {
+        run_id: format!("coord-{}-{}", std::process::id(), now),
+        trigger_kind: run_trigger,
+        branch,
+        planning_calls,
+        claim_id: match &snapshot.incumbent.claim {
+            Fact::Known(claim) => Some(claim.claim_id.as_str().to_string()),
+            _ => None,
+        },
+        recorded_at_ms: now,
+    };
+
+    // ---- 事务内：提交 + 同事务留痕（唯一入口） ----
+    let settled = commit_or_rollback(&mut store, |uow| {
+        // `recheck` 留空是有意的：授权复核（`dispatch_standing`）、证据围栏、修订围栏
+        // 与代次 CAS 全在库层，这里再传一个闭包只会变成「看起来复核过」。
+        uow.commit_regroup_with_run(&request, &outcome, &run, |_| Ok(()))
+    })
+    .map_err(|err| write_failure(&err, String::new()))?;
+
+    // 结论一律从**运行记录**读：它是库层根据同一次尝试写下的，
+    // 而不是命令这边对结果再解释一遍（解释两遍就会有两份会漂的结论）。
+    let record = match &settled {
+        RunOutcome::Settled { run, .. } | RunOutcome::Rejected { run, .. } => run,
+    };
+    let commit_outcome = record.draft.commit_outcome;
+    let note = record.draft.commit_note.clone();
+    let decision = match &outcome {
+        ReorgOutcome::Continue { note } => format!("不调整：{note}"),
+        ReorgOutcome::Blocked { reason } => format!("改不了：{reason}"),
+        ReorgOutcome::Changes(delta) => format!("{}：{}", delta.kind.as_str(), delta.note),
+    };
+    let unmet = match &assessment.next {
+        NextAction::RequestAdjustment { unmet } => Some(unmet.as_str()),
+        _ => None,
+    };
+    // 重验范围只在局部重验这一支有意义：`package` 是「只碰这个包」，
+    // `group` 是「依赖覆盖不足，要扩大复核」。A-T1 要的「直接重验**受影响目标**」
+    // 就落在这一格——不给它，「局部」与「扩大」在输出上无法区分。
+    let revalidation_scope = match &assessment.next {
+        NextAction::LocalRevalidate { scope } => Some(scope.as_str()),
+        _ => None,
+    };
+    let wiring = match assessment.wiring {
+        bod_app::domain::coordination::ActionWiring::Wired => "wired",
+        bod_app::domain::coordination::ActionWiring::DownstreamUnwired { .. } => {
+            "downstream-unwired"
+        }
+        bod_app::domain::coordination::ActionWiring::JudgmentUnwired { .. } => "judgment-unwired",
+    };
+
+    if json {
+        let candidates: Vec<serde_json::Value> = planning
+            .candidates
+            .iter()
+            .map(|candidate| {
+                serde_json::json!({
+                    "principal_id": &candidate.principal_id,
+                    "capability": list_fact(&candidate.capabilities),
+                    "granted_scopes": list_fact(&candidate.granted_scopes),
+                    "capacity": bool_fact(&candidate.capacity_available, "available", "saturated"),
+                    "independence": bool_fact(&candidate.independent, "independent", "conflict"),
+                })
+            })
+            .collect();
+        let rendered = serde_json::json!({
+            "run_id": &record.run_id,
+            "company_id": &company,
+            "project_id": &request.project_id,
+            "package": &package,
+            "revision": &revision,
+            "next_revision": &next_revision,
+            "trigger": trigger.as_str(),
+            "run_trigger": run_trigger.as_str(),
+            "branch": assessment.next.branch_str(),
+            "wiring": wiring,
+            "unmet": unmet,
+            "revalidation_scope": revalidation_scope,
+            "decision": decision,
+            // 研判依据逐项给出。待决分支（`pending`）没有 `unmet`——它本来就不是
+            // 「哪一项不合格」，而是「判不了」；这时唯一能说明卡在哪的就是这份依据。
+            // 只给不合格那一项是不够的：读的人需要看到「前面几项是查过的」。
+            "basis": assessment
+                .basis
+                .iter()
+                .map(|item| serde_json::json!({
+                    "field": item.field,
+                    "observed": item.observed,
+                }))
+                .collect::<Vec<_>>(),
+            "candidates": candidates,
+            "commit_outcome": commit_outcome.as_str(),
+            "commit_note": &note,
+            "generation_before": record.draft.generation_before,
+            "generation_after": record.draft.generation_after,
+            // 调用方声明的 CAS 值（`null` = 没声明、用的是本次快照）。
+            // 与前后代次分开给，否则「声明旧值被拒」会被读成「库里的代次没动」。
+            "generation_declared": declared_generation,
+        });
+        return Ok(format!("{rendered}\n"));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "协调运行 {}：{company} / {} / {package}@{revision} → {next_revision}",
+        record.run_id, request.project_id
+    );
+    let _ = writeln!(
+        out,
+        "  研判：分支 {}（接线 {wiring}）；触发 {}（运行来源 {}）",
+        assessment.next.branch_str(),
+        trigger.as_str(),
+        run_trigger.as_str()
+    );
+    if let Some(unmet) = unmet {
+        let _ = writeln!(out, "  缺口类别：{unmet}");
+    }
+    if let Some(scope) = revalidation_scope {
+        // 两种范围的处置不同：包级只重验本包，组级说明依赖覆盖不足、要扩大复核（A-T1 原文）。
+        let _ = writeln!(
+            out,
+            "  重验范围：{}（{}）",
+            scope,
+            if scope == "package" {
+                "只碰这个包"
+            } else {
+                "依赖覆盖不足，要扩大复核"
+            }
+        );
+    }
+    // 依据逐项写出，而不是只在「不合格」那一支给一个类别：待决（`pending`）既没有
+    // 不合格项也没有类别，别的分支也可能有第二项值得看。不打印依据时，
+    // 「预算耗尽」与「能力判不了」在屏幕上长得一样——P01 要求「返回缺口」，
+    // 一个说不清缺在哪的回话不算返回了缺口。
+    if !assessment.basis.is_empty() {
+        let rendered: Vec<String> = assessment
+            .basis
+            .iter()
+            .map(|item| format!("{}={}", item.field, item.observed))
+            .collect();
+        let _ = writeln!(out, "  研判依据：{}", rendered.join("；"));
+    }
+    let _ = writeln!(out, "  规划：{decision}");
+    if planning.candidates.is_empty() {
+        let _ = writeln!(out, "  候选：0 人（本项目没有活跃成员）");
+    } else {
+        let _ = writeln!(out, "  候选：{} 人", planning.candidates.len());
+        for candidate in &planning.candidates {
+            let _ = writeln!(
+                out,
+                "    {} 能力 {} / 授权 {} / 容量 {} / 独立性 {}",
+                candidate.principal_id,
+                list_fact(&candidate.capabilities),
+                list_fact(&candidate.granted_scopes),
+                bool_fact(&candidate.capacity_available, "available", "saturated"),
+                bool_fact(&candidate.independent, "independent", "conflict")
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "  组织代次：{} → {}",
+        record.draft.generation_before, record.draft.generation_after
+    );
+    // 声明值单独一行：不加这一行，「提交被拒」与「代次没动」看起来是同一件事。
+    if let Some(declared) = declared_generation {
+        let _ = writeln!(
+            out,
+            "  代次声明：第 {declared} 代（调用方给的 CAS 值；库层提交前读到的是第 {} 代）",
+            record.draft.generation_before
+        );
+    }
+    if note.is_empty() {
+        let _ = writeln!(out, "  提交：{}", commit_outcome.as_str());
+    } else {
+        let _ = writeln!(out, "  提交：{}（{note}）", commit_outcome.as_str());
+    }
+    if commit_outcome != bod_app::coordination_run::CommitOutcome::Committed {
+        let _ = writeln!(
+            out,
+            "  权威状态没有被写入；这次运行本身已记进 coordination_runs（run_id 见上）。"
+        );
+    }
+    Ok(out)
+}
+
+/// 三态列表事实的显示：`missing` / `unknown` / 命中的键（空列表显示 `none`）。
+fn list_fact(fact: &bod_app::domain::coordination::Fact<Vec<String>>) -> String {
+    match fact {
+        bod_app::domain::coordination::Fact::Known(values) if values.is_empty() => {
+            "none".to_string()
+        }
+        bod_app::domain::coordination::Fact::Known(values) => values.join(","),
+        bod_app::domain::coordination::Fact::Missing => "missing".to_string(),
+        bod_app::domain::coordination::Fact::Unknown => "unknown".to_string(),
+    }
+}
+
+/// 三态布尔事实的显示：值用调用方给的词，缺依据时如实写缺什么。
+fn bool_fact(fact: &bod_app::domain::coordination::Fact<bool>, yes: &str, no: &str) -> String {
+    match fact {
+        bod_app::domain::coordination::Fact::Known(true) => yes.to_string(),
+        bod_app::domain::coordination::Fact::Known(false) => no.to_string(),
+        bod_app::domain::coordination::Fact::Missing => "missing".to_string(),
+        bod_app::domain::coordination::Fact::Unknown => "unknown".to_string(),
+    }
 }
 
 fn main() {

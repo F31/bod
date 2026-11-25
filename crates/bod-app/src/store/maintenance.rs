@@ -345,6 +345,21 @@ impl<'a> UnitOfWork<'a> {
         Ok(rows == 1)
     }
 
+    /// 仅为本事务新建的清理请求和出站动作绑定可证明的项目；缺事实时不猜。
+    pub(crate) fn bind_new_cleanup_outbox(
+        &self,
+        company_id: &str,
+        request_id: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO cleanup_outbox_scopes (event_or_command_id, destination_id, company_id, project_id, request_id)
+             SELECT f.request_id, 'cleanup', f.company_id, f.project_id, f.request_id
+             FROM cleanup_project_facts f WHERE f.company_id = ?1 AND f.request_id = ?2",
+            params![company_id, request_id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_cleanup_state(
         &self,
         request_id: &str,

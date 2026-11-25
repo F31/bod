@@ -647,12 +647,12 @@ fn tracking_detail_advertises_link_source_only_to_a_project_member() {
     let actions = member["allowed_actions"]
         .as_array()
         .expect("allowed_actions 是数组");
-    assert!(
-        actions
-            .iter()
-            .any(|item| item.as_str() == Some("link-source")),
-        "成员应看到 link-source（CLI 面已有 `bod tracking link`）：{member}"
-    );
+    for expected in ["link-source", "draft"] {
+        assert!(
+            actions.iter().any(|item| item.as_str() == Some(expected)),
+            "成员应看到 {expected}（CLI 面有对应写命令）：{member}"
+        );
+    }
 }
 
 /// 入口表里写的子命令必须真的存在：表是数据，数据要有对应的行为。
@@ -1288,4 +1288,2569 @@ fn observe_replays_without_duplicating_the_timeline() {
     let repeated: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
     assert_eq!(repeated["recorded"], serde_json::json!(false), "{stdout}");
     assert_eq!(evidence_len(&db), after_first, "重复上报不刷屏时间线");
+}
+
+// ---------------------------------------------------------------------------
+// 草稿装配的写入口（P8 7.5.3.4）
+// ---------------------------------------------------------------------------
+//
+// 这一组用例钉的是「保存草稿」这件事的边界：证据修订由事实派生、结论不被起草改动、
+// 库里多一行草稿但没有任何出站意图。发送（7.5.3.5）是另一个命令，不在这里。
+
+fn draft_args<'a>(db: &'a str, key: &'a str, text: &'a str) -> Vec<&'a str> {
+    vec![
+        "tracking",
+        "draft",
+        "--db",
+        db,
+        "--id",
+        "dt-1",
+        "--key",
+        key,
+        "--purpose",
+        "fixed-notice",
+        "--target",
+        "acme:prod:web",
+        "--recipient",
+        "ops@acme",
+        "--text",
+        text,
+        "--json",
+    ]
+}
+
+/// 只有跟踪项与目标、没有任何观察的库：用来钉住「无证据不能起草」。
+/// 不通过 DELETE 造这个状态——观察表是追加式的，触发器会拒绝删除。
+fn seed_without_evidence(path: &Path) {
+    let mut store = SqliteStore::open(path, &BodConfig::default()).expect("应可建库");
+    let uow = store.transaction().expect("开启事务");
+    uow.insert_delivery_tracking(&TrackingRow {
+        tracking_id: "dt-1".to_string(),
+        company_id: "company-default".to_string(),
+        project_id: "project-1".to_string(),
+        title: "客户 A 登录失败".to_string(),
+        requirement: "登录偶发 500".to_string(),
+        owner_id: "alice".to_string(),
+        state: TrackingState::Open,
+        issue_uid: None,
+        run_uid: None,
+        attempt_id: None,
+        resource_version: 1,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    })
+    .expect("跟踪项应可写入");
+    uow.insert_delivery_target(&TargetRow {
+        target_id: "t-1".to_string(),
+        company_id: "company-default".to_string(),
+        tracking_id: "dt-1".to_string(),
+        customer_id: "acme".to_string(),
+        environment: "prod".to_string(),
+        deployment_unit: "web".to_string(),
+        acceptance: "冒烟通过".to_string(),
+        switch_state: SwitchState::Synced,
+        population_known: true,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    })
+    .expect("目标应可写入");
+    uow.commit().expect("提交事务");
+}
+
+fn table_count(path: &Path, table: &str) -> i64 {
+    let conn = rusqlite::Connection::open(path).expect("应能打开库");
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .expect("应能计数")
+}
+
+/// 草稿落库，但不产生一项出站；版本不动，覆盖结论也不被起草动作改动。
+#[test]
+fn draft_saves_without_outbound_and_uses_the_current_evidence_revision() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let before = run_as(
+        CLI_USER,
+        &["tracking", "--db", &db, "--id", "dt-1", "--json"],
+    );
+    assert_eq!(before.0, 0, "读回失败，stderr: {}", before.2);
+    let view: serde_json::Value = serde_json::from_str(&before.1).expect("应输出合法 JSON");
+    let verdict_before = view["targets"][0]["verdict"].clone();
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&db, "k-draft-1", "人工正文"));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let draft: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert!(
+        draft["draft_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("draft-")),
+        "{stdout}"
+    );
+    assert_eq!(draft["evidence_revision"], serde_json::json!("o-1"));
+    assert_eq!(draft["version"], serde_json::json!(1), "草稿不推进版本");
+    assert_eq!(draft["status"], serde_json::json!("draft"));
+    assert_eq!(table_count(&path, "delivery_drafts"), 1);
+    assert_eq!(
+        table_count(&path, "outbox_deliveries"),
+        0,
+        "保存草稿不得产生出站意图"
+    );
+    assert_eq!(table_count(&path, "audit_events"), 1, "起草应留一条审计");
+
+    let after = run_as(
+        CLI_USER,
+        &["tracking", "--db", &db, "--id", "dt-1", "--json"],
+    );
+    assert_eq!(after.0, 0, "stderr: {}", after.2);
+    let after: serde_json::Value = serde_json::from_str(&after.1).expect("应输出合法 JSON");
+    assert_eq!(
+        after["targets"][0]["verdict"], verdict_before,
+        "起草不改判定"
+    );
+}
+
+/// 空正文走规则摘要：结论来自已有的判定函数，不是模型即兴写的。
+#[test]
+fn draft_without_text_uses_the_rule_summary() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&db, "k-draft-2", ""));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let draft: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let summary = draft["summary"].as_str().expect("摘要应是字符串");
+    assert!(summary.contains("结论"), "摘要应带结论: {summary}");
+    assert!(summary.contains("o-1"), "摘要应列出依据修订: {summary}");
+    assert!(summary.contains("已知缺口"), "缺口必须显式列出: {summary}");
+}
+
+/// 同键重放返回首次结果；换键同内容也只落一行。
+#[test]
+fn draft_replays_and_dedups_by_content() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let args = draft_args(&db, "k-draft-replay", "同一份正文");
+    let (code, stdout, stderr) = run_as(CLI_USER, &args);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let first: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &args);
+    assert_eq!(code, 0, "重放不是错误，stderr: {stderr}");
+    let replay: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(replay["replayed"], serde_json::json!(true), "{stdout}");
+    assert_eq!(
+        replay["created_at"], first["created_at"],
+        "重放返回当时结果"
+    );
+
+    let other_key_args = draft_args(&db, "k-draft-other", "同一份正文");
+    let (code, stdout, stderr) = run_as(CLI_USER, &other_key_args);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let repeated: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(repeated["recorded"], serde_json::json!(false), "{stdout}");
+    assert_eq!(table_count(&path, "delivery_drafts"), 1);
+}
+
+/// 目标还没有证据：拒绝并给可照抄的 observe 命令，而不是替调用方假设「今天算证据」。
+#[test]
+fn draft_refuses_a_target_without_evidence_and_names_the_fix() {
+    let path = db_path();
+    seed_without_evidence(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let (code, _stdout, stderr) = run_as(CLI_USER, &draft_args(&db, "k-draft-no-evidence", ""));
+    assert_ne!(code, 0, "没有证据必须拒绝");
+    assert!(stderr.contains("DRAFT_NO_EVIDENCE"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("bod tracking observe"),
+        "要给出下一步: {stderr}"
+    );
+    assert_eq!(table_count(&path, "delivery_drafts"), 0);
+}
+
+/// 目标没挂到跟踪项：拒绝并给 link 命令，不凭一份草稿建客户记录。
+#[test]
+fn draft_refuses_an_unlinked_target_and_names_the_fix() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+    let mut args = draft_args(&db, "k-draft-unlinked", "");
+    let pos = args
+        .iter()
+        .position(|item| *item == "acme:prod:web")
+        .expect("目标参数应在");
+    args[pos] = "other:prod:web";
+
+    let (code, _stdout, stderr) = run_as(CLI_USER, &args);
+    assert_ne!(code, 0, "未挂目标必须拒绝");
+    assert!(
+        stderr.contains("DELIVERY_TARGET_NOT_IN_TRACKING"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("bod tracking link"),
+        "要给出下一步: {stderr}"
+    );
+}
+
+/// 收件范围空、自报主体、多个目标：三条入口约束各自独立。
+#[test]
+fn draft_refuses_empty_recipients_self_reported_subject_and_multiple_targets() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let mut no_recipient = draft_args(&db, "k-draft-no-recipient", "");
+    let pos = no_recipient
+        .iter()
+        .position(|item| *item == "--recipient")
+        .expect("参数应在");
+    no_recipient.drain(pos..pos + 2);
+    let (code, _stdout, stderr) = run_as(CLI_USER, &no_recipient);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("DRAFT_RECIPIENT_REQUIRED"),
+        "stderr: {stderr}"
+    );
+
+    let mut self_reported = draft_args(&db, "k-draft-self", "");
+    self_reported.extend_from_slice(&["--as", "someone-else"]);
+    let (code, _stdout, stderr) = run_as(CLI_USER, &self_reported);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("不接受 --as"), "stderr: {stderr}");
+
+    let mut two_targets = draft_args(&db, "k-draft-two", "");
+    two_targets.extend_from_slice(&["--target", "acme:prod:api"]);
+    let (code, _stdout, stderr) = run_as(CLI_USER, &two_targets);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("恰好一个"), "stderr: {stderr}");
+}
+
+/// 重新保存改过的正文：draft_id 不变、revision +1，send 才能回传已审那一版。
+#[test]
+fn draft_edit_bumps_revision_on_the_same_draft_id() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&db, "k-draft-r1", "第一版"));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let first: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&db, "k-draft-r2", "第二版"));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let edited: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+
+    assert_eq!(edited["draft_id"], first["draft_id"]);
+    assert_eq!(edited["revision"], serde_json::json!(2));
+    assert_eq!(table_count(&path, "delivery_drafts"), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 发送的三条入口（P8 7.5.3.5）
+// ---------------------------------------------------------------------------
+//
+// 这一组只测生产入口上的语义：`send` 登记意图但不外发、`send-check` 是出站重验点、
+// `send-reconcile` 只登记对账不写送达。库层不变量在 store::tests::send 里。
+
+fn seed_release_operator(path: &Path) {
+    let conn = rusqlite::Connection::open(path).expect("应能打开库");
+    conn.execute(
+        "INSERT INTO release_operators \
+            (company_id, principal_id, revision, active, updated_at_ms) \
+         VALUES ('company-default', ?1, 1, 1, 1)",
+        rusqlite::params![CLI_USER],
+    )
+    .expect("发布操作人应可登记");
+}
+
+fn create_draft_via_cli(db: &str, key: &str, text: &str) -> (String, u64, String) {
+    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(db, key, text));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let draft: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    (
+        draft["draft_id"]
+            .as_str()
+            .expect("应有 draft_id")
+            .to_string(),
+        draft["revision"].as_u64().expect("应有 revision"),
+        draft["evidence_revision"]
+            .as_str()
+            .expect("应有证据修订")
+            .to_string(),
+    )
+}
+
+fn send_args<'a>(
+    db: &'a str,
+    key: &'a str,
+    draft_id: &'a str,
+    revision: u64,
+    evidence: &'a str,
+) -> Vec<&'a str> {
+    vec![
+        "tracking",
+        "send",
+        "--db",
+        db,
+        "--id",
+        "dt-1",
+        "--draft",
+        draft_id,
+        "--key",
+        key,
+        "--text-revision",
+        Box::leak(revision.to_string().into_boxed_str()),
+        "--evidence-revision",
+        evidence,
+        "--target-channel",
+        "channel-acme",
+        "--json",
+    ]
+}
+
+fn sql_text(path: &Path, query: &str) -> String {
+    let conn = rusqlite::Connection::open(path).expect("应能打开库");
+    conn.query_row(query, [], |row| row.get(0))
+        .expect("应能读到状态")
+}
+
+fn append_rollback(path: &Path) {
+    let mut store = SqliteStore::open(path, &BodConfig::default()).expect("应能打开库");
+    let uow = store.transaction().expect("开启事务");
+    uow.append_delivery_observation(&ObservationRow {
+        observation_id: "o-2".to_string(),
+        company_id: "company-default".to_string(),
+        tracking_id: "dt-1".to_string(),
+        target_id: "t-1".to_string(),
+        kind: ObservationKind::Rollback,
+        source_kind: "connector",
+        source_ref: "acme/web#319".to_string(),
+        source_revision_id: None,
+        artifact_revision: None,
+        digest: String::new(),
+        revision: "rollback-2026-11-23".to_string(),
+        note: "回滚到上一版".to_string(),
+        actor_id: "ci".to_string(),
+        authorized: false,
+        observed_at: "2026-11-23T12:00:00Z".to_string(),
+        observed_at_ms: 1_763_875_200_000,
+        recorded_at_ms: 1_763_875_200_500,
+    })
+    .expect("回滚观察应可追加");
+    uow.commit().expect("提交事务");
+}
+
+/// 受理成功只表示意图已登记：outbox 是 prepared，送达状态恒为 unknown。
+#[test]
+fn send_registers_an_intent_without_external_effect() {
+    let path = db_path();
+    seed(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-1", "人工正文");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(&db, "k-send-1", &draft, revision, &evidence),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert!(
+        sent["send_intent_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("send-")),
+        "{stdout}"
+    );
+    assert_eq!(sent["registered"], serde_json::json!(true));
+    assert_eq!(sent["delivery_status"], serde_json::json!("unknown"));
+    assert_eq!(sent["status"], serde_json::json!("prepared"));
+    assert_eq!(sent["text_revision"], serde_json::json!(revision));
+    assert_eq!(table_count(&path, "delivery_send_intents"), 1);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 1);
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM outbox_deliveries"),
+        "prepared"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM delivery_drafts"),
+        "draft"
+    );
+    assert_eq!(
+        table_count(&path, "audit_events"),
+        2,
+        "起草与受理各一条审计"
+    );
+}
+
+/// 同一键重放返回首次意图，不产生第二个 outbox 行。
+#[test]
+fn send_replay_returns_the_first_intent() {
+    let path = db_path();
+    seed(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-2", "人工正文");
+    let args = send_args(&db, "k-send-replay", &draft, revision, &evidence);
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &args);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let first: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let (code, stdout, stderr) = run_as(CLI_USER, &args);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let replay: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(replay["replayed"], serde_json::json!(true), "{stdout}");
+    assert_eq!(replay["send_intent_id"], first["send_intent_id"]);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 1);
+}
+
+/// 项目成员身份不够：发布操作人名单为空时 fail-closed。
+#[test]
+fn send_requires_release_operator() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-3", "人工正文");
+
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(&db, "k-send-no-release", &draft, revision, &evidence),
+    );
+    assert_ne!(code, 0, "没有发布授权必须拒绝");
+    assert!(
+        stderr.contains("SEND_NOT_RELEASE_OPERATOR"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        table_count(&path, "outbox_deliveries"),
+        0,
+        "拒绝不留待发意图"
+    );
+}
+
+/// 回传的修订/证据必须与实际已审一致；发送命令不能替调用方改这两项。
+#[test]
+fn send_rejects_a_stale_text_revision() {
+    let path = db_path();
+    seed(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-4", "人工正文");
+
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(&db, "k-send-stale", &draft, revision + 1, &evidence),
+    );
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("SEND_REVISION_MISMATCH"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0);
+}
+
+/// 出站前重验：证据在入队后变化，意图和草稿转待重审但 outbox 行仍可查。
+#[test]
+fn send_check_blocks_after_a_post_enqueue_rollback() {
+    let path = db_path();
+    seed(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-5", "人工正文");
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(&db, "k-send-check", &draft, revision, &evidence),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let intent = sent["send_intent_id"].as_str().expect("应有意图 ID");
+    append_rollback(&path);
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "send-check",
+            "--db",
+            &db,
+            "--intent",
+            intent,
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0, "出站前必须阻断");
+    assert!(stderr.contains("SEND_BLOCKED"), "stderr: {stderr}");
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM delivery_send_intents"),
+        "pending-review"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM delivery_drafts"),
+        "pending-review"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM outbox_deliveries"),
+        "prepared"
+    );
+    assert_eq!(table_count(&path, "outbox_deliveries"), 1, "不能静默丢弃");
+    // 阻断已在同一段已提交事务里写过 `block-send`（allowed，带真实原因），
+    // CLI 不再补一条 `denied`：一次阻断记成两条，读的人会以为被拒了两次。
+    assert_eq!(audit_count(&path, "action = 'block-send'"), 1);
+    assert_eq!(
+        audit_count(&path, "decision = 'denied'"),
+        0,
+        "阻断不是回滚式拒绝，不该有 denied 行"
+    );
+    let _ = stdout;
+}
+
+/// 零写入的拒绝要留痕：意图不存在时，业务行没动，但「谁被拒、为什么」必须查得到。
+///
+/// 与上一条用例成对：阻断走 `block-send`，拒绝走 `denied`。两者都写会让一次阻断
+/// 记成两条；两者都不写，等于把「拒绝无痕」当已完成。
+#[test]
+fn a_refused_send_check_leaves_a_denial_audit_and_no_state_change() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "send-check",
+            "--db",
+            &db,
+            "--intent",
+            "si-missing",
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0, "不存在的意图必须被拒");
+    assert!(
+        stderr.contains("SEND_INTENT_NOT_FOUND"),
+        "拒绝要给稳定码：{stderr}"
+    );
+    assert_eq!(
+        table_count(&path, "audit_events"),
+        1,
+        "一次零写入的拒绝留一行审计：seed 不写审计，这里也只该有一条"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT decision FROM audit_events"),
+        "denied"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT action FROM audit_events"),
+        "block-send",
+        "动作词回答「本来要做什么」：出站重验被拒"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT basis FROM audit_events"),
+        "block-send:SEND_INTENT_NOT_FOUND"
+    );
+    assert_eq!(
+        audit_count(&path, "scope_project IS NULL"),
+        1,
+        "连跟踪项都没读到，项目范围如实留空"
+    );
+}
+
+/// 重验通过也不声称外发：仓里没有渠道调用点。
+#[test]
+fn send_check_ready_explicitly_says_nothing_was_sent() {
+    let path = db_path();
+    seed(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-6", "人工正文");
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(&db, "k-send-check-ready", &draft, revision, &evidence),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let intent = sent["send_intent_id"].as_str().expect("应有意图 ID");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "send-check",
+            "--db",
+            &db,
+            "--intent",
+            intent,
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let checked: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(checked["ready"], serde_json::json!(true), "{stdout}");
+    assert!(
+        checked["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("未外发"))
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM outbox_deliveries"),
+        "prepared"
+    );
+}
+
+/// 回包丢失：对账登记后保持 unknown，不重发、不记失败。
+#[test]
+fn send_reconcile_unknown_never_resends() {
+    let path = db_path();
+    seed(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-7", "人工正文");
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(&db, "k-send-reconcile", &draft, revision, &evidence),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let intent = sent["send_intent_id"].as_str().expect("应有意图 ID");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "send-reconcile",
+            "--db",
+            &db,
+            "--intent",
+            intent,
+            "--result",
+            "unknown",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let reconciled: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(reconciled["result"], serde_json::json!("unknown"));
+    assert_eq!(
+        reconciled["intent_status"],
+        serde_json::json!("reconciling")
+    );
+    assert_eq!(reconciled["delivery_status"], serde_json::json!("unknown"));
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM outbox_deliveries"),
+        "unknown"
+    );
+    assert_eq!(table_count(&path, "outbox_deliveries"), 1, "对账不是重发");
+}
+
+/// 对账不接受口头 delivered；查证未发出则转待重审，不自动补发。
+#[test]
+fn send_reconcile_rejects_delivered_and_reviews_not_dispatched() {
+    let path = db_path();
+    seed(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-8", "人工正文");
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(&db, "k-send-reconcile-2", &draft, revision, &evidence),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let intent = sent["send_intent_id"].as_str().expect("应有意图 ID");
+
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "send-reconcile",
+            "--db",
+            &db,
+            "--intent",
+            intent,
+            "--result",
+            "delivered",
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("SEND_RECONCILE_RESULT_INVALID"),
+        "stderr: {stderr}"
+    );
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "send-reconcile",
+            "--db",
+            &db,
+            "--intent",
+            intent,
+            "--result",
+            "not-dispatched",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(
+        outcome["intent_status"],
+        serde_json::json!("pending-review")
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM delivery_drafts"),
+        "pending-review"
+    );
+    assert_eq!(table_count(&path, "outbox_deliveries"), 1, "不自动补发");
+}
+
+/// 对账指向不存在的意图：一行都没写，但拒绝要留痕。
+///
+/// 参数词法错误的拒绝（`--result delivered`）不在此列：它在打开库之前就被挡下，
+/// 没有可归属的业务对象，也没有事务可回滚——拿它写一条 `denied` 只能填猜测。
+#[test]
+fn a_refused_reconcile_leaves_a_denial_audit() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "send-reconcile",
+            "--db",
+            &db,
+            "--intent",
+            "si-missing",
+            "--result",
+            "unknown",
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0, "不存在的意图必须被拒");
+    assert!(
+        stderr.contains("SEND_INTENT_NOT_FOUND"),
+        "拒绝要给稳定码：{stderr}"
+    );
+    assert_eq!(table_count(&path, "audit_events"), 1);
+    assert_eq!(
+        sql_text(&path, "SELECT decision FROM audit_events"),
+        "denied"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT action FROM audit_events"),
+        "reconcile-send"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT basis FROM audit_events"),
+        "reconcile-send:SEND_INTENT_NOT_FOUND"
+    );
+    assert_eq!(table_count(&path, "delivery_send_intents"), 0);
+}
+
+/// 受理前证据已变：草稿转待重审必须落库，且 outbox 里不留这条意图。
+#[test]
+fn send_blocks_before_acceptance_and_persists_the_review_state() {
+    let path = db_path();
+    seed(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-9", "人工正文");
+    append_rollback(&path);
+
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(&db, "k-send-pre-block", &draft, revision, &evidence),
+    );
+    assert_ne!(code, 0, "旧证据的草稿不能受理");
+    assert!(stderr.contains("SEND_EVIDENCE_CHANGED"), "stderr: {stderr}");
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM delivery_drafts"),
+        "pending-review"
+    );
+    assert_eq!(
+        table_count(&path, "outbox_deliveries"),
+        0,
+        "受理前不留待发意图"
+    );
+    assert_eq!(table_count(&path, "delivery_send_intents"), 0);
+}
+
+/// `bod tracking correct`：真实二进制追加一条撤回更正，原答复与 outbox 都不动。
+#[test]
+fn correct_appends_a_withdrawal_without_resending_the_answer() {
+    let path = db_path();
+    seed(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-correct-draft", "原答复正文");
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(&db, "k-correct-send", &draft, revision, &evidence),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let intent = sent["send_intent_id"].as_str().expect("应有意图 ID");
+    append_rollback(&path);
+
+    let args = vec![
+        "tracking",
+        "correct",
+        "--db",
+        db.as_str(),
+        "--id",
+        "dt-1",
+        "--key",
+        "k-correct-1",
+        "--previous",
+        intent,
+        "--operation",
+        "withdraw",
+        "--reason",
+        "唯一依据来源被撤回",
+        "--target",
+        "acme:prod:web",
+        "--downstream",
+        "ops@acme",
+        "--json",
+    ];
+    let (code, stdout, stderr) = run_as(CLI_USER, &args);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(outcome["operation"], "withdraw");
+    assert_eq!(outcome["coverage"], "partial", "调用方无法声明全部送达");
+    assert_eq!(outcome["status"], "open");
+    assert_eq!(outcome["downstream_count"], 1);
+
+    assert_eq!(table_count(&path, "delivery_corrections"), 1);
+    assert_eq!(table_count(&path, "delivery_correction_downstreams"), 1);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 1, "更正不是重发");
+    assert_eq!(
+        sql_text(&path, "SELECT text FROM delivery_drafts"),
+        "原答复正文",
+        "原答复不改写"
+    );
+
+    // 同键重放只返回首次结果，不产生第二条更正。
+    let (code, stdout, stderr) = run_as(CLI_USER, &args);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let replay: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["correction_id"], outcome["correction_id"]);
+    assert_eq!(table_count(&path, "delivery_corrections"), 1);
+}
+
+// ---------------------------------------------------------------------------
+// P8 7.3：持续观察委任（真二进制端到端）
+// ---------------------------------------------------------------------------
+
+fn delegate_args<'a>(db: &'a str, key: &'a str, expiry: &'a str) -> Vec<&'a str> {
+    vec![
+        "tracking",
+        "delegate",
+        "--db",
+        db,
+        "--id",
+        "dt-1",
+        "--key",
+        key,
+        "--target",
+        "acme:prod:web",
+        "--principal",
+        CLI_USER,
+        "--expires-at",
+        expiry,
+        "--frequency-secs",
+        "3600",
+        "--budget",
+        "5",
+        "--allowed-action",
+        "observe",
+        "--stop-condition",
+        "客户要求停止",
+        "--json",
+    ]
+}
+
+fn observe_with_delegation<'a>(db: &'a str, key: &'a str, delegation: &'a str) -> Vec<&'a str> {
+    vec![
+        "tracking",
+        "observe",
+        "--db",
+        db,
+        "--id",
+        "dt-1",
+        "--key",
+        key,
+        "--target",
+        "acme:prod:web",
+        "--kind",
+        "deployment",
+        "--source-kind",
+        "manual",
+        "--observed-at",
+        "2026-11-23T10:00:00Z",
+        "--delegation",
+        delegation,
+        "--json",
+    ]
+}
+
+#[test]
+fn delegation_gates_a_continuous_observation_on_the_real_cli() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+
+    // 没有委任就带 --delegation：拒绝，且不建任何关联。
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &observe_with_delegation(&db, "k-no-delegation", "del-missing"),
+    );
+    assert_ne!(code, 0);
+    assert!(stderr.contains("DELEGATION_NOT_FOUND"), "stderr: {stderr}");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &delegate_args(&db, "k-del", "2030-01-01T00:00:00Z"),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let id = outcome["delegation_id"]
+        .as_str()
+        .expect("应给出委任 ID")
+        .to_string();
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &observe_with_delegation(&db, "k-obs", &id));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let observed: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(observed["recorded"], true);
+    assert_eq!(table_count(&path, "observation_delegation_links"), 1);
+
+    // 一次性补证不带委任仍可写：规格管的是主动持续观察。
+    let one_off = vec![
+        "tracking",
+        "observe",
+        "--db",
+        db.as_str(),
+        "--id",
+        "dt-1",
+        "--key",
+        "k-one-off",
+        "--target",
+        "acme:prod:web",
+        "--kind",
+        "deployment",
+        "--source-kind",
+        "manual",
+        "--observed-at",
+        "2026-11-23T11:00:00Z",
+    ];
+    let (code, _, stderr) = run_as(CLI_USER, &one_off);
+    assert_eq!(code, 0, "stderr: {stderr}");
+}
+
+#[test]
+fn expired_delegation_shows_stale_and_refuses_new_observations() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &delegate_args(&db, "k-past", "2020-01-01T00:00:00Z"),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let id = outcome["delegation_id"].as_str().expect("应有 ID");
+    assert_eq!(outcome["state"], "expired");
+
+    let (code, _, stderr) = run_as(CLI_USER, &observe_with_delegation(&db, "k-expired-obs", id));
+    assert_ne!(code, 0);
+    assert!(stderr.contains("DELEGATION_NOT_ACTIVE"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("历史观察仍可查"),
+        "要告诉操作者历史没被删：{stderr}"
+    );
+    assert_eq!(table_count(&path, "observation_delegation_links"), 0);
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &["tracking", "--db", &db, "--id", "dt-1"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("stale（陈旧，非当前结论）"), "{stdout}");
+    assert!(
+        !stdout.contains("证据：o-1"),
+        "不得回显旧结论的证据：{stdout}"
+    );
+}
+
+#[test]
+fn revoked_delegation_shows_unknown_on_the_cli() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &delegate_args(&db, "k-live", "2030-01-01T00:00:00Z"),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let id = outcome["delegation_id"]
+        .as_str()
+        .expect("应有 ID")
+        .to_string();
+
+    let revoke = vec![
+        "tracking",
+        "delegate-revoke",
+        "--db",
+        db.as_str(),
+        "--delegation",
+        id.as_str(),
+        "--key",
+        "k-revoke",
+        "--reason",
+        "客户撤权",
+        "--json",
+    ];
+    let (code, stdout, stderr) = run_as(CLI_USER, &revoke);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let revoked: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(revoked["revoked"], true);
+
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &observe_with_delegation(&db, "k-after-revoke", &id),
+    );
+    assert_ne!(code, 0);
+    assert!(stderr.contains("DELEGATION_NOT_ACTIVE"), "stderr: {stderr}");
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &["tracking", "--db", &db, "--id", "dt-1"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("unknown（未知，非当前结论）"), "{stdout}");
+    assert!(!stdout.contains("证据：o-1"), "{stdout}");
+    assert_eq!(table_count(&path, "observation_delegation_revocations"), 1);
+}
+
+// ---------------------------------------------------------------------------
+// §39.25 七场景端到端（P8 6.3）
+//
+// 每条用例只钉住该场景在**真实二进制 + 真库**上的通过条件；细节语义由
+// delivery-draft / delivery-tracking 的 spec Scenario 与各域单测承担。
+// 注释里的「对应」写明映射，避免以后有人以为这是重复用例而删掉。
+// ---------------------------------------------------------------------------
+
+/// 一个跟踪项 + 两个客户：A 已部署并验证（可答复已修复），B 只有未授权的人工补证
+/// （只能答复已提供）。对应「A 部署 D1 并复验，B 离线且只收到安装包」。
+fn seed_two_customers(path: &Path) {
+    let mut store = SqliteStore::open(path, &BodConfig::default()).expect("应可建库");
+    let uow = store.transaction().expect("开启事务");
+    uow.insert_delivery_tracking(&TrackingRow {
+        tracking_id: "dt-1".to_string(),
+        company_id: "company-default".to_string(),
+        project_id: "project-1".to_string(),
+        title: "登录失败".to_string(),
+        requirement: "两个客户同一来源".to_string(),
+        owner_id: "alice".to_string(),
+        state: TrackingState::Open,
+        issue_uid: None,
+        run_uid: None,
+        attempt_id: None,
+        resource_version: 1,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    })
+    .expect("跟踪项应可写入");
+    for (id, customer) in [("t-1", "acme"), ("t-2", "beta")] {
+        uow.insert_delivery_target(&TargetRow {
+            target_id: id.to_string(),
+            company_id: "company-default".to_string(),
+            tracking_id: "dt-1".to_string(),
+            customer_id: customer.to_string(),
+            environment: "prod".to_string(),
+            deployment_unit: "web".to_string(),
+            acceptance: "冒烟通过".to_string(),
+            switch_state: SwitchState::Synced,
+            population_known: true,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .expect("目标应可写入");
+    }
+    uow.append_delivery_observation(&ObservationRow {
+        observation_id: "o-1".to_string(),
+        company_id: "company-default".to_string(),
+        tracking_id: "dt-1".to_string(),
+        target_id: "t-1".to_string(),
+        kind: ObservationKind::Deployment,
+        source_kind: "connector",
+        source_ref: "acme/web#318".to_string(),
+        source_revision_id: None,
+        artifact_revision: Some("rev-1".to_string()),
+        digest: "sha256:abc".to_string(),
+        revision: "deploy-1".to_string(),
+        note: "A 已部署".to_string(),
+        actor_id: "ci".to_string(),
+        authorized: false,
+        observed_at: "2026-11-21T10:00:00Z".to_string(),
+        observed_at_ms: 1_763_715_600_000,
+        recorded_at_ms: 1_763_715_600_500,
+    })
+    .expect("A 部署应可写入");
+    uow.append_delivery_observation(&ObservationRow {
+        observation_id: "o-b".to_string(),
+        company_id: "company-default".to_string(),
+        tracking_id: "dt-1".to_string(),
+        target_id: "t-2".to_string(),
+        kind: ObservationKind::ManualEvidence,
+        source_kind: "manual",
+        source_ref: "beta/offline-install".to_string(),
+        source_revision_id: None,
+        artifact_revision: Some("rev-1".to_string()),
+        digest: "sha256:abc".to_string(),
+        revision: String::new(),
+        note: "离线安装包，待授权补证".to_string(),
+        actor_id: "ci".to_string(),
+        authorized: false,
+        observed_at: "2026-11-21T11:00:00Z".to_string(),
+        observed_at_ms: 1_763_719_200_000,
+        recorded_at_ms: 1_763_719_200_500,
+    })
+    .expect("B 人工补证应可写入");
+    uow.insert_verification_record(
+        "vr-1",
+        "company-default",
+        &VerificationRecord {
+            revision_id: DomainId::new("rev-1"),
+            state: VerificationState::Verified,
+            actor: DomainId::new("ci"),
+            reason: String::new(),
+            evidence_refs: Vec::new(),
+            verification_rules: DomainId::new("rules-1"),
+            environment: DomainId::new("prod"),
+            observed_at_ms: 1_763_715_600_100,
+        },
+    )
+    .expect("验证记录应可写入");
+    uow.commit().expect("提交事务");
+}
+
+fn draft_for_args<'a>(
+    db: &'a str,
+    key: &'a str,
+    target: &'a str,
+    purpose: &'a str,
+    text: &'a str,
+) -> Vec<&'a str> {
+    vec![
+        "tracking",
+        "draft",
+        "--db",
+        db,
+        "--id",
+        "dt-1",
+        "--key",
+        key,
+        "--purpose",
+        purpose,
+        "--target",
+        target,
+        "--recipient",
+        "ops@example",
+        "--text",
+        text,
+        "--json",
+    ]
+}
+
+/// 场景 1：零 Agent 导入同一 PR，两名负责人各带幂等键提交。
+/// 对应 spec：`零 Agent 导入已合并的 PR` / `两人并发导入同一来源` / `仅有 PR 时仍待补证`。
+#[test]
+fn acceptance_sb01_zero_agent_import_and_two_owners_one_source() {
+    let path = db_path();
+    let db = path.to_string_lossy().to_string();
+    let mut tracking_id = String::new();
+    for (user, key) in [("alice", "sb01-a"), ("bob", "sb01-b")] {
+        let (code, stdout, stderr) = run_as(user, &import_args(&db, key, "acme/web#318"));
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let value: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+        if key == "sb01-a" {
+            assert_eq!(
+                value["created_tracking"],
+                serde_json::json!(true),
+                "{stdout}"
+            );
+            tracking_id = value["tracking_id"]
+                .as_str()
+                .expect("导入应给出派生的跟踪项 ID")
+                .to_string();
+        } else {
+            assert_eq!(
+                value["created_tracking"],
+                serde_json::json!(false),
+                "{stdout}"
+            );
+            assert_eq!(
+                value["created_source"],
+                serde_json::json!(false),
+                "{stdout}"
+            );
+            assert_eq!(
+                value["tracking_id"].as_str(),
+                Some(tracking_id.as_str()),
+                "两名负责人应落在同一条跟踪项"
+            );
+        }
+    }
+    assert_eq!(table_count(&path, "delivery_tracking"), 1, "只建一个跟踪项");
+    assert_eq!(
+        table_count(&path, "delivery_sources"),
+        1,
+        "只登记一个来源身份"
+    );
+    assert_eq!(
+        table_count(&path, "delivery_tracking_sources"),
+        1,
+        "只有一条关联"
+    );
+    assert_eq!(table_count(&path, "attempts"), 0, "零 Agent：不建 Attempt");
+    assert_eq!(table_count(&path, "decisions"), 0, "不建历史审批");
+
+    let (code, stdout, stderr) = run_as(
+        "alice",
+        &["tracking", "--db", &db, "--id", &tracking_id, "--json"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let view: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    for target in view["targets"].as_array().expect("应有目标数组") {
+        assert_ne!(
+            target["verdict"],
+            serde_json::json!("covered"),
+            "只有 PR 不得直接得出已覆盖：{target}"
+        );
+    }
+}
+
+/// 场景 2：导入后补入内部工作包，重试后关联唯一，初次登记仍可查。
+/// 对应 spec：`跨项目同名 PR`（身份不因后补关联而合并）与 link 写入口用例。
+#[test]
+fn acceptance_sb02_work_package_added_after_import_is_unique_and_readable() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &link_args(&db, "sb02", "--work-package", "wp-318", "1"),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let first: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(first["appended"], serde_json::json!(true), "{stdout}");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &link_args(&db, "sb02", "--work-package", "wp-318", "1"),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let replay: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(replay["replayed"], serde_json::json!(true), "{stdout}");
+    assert_eq!(
+        replay["appended"],
+        serde_json::json!(true),
+        "重放回答的是那条命令当时做了什么，不是本次是否新增：{stdout}"
+    );
+    assert_eq!(replay["version"], serde_json::json!(2), "{stdout}");
+    assert_eq!(
+        table_count(&path, "delivery_tracking_work_packages"),
+        1,
+        "重试不得建立第二条关联"
+    );
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &["tracking", "--db", &db, "--id", "dt-1"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("wp-318"), "后补关联应可读：{stdout}");
+    assert_eq!(
+        sql_text(
+            &path,
+            "SELECT actor_id FROM audit_events WHERE action = 'append-link'"
+        ),
+        CLI_USER,
+        "初次登记的真实创建者应可查"
+    );
+}
+
+/// 场景 3：A 已部署并复验 → 可答复已修复；B 离线只收到安装包 → 只能答复已提供。
+/// 对应 spec：`仅有 PR 时仍待补证`（人工作用与授权边界）。
+#[test]
+fn acceptance_sb03_covered_a_and_offline_b_get_distinct_answers() {
+    let path = db_path();
+    seed_two_customers(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &["tracking", "--db", &db, "--id", "dt-1", "--json"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let view: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let verdict = |customer: &str| -> serde_json::Value {
+        view["targets"]
+            .as_array()
+            .expect("应有目标")
+            .iter()
+            .find(|item| item["target"]["customer_id"] == customer)
+            .expect("目标应存在")["verdict"]
+            .clone()
+    };
+    assert_eq!(verdict("acme"), serde_json::json!("covered"));
+    assert_eq!(verdict("beta"), serde_json::json!("pending-install"));
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &draft_for_args(&db, "sb03-a", "acme:prod:web", "fixed-notice", ""),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let a: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(a["status"], serde_json::json!("draft"), "{stdout}");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &draft_for_args(&db, "sb03-b", "beta:prod:web", "provided-notice", ""),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        !stdout.contains("已修复"),
+        "B 只有未授权安装包，不得按已修复答复：{stdout}"
+    );
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0, "起草不外发");
+}
+
+/// 场景 4：同一组证据，外部导入形态与内部研发形态给出相同结论与证据等级。
+/// 对应 spec：`相同证据不同入口`（I-72 的端到端版本）。
+#[test]
+fn acceptance_sb04_same_evidence_same_verdict_with_and_without_internal_anchor() {
+    let external_db = db_path();
+    seed(&external_db);
+    let internal_db = db_path();
+    seed(&internal_db);
+    let internal = internal_db.to_string_lossy().to_string();
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &link_args(&internal, "sb04", "--work-package", "wp-318", "1"),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let read = |path: &Path| -> serde_json::Value {
+        let db = path.to_string_lossy().to_string();
+        let (code, stdout, stderr) = run_as(
+            CLI_USER,
+            &["tracking", "--db", &db, "--id", "dt-1", "--json"],
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        serde_json::from_str(&stdout).expect("应输出合法 JSON")
+    };
+    let a = read(&external_db);
+    let b = read(&internal_db);
+    assert_eq!(
+        a["targets"][0]["verdict"], b["targets"][0]["verdict"],
+        "内部锚点不得改变结论"
+    );
+    assert_eq!(
+        a["targets"][0]["evidence_revision"], b["targets"][0]["evidence_revision"],
+        "内部锚点不得改变证据修订"
+    );
+    assert_eq!(a["evidence"], b["evidence"], "证据时间线应逐字相同");
+}
+
+/// 场景 5：A 草稿生成后回滚——提交前阻断、入队后发出前阻断；已发出的答复保留原记录
+/// 并只对 A 追加更正，B 的送达与确认不动。
+/// 对应 spec：`提交前发生回滚` / `入队后发出前发生回滚` / `A 回滚而 B 未变化`。
+///
+/// 两个生效点各用一个库：草稿 ID 由锚点（同一目标/用途/证据）派生，
+/// 在同一库里先后起草两份内容相同的草稿只会得到同一个 ID 的下一版，
+/// 第一次拒绝转待重审后第二次自然也被拒——那测不到「入队后」这一档。
+#[test]
+fn acceptance_sb05_rollback_blocks_both_points_and_corrects_only_a() {
+    // 生效点一：受理前失效 → 拒绝，且不留任何待发意图或 outbox 行。
+    let before_path = db_path();
+    seed_two_customers(&before_path);
+    seed_release_operator(&before_path);
+    let before_db = before_path.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &draft_for_args(
+            &before_db,
+            "sb05-before-draft",
+            "acme:prod:web",
+            "fixed-notice",
+            "A 已修复",
+        ),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let before_draft: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    append_rollback(&before_path);
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &send_args(
+            &before_db,
+            "sb05-before-send",
+            before_draft["draft_id"].as_str().expect("应有 ID"),
+            before_draft["revision"].as_u64().expect("应有修订"),
+            before_draft["evidence_revision"]
+                .as_str()
+                .expect("应有证据"),
+        ),
+    );
+    assert_ne!(code, 0, "受理前证据失效必须拒绝");
+    assert!(stderr.contains("SEND_"), "应给出可见差异：{stderr}");
+    assert_eq!(table_count(&before_path, "delivery_send_intents"), 0);
+    assert_eq!(table_count(&before_path, "outbox_deliveries"), 0);
+
+    // 生效点二：入队后、出站前失效 → 阻断并转待重审，outbox 行保留可查。
+    let path = db_path();
+    seed_two_customers(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &draft_for_args(
+            &db,
+            "sb05-queued-draft",
+            "acme:prod:web",
+            "fixed-notice",
+            "A 已修复",
+        ),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let queued_draft: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(
+            &db,
+            "sb05-queued-send",
+            queued_draft["draft_id"].as_str().expect("应有 ID"),
+            queued_draft["revision"].as_u64().expect("应有修订"),
+            queued_draft["evidence_revision"]
+                .as_str()
+                .expect("应有证据"),
+        ),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let queued: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let intent = queued["send_intent_id"].as_str().expect("应有意图 ID");
+    assert_eq!(table_count(&path, "outbox_deliveries"), 1);
+
+    append_rollback(&path);
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "send-check",
+            "--db",
+            &db,
+            "--intent",
+            intent,
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0, "出站前必须再次阻断：{stderr}");
+    assert_eq!(
+        table_count(&path, "outbox_deliveries"),
+        1,
+        "阻断不是丢弃：outbox 行保留可查"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM delivery_send_intents"),
+        "pending-review"
+    );
+
+    let correct = vec![
+        "tracking",
+        "correct",
+        "--db",
+        db.as_str(),
+        "--id",
+        "dt-1",
+        "--key",
+        "sb05-correct",
+        "--previous",
+        intent,
+        "--operation",
+        "withdraw",
+        "--reason",
+        "A 目标回滚",
+        "--target",
+        "acme:prod:web",
+        "--downstream",
+        "ops@acme",
+        "--json",
+    ];
+    let (code, stdout, stderr) = run_as(CLI_USER, &correct);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(outcome["coverage"], serde_json::json!("partial"));
+    assert_eq!(outcome["affected_count"], serde_json::json!(1), "只影响 A");
+    assert_eq!(table_count(&path, "delivery_correction_downstreams"), 1);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 1, "更正不是重发");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &["tracking", "--db", &db, "--id", "dt-1", "--json"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let view: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let beta = view["targets"]
+        .as_array()
+        .expect("应有目标")
+        .iter()
+        .find(|item| item["target"]["customer_id"] == "beta")
+        .expect("B 应仍可读");
+    assert_eq!(beta["verdict"], serde_json::json!("pending-install"));
+    assert_eq!(
+        beta["evidence_revision"],
+        serde_json::json!("o-b"),
+        "B 未被改动"
+    );
+}
+
+/// 场景 6：回包丢失不重发；随后主体被撤权，待发动作也被阻断且无跨客户泄漏。
+/// 对应 spec：`回包丢失`；与 `撤权即时生效` 的写入侧后果。
+#[test]
+fn acceptance_sb06_lost_receipt_then_revocation_never_resends() {
+    let path = db_path();
+    seed(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "sb06-draft", "人工正文");
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(&db, "sb06-send", &draft, revision, &evidence),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let intent = sent["send_intent_id"].as_str().expect("应有意图 ID");
+
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "send-reconcile",
+            "--db",
+            &db,
+            "--intent",
+            intent,
+            "--result",
+            "unknown",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(
+        table_count(&path, "delivery_send_intents"),
+        1,
+        "不对账出第二个意图"
+    );
+    assert_eq!(table_count(&path, "outbox_deliveries"), 1, "不重发");
+    assert_eq!(sent["delivery_status"], serde_json::json!("unknown"));
+
+    {
+        let mut store = SqliteStore::open(&path, &BodConfig::default()).expect("应能打开库");
+        let mut uow = store.transaction().expect("开启事务");
+        uow.revoke_authorization(
+            &bod_app::store::revoke::RevokeCommand {
+                company_id: "company-default",
+                principal_id: CLI_USER,
+                actor_id: "bob",
+                reason: "SB06 撤权",
+                correlation_id: "req-sb06-revoke",
+                decided_at: "2026-11-23T12:00:00Z",
+            },
+            2_000,
+        )
+        .expect("撤权应成功");
+        uow.commit().expect("提交撤权");
+    }
+
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "send-check",
+            "--db",
+            &db,
+            "--intent",
+            intent,
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0, "撤权后待发动作必须阻断：{stderr}");
+    assert_eq!(table_count(&path, "delivery_send_intents"), 1);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 1);
+    let status = sql_text(&path, "SELECT status FROM delivery_send_intents");
+    assert!(
+        status == "reconciling" || status == "pending-review",
+        "撤权后必须离开可发送状态，实际：{status}"
+    );
+}
+
+/// 场景 7：不配置模型也能用规则摘要答复；接入前已有的内部执行关联与审计仍可读。
+/// 对应 spec：`不配置模型` / `加模型起草` 的反面（无模型路径）。
+#[test]
+fn acceptance_sb07_rule_summary_without_model_and_legacy_links_stay_readable() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &link_args(&db, "sb07", "--work-package", "wp-legacy", "1"),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &draft_for_args(&db, "sb07-draft", "acme:prod:web", "fixed-notice", ""),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let draft: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let summary = draft["summary"].as_str().expect("摘要应是字符串");
+    assert!(summary.contains("结论"), "规则摘要应有结论：{summary}");
+    assert!(summary.contains("o-1"), "摘要应列出依据修订：{summary}");
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0, "起草不外发");
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &["tracking", "--db", &db, "--id", "dt-1"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("wp-legacy"), "旧有关联应可读：{stdout}");
+    for action in ["append-link", "create-draft"] {
+        let count = {
+            let conn = rusqlite::Connection::open(&path).expect("应能打开库");
+            conn.query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE action = ?1",
+                [action],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("应能计数")
+        };
+        assert_eq!(count, 1, "{action} 的审计应保留");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P8 3.5：拒绝路径留痕（真二进制 + 真库）
+// ---------------------------------------------------------------------------
+
+/// 带条件的审计行计数。`sql_text` 按 `String` 取第一列，查 `COUNT(*)` 会类型不匹配——
+/// 计数一律走这里，别用 `sql_text` 硬套。
+fn audit_count(path: &Path, predicate: &str) -> i64 {
+    let conn = rusqlite::Connection::open(path).expect("应能打开库");
+    conn.query_row(
+        &format!("SELECT COUNT(*) FROM audit_events WHERE {predicate}"),
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .expect("应能计数")
+}
+
+/// 版本冲突拒绝后，业务写入回滚、审计留痕仍在。
+///
+/// 这条用例守的是**顺序**：审计若与业务行同事务，回滚会把它一起带走，
+/// 「谁在什么时候被拒绝」就永远查不到。所以断言分两半——业务表归零，
+/// `audit_events` 里恰好一行 `denied`，码与原因都能读出来。
+#[test]
+fn a_rejected_link_still_leaves_a_denial_audit() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+
+    // 版本 99 一定过期：seed 的跟踪项停在 1。
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &link_args(&db, "rej-link", "--work-package", "wp-rejected", "99"),
+    );
+    assert_ne!(code, 0, "过期版本必须被拒");
+    assert!(
+        stderr.contains("LINK_VERSION_CONFLICT"),
+        "拒绝要给稳定码：{stderr}"
+    );
+    assert_eq!(
+        table_count(&path, "delivery_tracking_work_packages"),
+        0,
+        "业务写入必须回滚"
+    );
+    assert_eq!(
+        table_count(&path, "delivery_command_receipts"),
+        0,
+        "拒绝不留幂等回执"
+    );
+
+    assert_eq!(table_count(&path, "audit_events"), 1, "一次拒绝留一行审计");
+    assert_eq!(
+        sql_text(&path, "SELECT decision FROM audit_events"),
+        "denied"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT action FROM audit_events"),
+        "append-link"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT basis FROM audit_events"),
+        "append-link:LINK_VERSION_CONFLICT",
+        "码进 basis 的动作前缀之后，便于按原因聚合"
+    );
+    assert!(
+        sql_text(&path, "SELECT reason FROM audit_events").contains("版本"),
+        "原因要人可读"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT actor_id FROM audit_events"),
+        CLI_USER,
+        "拒绝要记清是谁被拒"
+    );
+    assert_eq!(
+        audit_count(&path, "scope_project IS NULL"),
+        1,
+        "只知道跟踪项时项目范围留空，不拿猜测填"
+    );
+
+    // 同一条命令换正确版本仍能成功：留痕没有在连接上留下悬空事务。
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &link_args(&db, "rej-link-ok", "--work-package", "wp-rejected", "1"),
+    );
+    assert_eq!(code, 0, "拒绝留痕之后仍应能正常写入：{stderr}");
+    assert_eq!(
+        table_count(&path, "delivery_tracking_work_packages"),
+        1,
+        "这次真的写进去了"
+    );
+    assert_eq!(
+        audit_count(&path, "decision = 'denied'"),
+        1,
+        "成功写入不该再添拒绝行"
+    );
+}
+
+/// 回包丢失之后再回滚：CLI 报出「已追加更正」，原答复与意图状态逐字未改。
+///
+/// 这是 6.2 的端到端面：库层证明「追加了 withdraw 更正」，这里证明**操作者看得见**
+/// ——静默追加等于让人以为答复仍然成立。
+#[test]
+fn a_rollback_after_an_unknown_dispatch_reports_the_appended_correction() {
+    let path = db_path();
+    seed(&path);
+    seed_release_operator(&path);
+    let db = path.to_string_lossy().to_string();
+    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-rb", "原答复正文");
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &send_args(&db, "k-send-rollback", &draft, revision, &evidence),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let intent = sent["send_intent_id"].as_str().expect("应有意图 ID");
+
+    // 渠道可能已受理：对账把 outbox 置 unknown。
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "send-reconcile",
+            "--db",
+            &db,
+            "--intent",
+            intent,
+            "--result",
+            "unknown",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &observe_args(&db, "k-rollback-cli", "rollback", "2026-11-21T13:00:00Z"),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let observed: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let correction = observed["correction_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("回滚应追加更正：{stdout}"));
+    assert!(correction.starts_with("cor-"), "{correction}");
+
+    assert_eq!(table_count(&path, "delivery_corrections"), 1);
+    assert_eq!(
+        sql_text(&path, "SELECT operation FROM delivery_corrections"),
+        "withdraw"
+    );
+    assert_eq!(
+        sql_text(
+            &path,
+            "SELECT previous_send_intent_id FROM delivery_corrections"
+        ),
+        intent,
+        "更正指向原答复，不是指向观察"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT coverage FROM delivery_corrections"),
+        "partial"
+    );
+    // 原答复、原意图状态不动；更正不是重发。
+    assert_eq!(
+        sql_text(&path, "SELECT text FROM delivery_drafts"),
+        "原答复正文"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM delivery_send_intents"),
+        "reconciling"
+    );
+    assert_eq!(table_count(&path, "outbox_deliveries"), 1);
+}
+
+/// `bod tracking evidence`：三证并列输出，缺的那组必须说清为什么缺。
+///
+/// 这个种子只有部署观察，没有制品验收、没有发送意图，所以正确输出是「一 found 两 absent」。
+/// 若哪天它变成「三证齐全」，说明有一组被别的东西补上了，那正是要禁止的互推。
+#[test]
+fn tracking_evidence_renders_the_three_legs_and_says_why_one_is_missing() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let (code, stdout, stderr) = run(&[
+        "tracking", "evidence", "--db", &db, "--id", "dt-1", "--target", "t-1",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("三证并列"), "{stdout}");
+    assert!(
+        stdout.contains("部署（delivery_observations）found 1 条"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("验收（acceptances）absent"), "{stdout}");
+    assert!(
+        stdout.contains("送达（delivery_send_intents + outbox_deliveries）absent"),
+        "{stdout}"
+    );
+    // 缺口按缺口报，而且点名是哪两组。
+    assert!(stdout.contains("缺口：验收、送达"), "{stdout}");
+    // 不能自我总结成「三证齐全」：齐全那句话只在三组都在时才该出现。
+    assert!(!stdout.contains("三证齐全"), "{stdout}");
+
+    let (code, stdout, stderr) = run(&[
+        "tracking", "evidence", "--db", &db, "--id", "dt-1", "--target", "t-1", "--json",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("应是合法 JSON");
+    assert_eq!(value["deployment"]["availability"], "found");
+    assert_eq!(value["acceptance"]["availability"], "absent");
+    assert_eq!(value["dispatch"]["availability"], "absent");
+    assert_eq!(value["all_found"], false);
+    assert_eq!(value["target"]["target_id"], "t-1");
+}
+
+/// 目标不存在时退出码非零、错误可读：不能返回一份「三证全缺」的空视图。
+#[test]
+fn tracking_evidence_refuses_an_unknown_target() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let (code, stdout, stderr) = run(&[
+        "tracking",
+        "evidence",
+        "--db",
+        &db,
+        "--id",
+        "dt-1",
+        "--target",
+        "t-unknown",
+    ]);
+    assert_ne!(code, 0, "stdout={stdout}");
+    assert!(
+        stderr.contains("没有跟踪项 dt-1 的目标 t-unknown"),
+        "{stderr}"
+    );
+}
+
+fn seed_dispatch_ready(path: &Path) {
+    seed(path);
+    seed_project_member(path, CLI_USER, "project-1");
+    let conn = rusqlite::Connection::open(path).expect("应能打开库");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("外键");
+    conn.execute_batch(
+        "INSERT INTO project_owners
+            (company_id, project_id, principal_id, revision, active, updated_at_ms)
+         VALUES ('company-default', 'project-1', 'cli-actor', 1, 1, 1);
+         INSERT INTO project_channel_policies
+            (company_id, project_id, channel, enabled, requires_approval, revision, updated_at_ms)
+         VALUES ('company-default', 'project-1', 'deploy', 1, 1, 1, 1);
+         INSERT INTO dispatch_target_grants
+            (grant_id, company_id, project_id, tracking_id, target_id, channel,
+             dest_environment, dest_identity, granted_by, revision, active, updated_at_ms)
+         VALUES ('dgr-cli-1', 'company-default', 'project-1', 'dt-1', 't-1', 'deploy',
+                 'prod', 'cluster-a', 'cli-actor', 1, 1, 1);
+         INSERT INTO dispatch_approvals
+            (approval_id, company_id, project_id, grant_id, approver_id, decided_at_ms, note)
+         VALUES ('dap-cli-1', 'company-default', 'project-1', 'dgr-cli-1', 'cli-actor', 1, '允许');
+         INSERT INTO artifacts (uid, company_id, project_id, kind, title, owner_id, created_at_ms)
+         VALUES ('art-1', 'company-default', 'project-1', 'report', '修复包', 'cli-actor', 1);
+         INSERT INTO acceptances (acceptance_id, company_id, artifact_id, work_package_revision,
+            input_baseline, artifact_revision, verification_rules, target_environment,
+            decision, actor_id, accepted_at_ms)
+         VALUES ('acc-1', 'company-default', 'art-1', 'wp-1', 'base-1',
+            'art-rev-1', 'smoke', 'prod', 'accepted', 'cli-actor', 1200);",
+    )
+    .expect("分发受理前置应可写入");
+}
+
+fn dispatch_args(db: &str) -> Vec<&str> {
+    vec![
+        "tracking",
+        "dispatch",
+        "--db",
+        db,
+        "--id",
+        "dt-1",
+        "--target",
+        "t-1",
+        "--project",
+        "project-1",
+        "--artifact-revision",
+        "art-rev-1",
+        "--verdict",
+        "covered",
+        "--verdict-evidence",
+        "o-1",
+        "--channel",
+        "deploy",
+        "--dest-environment",
+        "prod",
+        "--dest-identity",
+        "cluster-a",
+        "--json",
+    ]
+}
+
+#[test]
+fn dispatch_accepts_without_an_outbound_effect() {
+    let path = db_path();
+    seed_dispatch_ready(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert!(
+        value["dispatch_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("disp-")),
+        "{stdout}"
+    );
+    assert_eq!(value["replayed"], serde_json::json!(false));
+    assert_eq!(value["delivery_status"], serde_json::json!("unknown"));
+    assert_eq!(value["target_id"], serde_json::json!("t-1"));
+    assert_eq!(value["verdict"], serde_json::json!("covered"));
+    assert_eq!(table_count(&path, "delivery_dispatches"), 1);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0);
+
+    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let replay: serde_json::Value = serde_json::from_str(&stdout).expect("重放 JSON");
+    assert_eq!(replay["replayed"], serde_json::json!(true));
+    assert_eq!(replay["dispatch_id"], value["dispatch_id"]);
+    assert_eq!(table_count(&path, "delivery_dispatches"), 1);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0);
+}
+
+#[test]
+fn dispatch_rejects_an_unauthorized_destination_with_zero_outbound() {
+    let path = db_path();
+    seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let db = path.to_string_lossy().to_string();
+    let (code, _stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    assert_ne!(code, 0, "未授权目的地必须拒绝");
+    assert!(
+        stderr.contains("DISPATCH_POLICY_MISSING")
+            || stderr.contains("DISPATCH_TARGET_UNAUTHORIZED")
+            || stderr.contains("DISPATCH_ARTIFACT_NOT_ACCEPTED"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(table_count(&path, "delivery_dispatches"), 0);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0);
+}
+
+/// 受理点拒绝必须在事务外留痕：业务行回滚，`denied` + `create-dispatch` 仍在。
+#[test]
+fn dispatch_rejects_leave_a_denial_audit_and_no_intent() {
+    let path = db_path();
+    seed_dispatch_ready(&path);
+    let db = path.to_string_lossy().to_string();
+    let args = vec![
+        "tracking",
+        "dispatch",
+        "--db",
+        db.as_str(),
+        "--id",
+        "dt-1",
+        "--target",
+        "t-1",
+        "--project",
+        "project-1",
+        "--artifact-revision",
+        "art-rev-1",
+        "--verdict",
+        "covered",
+        "--verdict-evidence",
+        "o-1",
+        "--channel",
+        "deploy",
+        "--dest-environment",
+        "prod",
+        "--dest-identity",
+        "cluster-b",
+        "--json",
+    ];
+    let (code, _stdout, stderr) = run_as(CLI_USER, &args);
+    assert_ne!(code, 0, "未授予的目的地必须拒绝");
+    assert!(
+        stderr.contains("DISPATCH_TARGET_UNAUTHORIZED"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(table_count(&path, "delivery_dispatches"), 0);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0);
+    assert_eq!(table_count(&path, "audit_events"), 1, "一次拒绝留一行审计");
+    assert_eq!(
+        sql_text(&path, "SELECT decision FROM audit_events"),
+        "denied"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT action FROM audit_events"),
+        "create-dispatch"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT basis FROM audit_events"),
+        "create-dispatch:DISPATCH_TARGET_UNAUTHORIZED"
+    );
+    assert_eq!(
+        sql_text(&path, "SELECT actor_id FROM audit_events"),
+        CLI_USER
+    );
+
+    let (code, _, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    assert_eq!(code, 0, "拒绝留痕之后仍应能正常受理：{stderr}");
+    assert_eq!(table_count(&path, "delivery_dispatches"), 1);
+    assert_eq!(
+        audit_count(&path, "decision = 'denied'"),
+        1,
+        "成功写入不该再添拒绝行"
+    );
+}
+
+#[test]
+fn dispatch_rejects_a_missing_required_flag() {
+    let path = db_path();
+    seed_dispatch_ready(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "dispatch",
+            "--db",
+            &db,
+            "--id",
+            "dt-1",
+            "--target",
+            "t-1",
+            "--project",
+            "project-1",
+            "--artifact-revision",
+            "art-rev-1",
+            "--verdict",
+            "covered",
+            "--channel",
+            "deploy",
+            "--dest-environment",
+            "prod",
+            "--dest-identity",
+            "cluster-a",
+        ],
+    );
+    assert_ne!(code, 0, "缺判定证据修订必须拒绝");
+    assert!(stderr.contains("--verdict-evidence"), "stderr: {stderr}");
+    assert_eq!(table_count(&path, "delivery_dispatches"), 0);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0);
+}
+
+#[test]
+fn dispatch_check_ready_says_nothing_was_sent() {
+    let path = db_path();
+    seed_dispatch_ready(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let accepted: serde_json::Value = serde_json::from_str(&stdout).expect("受理 JSON");
+    let id = accepted["dispatch_id"].as_str().expect("dispatch_id");
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "dispatch-check",
+            "--db",
+            &db,
+            "--dispatch",
+            id,
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let check: serde_json::Value = serde_json::from_str(&stdout).expect("重验 JSON");
+    assert_eq!(check["ready"], serde_json::json!(true));
+    assert_eq!(check["status"], serde_json::json!("prepared"));
+    assert!(
+        check["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("未外发")),
+        "{stdout}"
+    );
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0);
+}
+
+#[test]
+fn dispatch_check_blocks_when_the_channel_policy_is_disabled() {
+    let path = db_path();
+    seed_dispatch_ready(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let accepted: serde_json::Value = serde_json::from_str(&stdout).expect("受理 JSON");
+    let id = accepted["dispatch_id"].as_str().expect("dispatch_id");
+    let conn = rusqlite::Connection::open(&path).expect("打开库");
+    conn.execute(
+        "UPDATE project_channel_policies SET enabled = 0 WHERE channel = 'deploy'",
+        [],
+    )
+    .expect("关闭通道");
+    drop(conn);
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "dispatch-check",
+            "--db",
+            &db,
+            "--dispatch",
+            id,
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0, "策略失效必须阻断");
+    assert!(stderr.contains("DISPATCH_BLOCKED"), "stderr: {stderr}");
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM delivery_dispatch_reviews"),
+        "pending-review"
+    );
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0);
+    assert_eq!(audit_count(&path, "action = 'block-dispatch'"), 1);
+    assert_eq!(
+        audit_count(&path, "decision = 'denied'"),
+        0,
+        "阻断不是回滚式拒绝"
+    );
+
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "dispatch-check",
+            "--db",
+            &db,
+            "--dispatch",
+            id,
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0, "已待复核不得再改状态");
+    assert!(stderr.contains("DISPATCH_INTENT_STATE"), "stderr: {stderr}");
+    assert_eq!(
+        sql_text(&path, "SELECT status FROM delivery_dispatch_reviews"),
+        "pending-review",
+        "第二次不得改写已待复核"
+    );
+    assert_eq!(
+        audit_count(&path, "action = 'block-dispatch' AND decision = 'allowed'"),
+        1,
+        "阻断审计只有第一次那条"
+    );
+    assert_eq!(
+        audit_count(&path, "decision = 'denied'"),
+        1,
+        "已待复核是零写入拒绝，要补 denied"
+    );
+}
+
+#[test]
+fn a_refused_dispatch_check_leaves_a_denial_audit_and_no_state_change() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "dispatch-check",
+            "--db",
+            &db,
+            "--dispatch",
+            "disp-missing",
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0, "不存在的意图必须被拒");
+    assert!(
+        stderr.contains("DISPATCH_INTENT_NOT_FOUND"),
+        "拒绝要给稳定码：{stderr}"
+    );
+    assert_eq!(table_count(&path, "delivery_dispatch_reviews"), 0);
+    assert_eq!(audit_count(&path, "action = 'block-dispatch'"), 1);
+    assert_eq!(
+        sql_text(&path, "SELECT decision FROM audit_events"),
+        "denied"
+    );
+}
+
+#[test]
+fn tracking_versions_lists_gaps_without_inferring_dispatch() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run(&[
+        "tracking", "versions", "--db", &db, "--id", "dt-1", "--target", "t-1",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("版本证据"), "{stdout}");
+    assert!(
+        stdout.contains("生效哪版（delivery_observations）found"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("验收过哪版（acceptances）absent"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("分发过哪版（delivery_dispatches）absent"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("缺口：验收过哪版、分发过哪版"), "{stdout}");
+    assert!(!stdout.contains("已覆盖"), "{stdout}");
+
+    let (code, stdout, stderr) = run(&[
+        "tracking", "versions", "--db", &db, "--id", "dt-1", "--target", "t-1", "--json",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
+    assert_eq!(value["effective"]["availability"], "found");
+    assert_eq!(value["effective"]["versions"][0]["revision"], "rev-1");
+    assert_eq!(value["accepted"]["availability"], "absent");
+    assert_eq!(value["dispatched"]["availability"], "absent");
+}
+
+#[test]
+fn tracking_versions_shows_accepted_and_dispatched_revisions() {
+    let path = db_path();
+    seed_dispatch_ready(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, _stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let (code, stdout, stderr) = run(&[
+        "tracking", "versions", "--db", &db, "--id", "dt-1", "--target", "t-1", "--json",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
+    assert_eq!(value["accepted"]["availability"], "found");
+    assert_eq!(value["accepted"]["versions"][0]["revision"], "art-rev-1");
+    assert_eq!(value["dispatched"]["availability"], "found");
+    assert_eq!(value["dispatched"]["versions"][0]["revision"], "art-rev-1");
+    assert_eq!(value["effective"]["availability"], "found");
+    assert_eq!(value["effective"]["versions"][0]["revision"], "rev-1");
+}
+
+#[test]
+fn tracking_versions_refuses_an_unknown_target() {
+    let path = db_path();
+    seed(&path);
+    let db = path.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run(&[
+        "tracking",
+        "versions",
+        "--db",
+        &db,
+        "--id",
+        "dt-1",
+        "--target",
+        "t-unknown",
+    ]);
+    assert_ne!(code, 0, "stdout={stdout}");
+    assert!(
+        stderr.contains("没有跟踪项 dt-1 的目标 t-unknown"),
+        "{stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P11 2.2 / MP-T6：`bod tracking deploy-correct`
+//
+// 这一组钉三件：受理不外发、原行不被改写、拒绝留痕。第一条分支（原动作结果未知）
+// 在库里造得出来（outbox 到 delivery_dispatches 没有外键），所以照实测，不跳过。
+// ---------------------------------------------------------------------------
+
+fn seed_second_acceptance(path: &Path) {
+    let conn = rusqlite::Connection::open(path).expect("应能打开库");
+    conn.execute_batch(
+        "INSERT INTO artifacts (uid, company_id, project_id, kind, title, owner_id, created_at_ms)
+         VALUES ('art-2', 'company-default', 'project-1', 'report', '修复包 v2', 'cli-actor', 1);
+         INSERT INTO acceptances (acceptance_id, company_id, artifact_id, work_package_revision,
+            input_baseline, artifact_revision, verification_rules, target_environment,
+            decision, actor_id, accepted_at_ms)
+         VALUES ('acc-2', 'company-default', 'art-2', 'wp-1', 'base-1',
+            'art-rev-2', 'smoke', 'prod', 'accepted', 'cli-actor', 1300);",
+    )
+    .expect("第二次验收应可写入");
+}
+
+fn deploy_correct_args<'a>(
+    db: &'a str,
+    revision: &'a str,
+    grant: &'a str,
+    approval: Option<&'a str>,
+    key: &'a str,
+) -> Vec<&'a str> {
+    let mut args = vec![
+        "tracking",
+        "deploy-correct",
+        "--db",
+        db,
+        "--dispatch",
+        "disp-placeholder",
+        "--revision",
+        revision,
+        "--grant",
+        grant,
+        "--key",
+        key,
+        "--json",
+    ];
+    if let Some(approval) = approval {
+        args.extend(["--approval", approval]);
+    }
+    args
+}
+
+/// 受理一次分发并取回它的 ID：纠正要以它为原动作。
+fn accept_one_dispatch(path: &Path) -> String {
+    let db = path.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    value["dispatch_id"]
+        .as_str()
+        .expect("dispatch_id 应为字符串")
+        .to_string()
+}
+
+#[test]
+fn deploy_correct_records_the_correction_without_outbound_or_rewriting_the_original() {
+    let path = db_path();
+    seed_dispatch_ready(&path);
+    seed_second_acceptance(&path);
+    let dispatch_id = accept_one_dispatch(&path);
+    let db = path.to_string_lossy().to_string();
+
+    let args = deploy_correct_args(&db, "art-rev-2", "dgr-cli-1", Some("dap-cli-1"), "k-1");
+    // 用原动作 ID 替换占位，避免把「占位没替换」也测成通过。
+    let args: Vec<&str> = args
+        .into_iter()
+        .map(|item| {
+            if item == "disp-placeholder" {
+                dispatch_id.as_str()
+            } else {
+                item
+            }
+        })
+        .collect();
+    let (code, stdout, stderr) = run_as(CLI_USER, &args);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert!(
+        value["correction_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("dcr-")),
+        "{stdout}"
+    );
+    assert_eq!(value["replayed"], serde_json::json!(false));
+    assert_eq!(
+        value["original_dispatch_id"],
+        serde_json::json!(dispatch_id)
+    );
+    assert_eq!(value["target_id"], serde_json::json!("t-1"));
+    assert_eq!(value["dest_identity"], serde_json::json!("cluster-a"));
+    assert_eq!(
+        value["outbound"],
+        serde_json::json!("none"),
+        "受理纠正不写台账：本仓没有渠道调用点"
+    );
+
+    assert_eq!(table_count(&path, "delivery_deploy_corrections"), 1);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0);
+    assert_eq!(
+        sql_text(&path, "SELECT artifact_revision FROM delivery_dispatches"),
+        "art-rev-1",
+        "纠正不得回头改原动作的版本"
+    );
+    assert_eq!(
+        table_count(
+            &path,
+            "audit_events WHERE action = 'create-deploy-correction'"
+        ),
+        1
+    );
+
+    // 同一幂等键重放：不新增行，也不再写一条审计。
+    let (code, stdout, stderr) = run_as(CLI_USER, &args);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let replay: serde_json::Value = serde_json::from_str(&stdout).expect("重放 JSON");
+    assert_eq!(replay["replayed"], serde_json::json!(true));
+    assert_eq!(replay["correction_id"], value["correction_id"]);
+    assert_eq!(table_count(&path, "delivery_deploy_corrections"), 1);
+    assert_eq!(
+        table_count(
+            &path,
+            "audit_events WHERE action = 'create-deploy-correction'"
+        ),
+        1,
+        "重放不是一次新的登记"
+    );
+}
+
+#[test]
+fn deploy_correct_refuses_a_dispatch_whose_outcome_is_unknown() {
+    let path = db_path();
+    seed_dispatch_ready(&path);
+    seed_second_acceptance(&path);
+    let dispatch_id = accept_one_dispatch(&path);
+    // 本仓没有分发外发路径，所以「结果未知」只能用一行出站记录来造。
+    // 判定本来就查 outbox（design D8），因此这不是绕过实现，而是构造它要看的事实。
+    let conn = rusqlite::Connection::open(&path).expect("应能打开库");
+    conn.execute_batch(&format!(
+        "INSERT INTO outbox_deliveries (event_or_command_id, destination_id, company_id,
+             queue_key, request_digest, status, attempts, next_due_at_ms, created_at_ms)
+         VALUES ('{dispatch_id}', 'cluster-a', 'company-default', 'q', 'd', 'unknown', 1, 0, 10)"
+    ))
+    .expect("出站记录");
+
+    let db = path.to_string_lossy().to_string();
+    let args = deploy_correct_args(&db, "art-rev-2", "dgr-cli-1", Some("dap-cli-1"), "k-1");
+    let args: Vec<&str> = args
+        .into_iter()
+        .map(|item| {
+            if item == "disp-placeholder" {
+                dispatch_id.as_str()
+            } else {
+                item
+            }
+        })
+        .collect();
+    let (code, _stdout, stderr) = run_as(CLI_USER, &args);
+    assert_ne!(code, 0, "原动作结果未知时必须拒绝");
+    assert!(
+        stderr.contains("DEPLOY_CORRECTION_ORIGINAL_UNKNOWN"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("对账"),
+        "要提示先对账，不能只说被拒：{stderr}"
+    );
+    assert_eq!(table_count(&path, "delivery_deploy_corrections"), 0);
+    assert_eq!(
+        table_count(
+            &path,
+            "audit_events WHERE action = 'create-deploy-correction' AND decision = 'denied'"
+        ),
+        1,
+        "拒绝要在事务外留一行 denied"
+    );
+}
+
+#[test]
+fn deploy_correct_rejects_an_inactive_grant_with_zero_rows() {
+    let path = db_path();
+    seed_dispatch_ready(&path);
+    seed_second_acceptance(&path);
+    let dispatch_id = accept_one_dispatch(&path);
+    let conn = rusqlite::Connection::open(&path).expect("应能打开库");
+    conn.execute_batch("UPDATE dispatch_target_grants SET active = 0")
+        .expect("停用授予");
+
+    let db = path.to_string_lossy().to_string();
+    let args = deploy_correct_args(&db, "art-rev-2", "dgr-cli-1", Some("dap-cli-1"), "k-1");
+    let args: Vec<&str> = args
+        .into_iter()
+        .map(|item| {
+            if item == "disp-placeholder" {
+                dispatch_id.as_str()
+            } else {
+                item
+            }
+        })
+        .collect();
+    let (code, _stdout, stderr) = run_as(CLI_USER, &args);
+    assert_ne!(code, 0, "停用的授予不得用于纠正");
+    assert!(
+        stderr.contains("DEPLOY_CORRECTION_GRANT_NOT_LIVE"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(table_count(&path, "delivery_deploy_corrections"), 0);
+    assert_eq!(table_count(&path, "outbox_deliveries"), 0);
+}
+
+#[test]
+fn deploy_correct_refuses_to_take_a_target_or_a_destination() {
+    let path = db_path();
+    seed_dispatch_ready(&path);
+    let db = path.to_string_lossy().to_string();
+    // 参数解析阶段就拒，不必先把原动作读出来：这两类参数在语义上就不该存在。
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "deploy-correct",
+            "--db",
+            db.as_str(),
+            "--dispatch",
+            "disp-any",
+            "--revision",
+            "art-rev-1",
+            "--grant",
+            "dgr-cli-1",
+            "--key",
+            "k-1",
+            "--target",
+            "t-2",
+        ],
+    );
+    assert_ne!(code, 0, "纠正不得另指定目标");
+    assert!(
+        stderr.contains("不接受目标或目的地参数"),
+        "要说明为什么拒：{stderr}"
+    );
+    assert_eq!(
+        table_count(&path, "delivery_deploy_corrections"),
+        0,
+        "参数被拒时不该留下任何行"
+    );
 }

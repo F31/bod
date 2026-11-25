@@ -11,6 +11,8 @@
 //! 按职责路由一个问题，不该顺手派单、改权限或改验收。
 
 use crate::domain::artifact::sha256_hex;
+use crate::domain::coordination::Fact;
+use crate::domain::{Assessment, NextAction, UnmetCondition};
 use crate::workspace_safety::{SharedClaim, SharedKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -557,6 +559,16 @@ pub enum PlanChange {
         package_id: String,
         revision: String,
     },
+    /// 释放职责：把该包从现分工里撤下，同时撤销为它开过的临时授权。
+    ///
+    /// P9 补的第五种差量。原四变体里没有对应项：`NewWorkPackageRevision` 表达「换一份约定」，
+    /// 而释放表达「不再有这份约定」，连带要撤权——两件事分开记，才不会出现
+    /// 「包已撤下、临时授权还在」的半撤状态。
+    Release {
+        package_id: String,
+        /// 释放时必须一并撤销的临时授权键。空表示没有临时授权可撤。
+        revoked_grants: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -596,7 +608,499 @@ pub fn apply_change(change: &PlanChange, in_flight_runs: usize) -> PlanChangeOut
         } => PlanChangeOutcome::Applied {
             note: format!("{package_id} 产生新修订 {revision}；历史约定不改写"),
         },
+        PlanChange::Release {
+            package_id,
+            revoked_grants,
+        } => {
+            // 与 `InPlace` 同一条理由：有在途 Run 时撤下职责，等于改掉它们正在执行的东西。
+            if in_flight_runs > 0 {
+                PlanChangeOutcome::Rejected {
+                    reason: format!(
+                        "有 {in_flight_runs} 个在途 Run：释放 {package_id} 会撤掉它们正在执行的职责，\
+                         须先显式暂停"
+                    ),
+                }
+            } else {
+                PlanChangeOutcome::Applied {
+                    note: format!(
+                        "{package_id} 释放，一并撤销 {} 条临时授权；历史约定不改写",
+                        revoked_grants.len()
+                    ),
+                }
+            }
+        }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 组织调整规划（P9 / v1.3.4 §二之一，design D10）
+// ---------------------------------------------------------------------------
+//
+// 为什么长在这个文件里、而不是新开 `reorg_plan.rs`：
+// ① 组织调整规划的输出就是这里的五差量，另起模块等于把同一套差量定义抄第二遍；
+// ② 更现实的一条：`xtask reach --check` 把「新增且不可达」的模块判为漂移，
+//    而项目协调（B4）接线前，任何新模块都只会被用例引用。就地扩展不改变可达读数，
+//    接线之后 `collaboration_plan` 从孤岛转可达——是孤岛少一个，不是多一个。
+//
+// 这一层只做**映射**：研判给的是「哪一类条件不满足」，这里给的是「差量长什么样」。
+// 谁该被选中、能力够不够，仍由调用方把事实装进 `ReorgCandidate`；这里不做授权判定，
+// 也不写库。
+
+/// 候选执行者。字段是事实，不是结论：够不够格由 `ReorgPlan::plan` 按同一套规则算。
+///
+/// 每一项都是 [`Fact`] 而不是 `bool`／`Vec`，因为装配方能给出的本来就是三态：
+/// **判不了**（这份记录不存在）与**不合格**（有记录且不满足）必须是两句话。
+/// 用两态只能二选一折叠，而两个方向都会说出假话——
+/// 折成 `false` 会把「判不了」说成「没有合格候选」（处置是补依据，不是放弃交付），
+/// 折成 `true` 会把未经核验的人选上去（一次未经核验的移交比一次阻塞更贵）。
+///
+/// 库里确实存在只有三态才说得清的情况：`project_members` 答得出「谁在这个项目里」，
+/// 但答不出「这个人的执行环境声明覆盖哪些保证」——`invocations` 带适配器却没有主体列。
+///
+/// 原来的第四个字段 `assigned_elsewhere`（已在别处满载）已删：它与容量是同一件事的
+/// 强弱两种说法，而装配侧唯一的口径是 `budget_limits` 的并发上限（见
+/// `store::coordination_facts`）。两个布尔值一旦同源，第二个就只是第一个的复述，
+/// 却多了一次「两处结论不一致」的机会。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReorgCandidate {
+    pub principal_id: String,
+    /// 能力声明覆盖的键。`required_capabilities` 为空时**不参与判定**：
+    /// 空不是「已覆盖」，是「本次没有能力要求要核」。
+    pub capabilities: Fact<Vec<String>>,
+    /// 授权可覆盖的范围键。装配侧按**项目键**投影，因此 `ReorgInput::scope`
+    /// 必须取项目 id；换成包键不会报错，只会让所有候选恒不合格。
+    pub granted_scopes: Fact<Vec<String>>,
+    pub capacity_available: Fact<bool>,
+    pub independent: Fact<bool>,
+}
+
+/// 一个候选的判定结论。三态而非布尔，理由见 [`ReorgCandidate`] 的文档。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Eligibility {
+    Eligible,
+    /// 有记录，且不满足。带原因：回话要说得出「哪里不满足」。
+    Ineligible {
+        reason: String,
+    },
+    /// 缺这份记录，判不了。`fact` 是缺口的事实名，用于回话里指明缺哪一项。
+    Undetermined {
+        fact: &'static str,
+    },
+}
+
+impl ReorgCandidate {
+    /// 该候选是否满足本包的能力、授权、容量与独立性四类条件。
+    ///
+    /// 顺序固定（能力 → 授权 → 容量 → 独立性）：报告「缺哪一项」时若顺序取决于哈希，
+    /// 同一次运行的两份结论会给出不同的缺口，排查时每次看到的成因都不一样。
+    fn eligibility(&self, required_capabilities: &[String], scope: &str) -> Eligibility {
+        // 没有能力要求就不看能力：空要求既不是「已覆盖」，也不是「判不了」。
+        if !required_capabilities.is_empty() {
+            match &self.capabilities {
+                Fact::Known(capabilities) => {
+                    let missing: Vec<&str> = required_capabilities
+                        .iter()
+                        .filter(|need| !capabilities.iter().any(|have| have == *need))
+                        .map(String::as_str)
+                        .collect();
+                    if !missing.is_empty() {
+                        return Eligibility::Ineligible {
+                            reason: format!("能力声明不覆盖 {}", missing.join("、")),
+                        };
+                    }
+                }
+                Fact::Missing | Fact::Unknown => {
+                    return Eligibility::Undetermined { fact: "capability" };
+                }
+            }
+        }
+        match &self.granted_scopes {
+            Fact::Known(scopes) if scopes.iter().any(|item| item == scope) => {}
+            Fact::Known(_) => {
+                return Eligibility::Ineligible {
+                    reason: format!("授权范围不含 {scope}"),
+                };
+            }
+            Fact::Missing | Fact::Unknown => {
+                return Eligibility::Undetermined {
+                    fact: "authorization",
+                };
+            }
+        }
+        match self.capacity_available {
+            Fact::Known(true) => {}
+            Fact::Known(false) => {
+                return Eligibility::Ineligible {
+                    reason: "容量已饱和".to_string(),
+                };
+            }
+            Fact::Missing | Fact::Unknown => {
+                return Eligibility::Undetermined { fact: "capacity" };
+            }
+        }
+        match self.independent {
+            Fact::Known(true) => Eligibility::Eligible,
+            Fact::Known(false) => Eligibility::Ineligible {
+                reason: "独立性冲突：自产自验".to_string(),
+            },
+            Fact::Missing | Fact::Unknown => Eligibility::Undetermined {
+                fact: "independence",
+            },
+        }
+    }
+}
+
+/// 按字典序挑第一个**确认合格**的候选。
+///
+/// 判不了的既不选也不当成不合格：前者会选出未经核验的人，后者会把「判不了」
+/// 说成「没有合格候选」——而这两件事的处置完全不同（一个是补依据，一个是没得可派）。
+/// 有确认合格的人时，判不了的人不参与竞争：选择规则仍然是「字典序第一个够格的」，
+/// 不因为别人判不了而改写。
+fn choose<'a>(
+    candidates: &'a [ReorgCandidate],
+    required_capabilities: &[String],
+    scope: &str,
+    exclude: Option<&str>,
+) -> Result<&'a ReorgCandidate, String> {
+    let mut ordered: Vec<&ReorgCandidate> = candidates
+        .iter()
+        .filter(|candidate| Some(candidate.principal_id.as_str()) != exclude)
+        .collect();
+    ordered.sort_by(|left, right| left.principal_id.cmp(&right.principal_id));
+
+    if ordered.is_empty() {
+        return Err(if candidates.is_empty() {
+            "候选列表为空".to_string()
+        } else {
+            "除现任外没有其他候选".to_string()
+        });
+    }
+
+    let mut ineligible = 0usize;
+    let mut undetermined: Vec<String> = Vec::new();
+    for candidate in &ordered {
+        match candidate.eligibility(required_capabilities, scope) {
+            Eligibility::Eligible => return Ok(candidate),
+            Eligibility::Ineligible { .. } => ineligible += 1,
+            Eligibility::Undetermined { fact } => {
+                undetermined.push(format!("{} 缺 {fact}", candidate.principal_id));
+            }
+        }
+    }
+    Err(if undetermined.is_empty() {
+        format!("{ineligible} 个候选都明确不合格（能力/授权/容量/独立性）")
+    } else if ineligible == 0 {
+        format!(
+            "没有候选明确不合格，但有 {} 个判不了（{}）；判不了不是不合格",
+            undetermined.len(),
+            undetermined.join("；")
+        )
+    } else {
+        format!(
+            "{ineligible} 个候选明确不合格，另有 {} 个判不了（{}）；判不了不是不合格",
+            undetermined.len(),
+            undetermined.join("；")
+        )
+    })
+}
+
+/// 规划输入。修订号由调用方给出——这个函数不生成标识，生成标识就不纯了。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReorgInput {
+    pub package_id: String,
+    /// 现任主体。`Fact` 而不是 `String`：这条事实来自认领/指派记录，
+    /// 而那两种记录都可能不存在；写成 `String` 时调用方只能填一个空串或占位符，
+    /// 一旦某天真的走到移交，那句占位符就成了「把职责从 "" 移交出去」。
+    /// 拿不到现任时 `transfer` / `release` 报 `Blocked`，不猜。
+    pub current_assignee: Fact<String>,
+    pub current_revision: String,
+    /// 本次改组要写入的新修订号。
+    pub next_revision: String,
+    pub required_capabilities: Vec<String>,
+    /// 候选必须覆盖的范围键。装配侧（`CoordinationFactsPort::planning_candidates`）
+    /// 按**项目键**投影候选的 `granted_scopes`，所以这里取 `PlanningCandidates::project_id`。
+    /// 换成包键不会报错——`contains` 恒为假，只会让所有候选恒不合格。
+    pub scope: String,
+    pub candidates: Vec<ReorgCandidate>,
+    /// 增援时新工作包的标识；`None` 表示没有可拆分的余量。
+    pub reinforcement_package: Option<String>,
+    /// 释放该包时要一并撤销的临时授权。只在 `allow_release` 为真时用到。
+    pub temporary_grants: Vec<String>,
+    /// 无人可接时是否允许放弃该包。
+    ///
+    /// 默认必须是 `false`：一次失权自动变成「放弃交付」，会让交付悄悄消失。
+    /// 只有人工决定过才允许为真。
+    pub allow_release: bool,
+    pub in_flight_runs: usize,
+}
+
+/// 差量类别（v1.3.4 五差量里的三种「要改」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaKind {
+    /// 增援：拆出新工作包分担。
+    Reinforcement,
+    /// 移交：职责换人，必须产生新修订。
+    Transfer,
+    /// 释放：撤下职责并撤销临时授权。
+    Release,
+}
+
+impl DeltaKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reinforcement => "reinforcement",
+            Self::Transfer => "transfer",
+            Self::Release => "release",
+        }
+    }
+}
+
+/// 一次改组的差量内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReorgDelta {
+    pub kind: DeltaKind,
+    /// 新承担者。
+    pub assignee: Option<String>,
+    /// 被替换或被释放的人。
+    pub previous_assignee: Option<String>,
+    /// 要落的差量。调用方逐条走 `apply_change`，不得跳过。
+    pub changes: Vec<PlanChange>,
+    pub note: String,
+}
+
+/// 规划结论。
+///
+/// 「继续」与「待决」都不产生差量，但**不能合并**：前者是「不需要改」，
+/// 后者是「改不了」。合并会让「无可行调整时报告阻塞」这条要求失去落点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReorgOutcome {
+    /// 无实质差量：不产生 `PlanChange`，调用方**不得**前进组织代次。
+    Continue {
+        note: String,
+    },
+    /// 改不了：必须给原因。
+    Blocked {
+        reason: String,
+    },
+    Changes(ReorgDelta),
+}
+
+/// 组织调整规划器。无状态、纯映射。
+pub struct ReorgPlan;
+
+impl ReorgPlan {
+    /// 不调规划就能定的分支；`None` 表示这一次**必须**进组织调整规划。
+    ///
+    /// 为什么把它单独开出来：`coordination_runs.planning_calls` 是 §16 的证据项，
+    /// 而库层校验「只有请求调整这一分支才许有规划调用」。调用方若为了省事一律调
+    /// [`Self::plan`]，记 0 是假的（明明调了），记 1 会被 CHECK 拒（分支不需要规划）——
+    /// 两条都不行，于是把「不需要规划的那一步」单独做成一个不需要输入的函数。
+    pub fn settle_without_planning(assessment: &Assessment) -> Option<ReorgOutcome> {
+        match &assessment.next {
+            NextAction::DirectHandle | NextAction::LocalRevalidate { .. } => {
+                Some(ReorgOutcome::Continue {
+                    note: "研判未请求调整：无实质差量，不前进组织代次".to_string(),
+                })
+            }
+            NextAction::Pending => Some(ReorgOutcome::Blocked {
+                reason: "研判待决：依据不足或需人决定，不在缺依据时编差量".to_string(),
+            }),
+            NextAction::GatherEvidence { .. } | NextAction::Pause { .. } => {
+                Some(ReorgOutcome::Blocked {
+                    reason: "研判分支未接线（补证/暂停）：规划不替它编造差量".to_string(),
+                })
+            }
+            NextAction::RequestAdjustment { .. } => None,
+        }
+    }
+
+    /// 把研判结论映射成组织调整差量。
+    ///
+    /// 映射表（v1.3.4 五差量）：
+    /// - 直接处理 / 局部重验 → `Continue`（不产生差量，不加代次）；
+    /// - 待决 / 未接线分支 → `Blocked`（改不了，且不许编一个差量出来）；
+    /// - 请求调整（能力/授权/独立性/依赖/无现任）→ `Transfer`；
+    /// - 请求调整（容量）→ `Reinforcement`（容量问题换人也做不完，只能拆包）；
+    /// - 请求调整（预算）→ `Blocked`（改组不改预算归属，防御性处理）；
+    /// - 无人可接且 `allow_release` → `Release`；否则 `Blocked`。
+    ///
+    /// 前三条与 [`Self::settle_without_planning`] 是同一张表：这里先问它，
+    /// 免得两处各写一份映射、日后只改了一处。
+    pub fn plan(assessment: &Assessment, input: &ReorgInput) -> ReorgOutcome {
+        if let Some(outcome) = Self::settle_without_planning(assessment) {
+            return outcome;
+        }
+        let NextAction::RequestAdjustment { unmet } = &assessment.next else {
+            // 上面那个函数覆盖了其余五个分支；走到这里说明两者不同步。
+            // 报 Blocked 而不是 panic：编制组在结论里给不出差量，也只是「这一次改不了」。
+            return ReorgOutcome::Blocked {
+                reason: format!(
+                    "分支 {} 没有结论映射：不编造差量",
+                    assessment.next.branch_str()
+                ),
+            };
+        };
+        match unmet {
+            UnmetCondition::Capacity => reinforce(input),
+            UnmetCondition::Budget => ReorgOutcome::Blocked {
+                reason: "预算不足不是分工问题：改组不改预算归属，须由预算裁决".to_string(),
+            },
+            UnmetCondition::IncumbentLost
+            | UnmetCondition::Capability
+            | UnmetCondition::Authorization
+            | UnmetCondition::Independence
+            | UnmetCondition::Dependency => transfer(input),
+        }
+    }
+}
+
+/// 移交：按字典序取第一个够格的候选，不引入打分。
+///
+/// 为什么是字典序而不是「最合适」：打分需要权重，权重需要解释，而这一段现在没有任何
+/// 可信权重来源；写一个看起来聪明的评分，等于把不可解释的选择藏进代码。
+/// 候选集合由装配方按事实给出，选择规则保持可复述。
+fn transfer(input: &ReorgInput) -> ReorgOutcome {
+    // 现任判不了就没有「换掉谁」这件事：差量的 `previous_assignee` 会变成一个占位符，
+    // 而组织代次行一旦记下它，后来者只会读到「某人被换掉了」这句假话。
+    let Some(incumbent) = input.current_assignee.known() else {
+        return ReorgOutcome::Blocked {
+            reason: "现任主体判不了（既没有认领记录，也没有被指派记录）：\
+                     不知道换掉的是谁，就说不清把职责交给谁"
+                .to_string(),
+        };
+    };
+    // 修订号没变就不是「新约定」，差量为空的改组会让代次白走一号。
+    if input.next_revision == input.current_revision {
+        return ReorgOutcome::Blocked {
+            reason: format!(
+                "新修订号与当前相同（{}）：移交必须产生新修订，否则是空差量",
+                input.current_revision
+            ),
+        };
+    }
+    let chosen = match choose(
+        &input.candidates,
+        &input.required_capabilities,
+        &input.scope,
+        Some(incumbent.as_str()),
+    ) {
+        Ok(chosen) => chosen,
+        Err(reason) => {
+            return if input.allow_release {
+                release(input, incumbent)
+            } else {
+                ReorgOutcome::Blocked {
+                    reason: format!(
+                        "移交未成立：{reason}；未允许释放 {}，不提交一个无效移交",
+                        input.package_id
+                    ),
+                }
+            };
+        }
+    };
+
+    let changes = vec![PlanChange::NewWorkPackageRevision {
+        package_id: input.package_id.clone(),
+        revision: input.next_revision.clone(),
+    }];
+    if let Some(reason) = veto(&changes, input.in_flight_runs) {
+        return ReorgOutcome::Blocked { reason };
+    }
+    ReorgOutcome::Changes(ReorgDelta {
+        kind: DeltaKind::Transfer,
+        assignee: Some(chosen.principal_id.clone()),
+        previous_assignee: Some(incumbent.clone()),
+        changes,
+        note: format!(
+            "{} 由 {} 移交到 {}，产生新修订 {}",
+            input.package_id, incumbent, chosen.principal_id, input.next_revision
+        ),
+    })
+}
+
+/// 增援：拆出新工作包，在途有 Run 时叠加 `NewRun` 承接新图。
+fn reinforce(input: &ReorgInput) -> ReorgOutcome {
+    let Some(new_package) = input.reinforcement_package.as_ref() else {
+        return ReorgOutcome::Blocked {
+            reason: "容量不足且没有可拆分的新工作包：换人做不完，拆包又无余量".to_string(),
+        };
+    };
+    let chosen = match choose(
+        &input.candidates,
+        &input.required_capabilities,
+        &input.scope,
+        None,
+    ) {
+        Ok(chosen) => chosen,
+        Err(reason) => {
+            return ReorgOutcome::Blocked {
+                reason: format!("增援未成立：{reason}（新包 {new_package}）"),
+            };
+        }
+    };
+
+    let mut changes = vec![PlanChange::NewWorkPackageRevision {
+        package_id: new_package.clone(),
+        revision: input.next_revision.clone(),
+    }];
+    if input.in_flight_runs > 0 {
+        changes.push(PlanChange::NewRun {
+            revision: input.next_revision.clone(),
+        });
+    }
+    if let Some(reason) = veto(&changes, input.in_flight_runs) {
+        return ReorgOutcome::Blocked { reason };
+    }
+    // 增援不动现任，所以现任判不了也不影响这一次差量；但**说明里**不能编一个承担者出来。
+    let remaining = match input.current_assignee.known() {
+        Some(incumbent) => format!("原包 {} 仍由 {incumbent} 负责", input.package_id),
+        None => format!(
+            "原包 {} 的现任不变（库里既没有认领也没有指派记录，说不出是谁）",
+            input.package_id
+        ),
+    };
+    ReorgOutcome::Changes(ReorgDelta {
+        kind: DeltaKind::Reinforcement,
+        assignee: Some(chosen.principal_id.clone()),
+        previous_assignee: None,
+        changes,
+        note: format!(
+            "新增 {new_package}（修订 {}）分担容量，承担者 {}；{remaining}",
+            input.next_revision, chosen.principal_id
+        ),
+    })
+}
+
+/// 释放：撤下职责并撤销临时授权。`incumbent` 由 `transfer` 判过，不在这里重新解释。
+fn release(input: &ReorgInput, incumbent: &str) -> ReorgOutcome {
+    let changes = vec![PlanChange::Release {
+        package_id: input.package_id.clone(),
+        revoked_grants: input.temporary_grants.clone(),
+    }];
+    if let Some(reason) = veto(&changes, input.in_flight_runs) {
+        return ReorgOutcome::Blocked { reason };
+    }
+    ReorgOutcome::Changes(ReorgDelta {
+        kind: DeltaKind::Release,
+        assignee: None,
+        previous_assignee: Some(incumbent.to_string()),
+        changes,
+        note: format!(
+            "{} 释放并撤销 {} 条临时授权；这份职责不再有人承担",
+            input.package_id,
+            input.temporary_grants.len()
+        ),
+    })
+}
+
+/// 逐条走 `apply_change`：既有规则说不行，规划就拿不到「已规划」的结论。
+fn veto(changes: &[PlanChange], in_flight_runs: usize) -> Option<String> {
+    for change in changes {
+        if let PlanChangeOutcome::Rejected { reason } = apply_change(change, in_flight_runs) {
+            return Some(reason);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,5 +1779,374 @@ mod tests {
             &admission(&requirements, &confirmed),
         );
         assert!(problems.contains(&GraphProblem::NotAnOwner));
+    }
+
+    // --- P9 组织调整规划：五差量映射（design D10） ---
+
+    fn assessment(next: NextAction) -> Assessment {
+        Assessment {
+            trigger: crate::domain::TriggerReason::Manual,
+            impact: crate::domain::ImpactScope {
+                affected: Vec::new(),
+            },
+            standing: crate::domain::IncumbentStanding::Undetermined {
+                missing: Vec::new(),
+            },
+            wiring: next.wiring(),
+            next,
+            basis: Vec::new(),
+        }
+    }
+
+    fn candidate(id: &str) -> ReorgCandidate {
+        ReorgCandidate {
+            principal_id: id.to_string(),
+            capabilities: Fact::Known(vec!["rust".to_string()]),
+            granted_scopes: Fact::Known(vec!["pkg-a".to_string()]),
+            capacity_available: Fact::Known(true),
+            independent: Fact::Known(true),
+        }
+    }
+
+    fn reorg_input() -> ReorgInput {
+        ReorgInput {
+            package_id: "pkg-a".to_string(),
+            current_assignee: Fact::Known("agent-old".to_string()),
+            current_revision: "pkg-a-r1".to_string(),
+            next_revision: "pkg-a-r2".to_string(),
+            required_capabilities: vec!["rust".to_string()],
+            scope: "pkg-a".to_string(),
+            candidates: vec![
+                candidate("agent-old"),
+                candidate("agent-b"),
+                candidate("agent-a"),
+            ],
+            reinforcement_package: Some("pkg-a2".to_string()),
+            temporary_grants: vec!["grant-temp-1".to_string()],
+            allow_release: false,
+            in_flight_runs: 0,
+        }
+    }
+
+    fn adjustment(unmet: UnmetCondition) -> Assessment {
+        assessment(NextAction::RequestAdjustment { unmet })
+    }
+
+    #[test]
+    fn no_adjustment_request_means_no_delta_and_no_generation_bump() {
+        for next in [
+            NextAction::DirectHandle,
+            NextAction::LocalRevalidate {
+                scope: crate::domain::RevalidationScope::Package,
+            },
+        ] {
+            let outcome = ReorgPlan::plan(&assessment(next), &reorg_input());
+            match outcome {
+                ReorgOutcome::Continue { note } => assert!(note.contains("代次")),
+                other => panic!("不应产生差量：{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pending_blocks_instead_of_inventing_a_delta() {
+        let outcome = ReorgPlan::plan(&assessment(NextAction::Pending), &reorg_input());
+        assert!(matches!(outcome, ReorgOutcome::Blocked { .. }));
+        if let ReorgOutcome::Blocked { reason } = outcome {
+            assert!(!reason.is_empty());
+        }
+    }
+
+    #[test]
+    fn unwired_assessment_branches_block_rather_than_fake_changes() {
+        let branches = [
+            NextAction::GatherEvidence {
+                missing: Vec::new(),
+            },
+            NextAction::Pause {
+                reason: "外部依赖不可用".to_string(),
+            },
+        ];
+        for next in branches {
+            assert!(
+                matches!(
+                    ReorgPlan::plan(&assessment(next), &reorg_input()),
+                    ReorgOutcome::Blocked { .. }
+                ),
+                "未接线分支不应产生差量"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_gap_transfers_to_the_first_eligible_candidate_by_id() {
+        let outcome = ReorgPlan::plan(&adjustment(UnmetCondition::Capability), &reorg_input());
+        let ReorgOutcome::Changes(delta) = outcome else {
+            panic!("应给出移交差量");
+        };
+        assert_eq!(delta.kind, DeltaKind::Transfer);
+        // 现任不参与竞争，其余按字典序取第一个：agent-a 先于 agent-b。
+        assert_eq!(delta.assignee.as_deref(), Some("agent-a"));
+        assert_eq!(delta.previous_assignee.as_deref(), Some("agent-old"));
+        assert_eq!(
+            delta.changes,
+            vec![PlanChange::NewWorkPackageRevision {
+                package_id: "pkg-a".to_string(),
+                revision: "pkg-a-r2".to_string(),
+            }]
+        );
+        assert!(delta.note.contains("agent-a"));
+    }
+
+    #[test]
+    fn incumbent_alone_is_not_a_transfer() {
+        let mut input = reorg_input();
+        input.candidates = vec![candidate("agent-old")];
+        let outcome = ReorgPlan::plan(&adjustment(UnmetCondition::Authorization), &input);
+        // 只剩现任自己：不能把「原班人马」记成一次移交。
+        assert!(matches!(outcome, ReorgOutcome::Blocked { .. }));
+    }
+
+    #[test]
+    fn release_happens_only_when_explicitly_allowed() {
+        let mut input = reorg_input();
+        input.candidates = Vec::new();
+
+        let blocked = ReorgPlan::plan(&adjustment(UnmetCondition::IncumbentLost), &input);
+        assert!(matches!(blocked, ReorgOutcome::Blocked { .. }));
+
+        input.allow_release = true;
+        let released = ReorgPlan::plan(&adjustment(UnmetCondition::IncumbentLost), &input);
+        let ReorgOutcome::Changes(delta) = released else {
+            panic!("允许释放时应给出释放差量");
+        };
+        assert_eq!(delta.kind, DeltaKind::Release);
+        assert_eq!(delta.previous_assignee.as_deref(), Some("agent-old"));
+        assert_eq!(
+            delta.changes,
+            vec![PlanChange::Release {
+                package_id: "pkg-a".to_string(),
+                revoked_grants: vec!["grant-temp-1".to_string()],
+            }]
+        );
+    }
+
+    #[test]
+    fn release_with_in_flight_runs_is_vetoed_by_apply_change() {
+        let mut input = reorg_input();
+        input.candidates = Vec::new();
+        input.allow_release = true;
+        input.in_flight_runs = 2;
+
+        let outcome = ReorgPlan::plan(&adjustment(UnmetCondition::IncumbentLost), &input);
+        let ReorgOutcome::Blocked { reason } = outcome else {
+            panic!("在途 Run 存在时释放必须被拒");
+        };
+        assert!(reason.contains("在途"));
+    }
+
+    #[test]
+    fn capacity_gap_reinforces_with_a_new_package_and_a_run() {
+        let mut input = reorg_input();
+        input.in_flight_runs = 1;
+
+        let outcome = ReorgPlan::plan(&adjustment(UnmetCondition::Capacity), &input);
+        let ReorgOutcome::Changes(delta) = outcome else {
+            panic!("容量不足应拆包增援");
+        };
+        assert_eq!(delta.kind, DeltaKind::Reinforcement);
+        assert_eq!(
+            delta.changes,
+            vec![
+                PlanChange::NewWorkPackageRevision {
+                    package_id: "pkg-a2".to_string(),
+                    revision: "pkg-a-r2".to_string(),
+                },
+                PlanChange::NewRun {
+                    revision: "pkg-a-r2".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn capacity_gap_without_spare_package_blocks() {
+        let mut input = reorg_input();
+        input.reinforcement_package = None;
+        assert!(matches!(
+            ReorgPlan::plan(&adjustment(UnmetCondition::Capacity), &input),
+            ReorgOutcome::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn unchanged_revision_number_is_an_empty_delta() {
+        let mut input = reorg_input();
+        input.next_revision = input.current_revision.clone();
+        let outcome = ReorgPlan::plan(&adjustment(UnmetCondition::Capability), &input);
+        // 号没变 = 没有新约定，代次不该白走一号。
+        assert!(matches!(outcome, ReorgOutcome::Blocked { .. }));
+    }
+
+    #[test]
+    fn budget_never_becomes_a_regroup_delta() {
+        let outcome = ReorgPlan::plan(&adjustment(UnmetCondition::Budget), &reorg_input());
+        let ReorgOutcome::Blocked { reason } = outcome else {
+            panic!("预算不足不应产生改组差量");
+        };
+        assert!(reason.contains("预算"));
+    }
+
+    #[test]
+    fn planning_is_deterministic() {
+        let first = ReorgPlan::plan(&adjustment(UnmetCondition::Capability), &reorg_input());
+        let second = ReorgPlan::plan(&adjustment(UnmetCondition::Capability), &reorg_input());
+        assert_eq!(first, second);
+    }
+
+    // --- 三态候选：判不了与不合格是两句话（design D21） ---
+
+    #[test]
+    fn an_undetermined_candidate_is_not_reported_as_ineligible() {
+        let mut input = reorg_input();
+        // 只剩两个候选：一个授权判不了、一个容量判不了（都没有「不满足」的记录）。
+        let mut first = candidate("agent-a");
+        first.granted_scopes = Fact::Missing;
+        let mut second = candidate("agent-b");
+        second.capacity_available = Fact::Unknown;
+        input.candidates = vec![first, second];
+
+        let ReorgOutcome::Blocked { reason } =
+            ReorgPlan::plan(&adjustment(UnmetCondition::Capability), &input)
+        else {
+            panic!("判不了不能变成一次移交");
+        };
+        assert!(reason.contains("判不了"), "回话要点明判不了：{reason}");
+        assert!(reason.contains("authorization"), "要说缺哪一项：{reason}");
+        assert!(reason.contains("capacity"), "两个缺口都要出现：{reason}");
+        assert!(
+            !reason.contains("都明确不合格"),
+            "没有一个人被判定不合格，不能说「都不合格」：{reason}"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_candidate_is_chosen_even_when_others_are_undetermined() {
+        let mut input = reorg_input();
+        let mut undetermined = candidate("agent-a");
+        undetermined.independent = Fact::Missing;
+        input.candidates = vec![undetermined, candidate("agent-b")];
+
+        let ReorgOutcome::Changes(delta) =
+            ReorgPlan::plan(&adjustment(UnmetCondition::Authorization), &input)
+        else {
+            panic!("有确认合格的候选时应移交");
+        };
+        // 字典序第一个够格的是 agent-a，但它判不了；选择规则因此落到 agent-b。
+        assert_eq!(delta.assignee.as_deref(), Some("agent-b"));
+    }
+
+    #[test]
+    fn capability_is_not_checked_when_nothing_is_required() {
+        let mut input = reorg_input();
+        // 库里没有「主体 → 执行环境」的记录：候选的能力恒为 Missing。
+        let mut only = candidate("agent-a");
+        only.capabilities = Fact::Missing;
+        input.candidates = vec![only];
+        input.required_capabilities = Vec::new();
+
+        let ReorgOutcome::Changes(delta) =
+            ReorgPlan::plan(&adjustment(UnmetCondition::Authorization), &input)
+        else {
+            panic!("没有能力要求时，能力判不了不该拦移交");
+        };
+        assert_eq!(delta.assignee.as_deref(), Some("agent-a"));
+    }
+
+    #[test]
+    fn capability_requirement_without_a_source_blocks_instead_of_guessing() {
+        let mut input = reorg_input();
+        let mut only = candidate("agent-a");
+        only.capabilities = Fact::Missing;
+        input.candidates = vec![only];
+        // 能力缺口驱动的移交：要求就是「那个没被覆盖的槽」，必须核。
+        input.required_capabilities = vec!["recovery".to_string()];
+
+        let ReorgOutcome::Blocked { reason } =
+            ReorgPlan::plan(&adjustment(UnmetCondition::Capability), &input)
+        else {
+            panic!("能力判不了时，不能把一个没核过的人记成交接人");
+        };
+        assert!(reason.contains("capability"), "要说缺哪一项：{reason}");
+        assert!(reason.contains("判不了"), "回话要点明判不了：{reason}");
+    }
+
+    #[test]
+    fn a_candidate_that_is_plainly_ineligible_is_still_reported_as_such() {
+        let mut input = reorg_input();
+        let mut saturated = candidate("agent-a");
+        saturated.capacity_available = Fact::Known(false);
+        let mut out_of_scope = candidate("agent-b");
+        out_of_scope.granted_scopes = Fact::Known(vec!["other-project".to_string()]);
+        input.candidates = vec![saturated, out_of_scope];
+
+        let ReorgOutcome::Blocked { reason } =
+            ReorgPlan::plan(&adjustment(UnmetCondition::Authorization), &input)
+        else {
+            panic!("两个候选都明确不合格");
+        };
+        assert!(reason.contains("2 个候选都明确不合格"), "{reason}");
+        assert!(!reason.contains("判不了"), "没有判不了的项：{reason}");
+    }
+
+    #[test]
+    fn an_unknown_incumbent_blocks_instead_of_transferring_from_nobody() {
+        let mut input = reorg_input();
+        input.current_assignee = Fact::Missing;
+        let ReorgOutcome::Blocked { reason } =
+            ReorgPlan::plan(&adjustment(UnmetCondition::Authorization), &input)
+        else {
+            panic!("不知道换掉的是谁，就不能记一次移交");
+        };
+        assert!(reason.contains("现任"), "要说清卡在哪：{reason}");
+    }
+
+    #[test]
+    fn only_request_adjustment_needs_planning() {
+        // `coordination_runs.planning_calls` 的口径就建立在这条上：
+        // 其余五个分支必须能在**不看候选**的前提下得出结论，于是规划调用次数真的是 0。
+        let mut branches = vec![
+            NextAction::DirectHandle,
+            NextAction::LocalRevalidate {
+                scope: crate::domain::RevalidationScope::Package,
+            },
+            NextAction::Pending,
+            NextAction::GatherEvidence {
+                missing: Vec::new(),
+            },
+            NextAction::Pause {
+                reason: "外部依赖不可用".to_string(),
+            },
+        ];
+        for next in branches.drain(..) {
+            let settled = ReorgPlan::settle_without_planning(&assessment(next.clone()));
+            assert!(settled.is_some(), "{} 不需要规划", next.branch_str());
+            assert_eq!(
+                settled.as_ref(),
+                Some(&ReorgPlan::plan(&assessment(next.clone()), &reorg_input())),
+                "两条路径必须给出同一个结论"
+            );
+        }
+        let adjust = NextAction::RequestAdjustment {
+            unmet: UnmetCondition::Authorization,
+        };
+        assert!(
+            ReorgPlan::settle_without_planning(&assessment(adjust.clone())).is_none(),
+            "请求调整必须进规划"
+        );
+        assert!(matches!(
+            ReorgPlan::plan(&assessment(adjust), &reorg_input()),
+            ReorgOutcome::Changes(_)
+        ));
     }
 }

@@ -74,11 +74,44 @@ pub enum AuditAction {
     /// 而证据类别已经写在业务行的 `kind` 上——词表里再分三种，
     /// 只是把同一件事说三遍，且新增类别时又要改一次词表。
     RecordObservation,
+    /// 装配一份草稿（不外发）。审计记的是「谁起草了哪一版」，不是「谁发了」。
+    CreateDraft,
+    /// 受理发送意图（只登记，不外发）。
+    SendDraft,
+    /// 受理前/出站前因事实变化阻断发送，草稿与意图转待重审。
+    BlockSend,
+    /// 回包丢失后的对账登记。
+    ReconcileSend,
+    /// 对已外发答复追加更正对象（撤回 / 替代），不改写原答复。
+    CreateCorrection,
     /// 撤销某个主体在本公司的全部生效授权。
     ///
     /// 它不是阶段动作：撤权不改变任何交付目标的状态，也不回答「改这件事需要什么凭据」
     /// ——它就是改凭据本身。所以它进审计词表，不进 `StageAction`。
     RevokeAuthorization,
+    /// 登记一条持续观察委任：它与执行指派分开记录，撤销指派不撤销这条。
+    CreateDelegation,
+    /// 撤销持续观察委任；原委任不改写，撤权是另一条追加事件。
+    RevokeDelegation,
+    /// 受理一条制品分发意图（P10 2.1）：只登记六项绑定，不外调。
+    CreateDispatch,
+    /// 出站前因通道策略或判定失效阻断分发，意图转待复核。
+    BlockDispatch,
+    /// 改变工作包的计算档位（P9 §4.1）。
+    ///
+    /// 为什么它是审计动作而不是阶段动作：档位变化不回答「改这件事需要什么凭据」，
+    /// 它记的是「谁按什么事实把 G 从哪一档改到哪一档」。§4.1 要求档位变化必须记录
+    /// 触发事实、观察窗口与退出条件，那三项只能落在审计的 `basis` 上。
+    ///
+    /// 它**不覆盖**授权与预算：升档不许增加额度或授权范围（A01），撤权独立于档位生效（A02）。
+    /// 所以本动作的审计行里不该出现额度或凭据变更——那些各有自己的动作词。
+    ChangeComputeTier,
+    /// 受理一条部署纠正意图（P11 2.2 / MP-T6）：只登记「原动作 + 获准版本 + 独立授权」，
+    /// 不外调、不改写原分发行。
+    ///
+    /// 与 `CreateCorrection`（P8 答复更正）分开：那个绑发送意图与替代草稿，
+    /// 没有独立授权；把两者并成一个词，审计里就看不出这次是「改了答复」还是「重部署」。
+    CreateDeployCorrection,
 }
 
 impl AuditAction {
@@ -97,7 +130,18 @@ impl AuditAction {
             Self::ImportSource => "import-source",
             Self::AppendLink => "append-link",
             Self::RecordObservation => "record-observation",
+            Self::CreateDraft => "create-draft",
+            Self::SendDraft => "send-draft",
+            Self::BlockSend => "block-send",
+            Self::ReconcileSend => "reconcile-send",
+            Self::CreateCorrection => "create-correction",
             Self::RevokeAuthorization => "revoke-authorization",
+            Self::CreateDelegation => "create-delegation",
+            Self::RevokeDelegation => "revoke-delegation",
+            Self::CreateDispatch => "create-dispatch",
+            Self::BlockDispatch => "block-dispatch",
+            Self::ChangeComputeTier => "change-compute-tier",
+            Self::CreateDeployCorrection => "create-deploy-correction",
         }
     }
 
@@ -117,7 +161,18 @@ impl AuditAction {
             "import-source" => Some(Self::ImportSource),
             "append-link" => Some(Self::AppendLink),
             "record-observation" => Some(Self::RecordObservation),
+            "create-draft" => Some(Self::CreateDraft),
+            "send-draft" => Some(Self::SendDraft),
+            "block-send" => Some(Self::BlockSend),
+            "reconcile-send" => Some(Self::ReconcileSend),
+            "create-correction" => Some(Self::CreateCorrection),
             "revoke-authorization" => Some(Self::RevokeAuthorization),
+            "create-delegation" => Some(Self::CreateDelegation),
+            "revoke-delegation" => Some(Self::RevokeDelegation),
+            "create-dispatch" => Some(Self::CreateDispatch),
+            "block-dispatch" => Some(Self::BlockDispatch),
+            "change-compute-tier" => Some(Self::ChangeComputeTier),
+            "create-deploy-correction" => Some(Self::CreateDeployCorrection),
             _ => None,
         }
     }
@@ -188,6 +243,11 @@ pub enum AuditRejection {
     /// 动作与构造入口不匹配：阶段动作只能出自 `from_stage`，业务写入只能出自 `for_write`。
     /// 放过去的话，「准入被拒」与「写入成功」会在同一张表里长得一样。
     ActionKindMismatch(&'static str),
+    /// 事务之外的补写只接受 `denied`。
+    ///
+    /// 业务写入的 `allowed` 审计必须与业务行同事务（写不成整条回滚），
+    /// 事后再补一条 `allowed` 等于给一个可能没发生的事实作证。
+    ExpectsDenial,
 }
 
 impl AuditRejection {
@@ -201,6 +261,10 @@ impl AuditRejection {
                 format!("审计字段 {field} 含凭据形态，拒绝落库（审计表可读）")
             }
             Self::ActionKindMismatch(why) => format!("审计动作与构造入口不匹配：{why}"),
+            Self::ExpectsDenial => {
+                "事务之外只能补写拒绝事件：放行审计必须与业务写入同事务，事后补写会为不存在的事实作证"
+                    .to_string()
+            }
         }
     }
 }
@@ -322,8 +386,9 @@ impl AuditEvent {
     /// `evidence` 是「凭什么这么做」的那一段（如 `source_identity` / `work_package`），
     /// 与阶段动作一样拼成 `动作:依据`。
     ///
-    /// 拒绝路径（如 `SOURCE_ALREADY_LINKED`）不在本函数负责范围内：拒绝会让事务回滚，
-    /// 回滚会带走同一事务里的审计行。这类拒绝要留痕必须另起事务写，属未完成项。
+    /// 拒绝路径（如 `SOURCE_ALREADY_LINKED`）不走本函数：拒绝会让业务事务回滚，
+    /// 回滚会带走同一事务里的审计行。这类事件由 [`for_rejection`](Self::for_rejection)
+    /// 构造，并由 `SqliteStore::record_write_rejection` 在事务之外补写。
     pub fn for_write(
         company_id: impl Into<String>,
         correlation_id: impl Into<String>,
@@ -351,6 +416,58 @@ impl AuditEvent {
             // 写入既成事实才算数，所以恒为 allowed、恒无原因。
             decision: AuditDecision::Allowed,
             reason: None,
+            decided_at: decided_at.into(),
+        })
+    }
+
+    /// 一次**被拒绝的持久写入**的审计事件（P8 3.5「拒绝路径留痕」）。
+    ///
+    /// 为什么要有独立入口：拒绝会让业务事务回滚，同事务里的审计行跟着消失；
+    /// 而 §8 要证明的恰恰是「谁在什么时候被拒绝、因为什么」。所以这类事件必须在
+    /// 事务之外补写，构造时也就不能声称「写入发生了」——它恒为 `denied`。
+    ///
+    /// `code` 是领域层给出的稳定错误码（`LinkError::code` 等），拼进 `basis` 的
+    /// 动作前缀之后，形如 `append-link:LINK_VERSION_CONFLICT`；`reason` 是人可读的
+    /// 拒绝原因。两者都不由调用方自由发挥：码来自错误枚举，原因来自 `explain()`，
+    /// 否则审计会变成「调用方写什么就是什么」。
+    ///
+    /// 与 `from_stage` 的区别：那条记的是**准入判定**（改这件事需要什么凭据），
+    /// 这条记的是**写入被业务规则挡下**（凭据没问题，事实变了 / 已经挂过了）。
+    /// 混成一个构造入口，读表的人就分不清「没权限」与「改不了」。
+    /// 八个参数是有意的：码与原因必须分开传（并成一个结构体会让调用点看不出
+    /// 「拒绝 = 稳定码 + 人可读原因」这一对），其余六个与 `for_write` 同形。
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_rejection(
+        company_id: impl Into<String>,
+        correlation_id: impl Into<String>,
+        actor: DomainId,
+        action: AuditAction,
+        scope: Scope,
+        code: &str,
+        reason: impl Into<String>,
+        decided_at: impl Into<String>,
+    ) -> Result<Self, AuditRejection> {
+        if action.is_stage() {
+            return Err(AuditRejection::ActionKindMismatch(
+                "阶段准入的拒绝必须由 from_stage 生成：没权限与改不了不是同一件事",
+            ));
+        }
+        if code.trim().is_empty() {
+            return Err(AuditRejection::BlankField("code"));
+        }
+        let reason = reason.into();
+        if reason.trim().is_empty() {
+            return Err(AuditRejection::BlankField("reason"));
+        }
+        Ok(Self {
+            company_id: company_id.into(),
+            correlation_id: correlation_id.into(),
+            actor,
+            action,
+            scope,
+            basis: format!("{}:{code}", action.as_str()),
+            decision: AuditDecision::Denied,
+            reason: Some(reason),
             decided_at: decided_at.into(),
         })
     }
@@ -563,6 +680,8 @@ mod tests {
             AuditAction::AppendLink,
             AuditAction::RecordObservation,
             AuditAction::RevokeAuthorization,
+            AuditAction::CreateDispatch,
+            AuditAction::BlockDispatch,
         ] {
             assert!(!action.is_stage(), "{} 不是阶段动作", action.as_str());
         }
@@ -575,6 +694,8 @@ mod tests {
             AuditAction::AppendLink,
             AuditAction::RecordObservation,
             AuditAction::RevokeAuthorization,
+            AuditAction::CreateDispatch,
+            AuditAction::BlockDispatch,
         ] {
             assert!(
                 StageAction::parse(action.as_str()).is_none(),
@@ -685,5 +806,95 @@ mod tests {
         )
         .expect_err("空依据不得写入");
         assert_eq!(err, AuditRejection::BlankField("evidence"));
+    }
+
+    /// 拒绝事件恒为 `denied`，码进 `basis` 的动作前缀之后，原因原样保留。
+    #[test]
+    fn for_rejection_marks_a_denied_write() {
+        let event = AuditEvent::for_rejection(
+            "c-1",
+            "req-9",
+            DomainId::new("u-1"),
+            AuditAction::AppendLink,
+            scope(),
+            "LINK_VERSION_CONFLICT",
+            "期望版本 1，当前版本 2",
+            "2026-11-23T10:00:00Z",
+        )
+        .expect("拒绝事件应可构造");
+        assert_eq!(event.decision, AuditDecision::Denied);
+        assert_eq!(event.basis, "append-link:LINK_VERSION_CONFLICT");
+        assert_eq!(event.reason.as_deref(), Some("期望版本 1，当前版本 2"));
+        assert_eq!(event.validate(), Ok(()), "自造的拒绝事件必须能落库");
+    }
+
+    /// 阶段动作的拒绝不得从这里出：那条路要回答「缺什么凭据」，由 `from_stage` 负责。
+    #[test]
+    fn for_rejection_refuses_stage_actions() {
+        let err = AuditEvent::for_rejection(
+            "c-1",
+            "req-9",
+            DomainId::new("u-1"),
+            AuditAction::Release,
+            scope(),
+            "RELEASE_NOT_OPERATOR",
+            "不是发布操作人",
+            "2026-11-23T10:00:00Z",
+        )
+        .expect_err("阶段动作的拒绝不得由 for_rejection 生成");
+        assert!(matches!(err, AuditRejection::ActionKindMismatch(_)));
+    }
+
+    /// 码与原因都是必填：缺任一项，审计就回答不了「为什么被拒」。
+    #[test]
+    fn for_rejection_requires_code_and_reason() {
+        let blank_code = AuditEvent::for_rejection(
+            "c-1",
+            "req-9",
+            DomainId::new("u-1"),
+            AuditAction::AppendLink,
+            scope(),
+            " ",
+            "原因",
+            "2026-11-23T10:00:00Z",
+        )
+        .expect_err("空码不得写入");
+        assert_eq!(blank_code, AuditRejection::BlankField("code"));
+
+        let blank_reason = AuditEvent::for_rejection(
+            "c-1",
+            "req-9",
+            DomainId::new("u-1"),
+            AuditAction::AppendLink,
+            scope(),
+            "LINK_VERSION_CONFLICT",
+            "  ",
+            "2026-11-23T10:00:00Z",
+        )
+        .expect_err("空原因不得写入");
+        assert_eq!(blank_reason, AuditRejection::BlankField("reason"));
+    }
+
+    /// 拒绝原因同样要过脱敏闸门：错误文本里可能带用户输入。
+    #[test]
+    fn for_rejection_reason_is_still_scrutinized() {
+        let event = AuditEvent::for_rejection(
+            "c-1",
+            "req-9",
+            DomainId::new("u-1"),
+            AuditAction::AppendLink,
+            scope(),
+            "LINK_VERSION_CONFLICT",
+            "客户端传了 Authorization: Bearer abc",
+            "2026-11-23T10:00:00Z",
+        )
+        .expect("构造阶段不看内容");
+        assert!(
+            matches!(
+                event.validate(),
+                Err(AuditRejection::SecretInText("reason"))
+            ),
+            "拒绝原因含凭据形态时不得落库"
+        );
     }
 }

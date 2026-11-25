@@ -11,9 +11,20 @@
 pub mod artifact;
 pub mod audit;
 pub mod budget;
+/// 协调运行记录的读写（追加式，无 update/delete）。
+pub mod coordination;
+/// 任务研判的事实装配端口（只读：持 `&Connection`，不写库、不产生审计）。
+pub mod coordination_facts;
 pub mod delivery;
+/// 部署纠正意图的受理与读回（P11 2.2）：库层拦不了的三件事在这里判。
+pub mod deploy_correction;
+/// 制品分发意图、授权、旧行回填、受理/重验与版本投影（P10 1.2—2.3）。
+pub mod dispatch;
 pub mod execution;
 pub mod facts;
+/// 缺口（`coordination_gaps`）的读写：同键只前进、关闭必须带依据、终态不回头。
+pub mod gaps;
+pub mod generations;
 pub mod governance;
 pub mod maintenance;
 pub mod project;
@@ -21,6 +32,7 @@ pub mod queue;
 pub mod read_port;
 pub mod revoke;
 pub mod rows;
+pub mod tiers;
 
 #[cfg(test)]
 mod tests;
@@ -116,6 +128,20 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/018_delivery_idempotency.sql"),
     include_str!("../migrations/019_delivery_links.sql"),
     include_str!("../migrations/020_stage_facts.sql"),
+    include_str!("../migrations/022_delivery_drafts.sql"),
+    include_str!("../migrations/023_delivery_send_intents.sql"),
+    include_str!("../migrations/024_delivery_corrections.sql"),
+    include_str!("../migrations/025_observation_delegations.sql"),
+    include_str!("../migrations/026_send_intent_binding.sql"),
+    include_str!("../migrations/027_dispatch_authorization.sql"),
+    include_str!("../migrations/028_coordination_runs.sql"),
+    include_str!("../migrations/029_coordination_gaps.sql"),
+    include_str!("../migrations/030_organization_generations.sql"),
+    include_str!("../migrations/031_delivery_dispatches.sql"),
+    include_str!("../migrations/032_delivery_deploy_corrections.sql"),
+    include_str!("../migrations/033_delivery_dispatch_reviews.sql"),
+    include_str!("../migrations/034_budget_outbox_scope.sql"),
+    include_str!("../migrations/035_cleanup_outbox_scope.sql"),
 ];
 
 /// 与 `MIGRATIONS` 一一对应的文件名，供迁移登记与 checksum 校验使用。
@@ -140,6 +166,31 @@ pub const MIGRATION_NAMES: &[&str] = &[
     "018_delivery_idempotency.sql",
     "019_delivery_links.sql",
     "020_stage_facts.sql",
+    // 021 曾计划给 p9 的缺口与代次，已作废：它低于已应用的 022—026，
+    // 新写会在既有库上乱序应用（`MIGRATIONS` 是硬编码升序数组，`migration-check` 不查顺序）。
+    // 缺口与代次改用 029/030，见 028 的注释与 p9 design D11。
+    "022_delivery_drafts.sql",
+    "023_delivery_send_intents.sql",
+    "024_delivery_corrections.sql",
+    "025_observation_delegations.sql",
+    // 026 是「意图 → 目标」的一对一绑定表：加列不幂等，只能另建表（判据见 017）。
+    "026_send_intent_binding.sql",
+    // 027 是 P10 1.3：负责人 + 通道策略 + 目标授予 + 逐次批准。
+    "027_dispatch_authorization.sql",
+    // 028 是一次协调运行的记录（v1.3.4 §16）。
+    "028_coordination_runs.sql",
+    // 029 是缺口（待办对象）的身份与五态。030 留给组织代次 + 档位（同事务成对写入）。
+    "029_coordination_gaps.sql",
+    // 030 是组织代次与包侧档位（D7/D16）。组级行与包侧行必须同事务成对写入，故同一脚本。
+    "030_organization_generations.sql",
+    // 031 是 P10 1.2 分发意图。授权三表在 027。
+    "031_delivery_dispatches.sql",
+    // 032 是 P11 2.1 部署纠正意图（T05 / MP-T6）。
+    "032_delivery_deploy_corrections.sql",
+    // 033 是 P10 2.2 出站前重验状态（加列不幂等，只能另建表）。
+    "033_delivery_dispatch_reviews.sql",
+    "034_budget_outbox_scope.sql",
+    "035_cleanup_outbox_scope.sql",
 ];
 
 /// 已编译进二进制的迁移脚本（文件名 → SQL 正文）。
@@ -192,12 +243,64 @@ pub enum StoreError {
     /// 与 `Delivery` 分开：这几条都是**入口层**的规则，处置是「改请求」，
     /// 而 `Delivery` 那一档多半指向库里的数据或判定。
     Observation(crate::delivery_observation::ObservationError),
+    /// 草稿装配的拒绝原因（7.5.3.4）：缺用途/收件人、没有可重验的证据修订。
+    /// 与 `Delivery` 分开：这些是入口层的规则，处置是「改请求」或「先补观察」。
+    Draft(crate::delivery_draft::DraftError),
+    /// 发送受理/出站重验/对账的拒绝原因（7.5.3.5）。这些错误都会改变状态或提示改请求，
+    /// 不是故障：重试同一个请求既不会让证据变新，也不会让主体变成发布操作人。
+    Send(crate::delivery_send::SendError),
+    /// 更正对象的入口校验（7.2.1）：缺原因、操作与替代答复不匹配、被更正记录不存在。
+    /// 这些拒绝不改变状态，重试同一个请求只会得到同一个答案。
+    Correction(crate::delivery_correction::CorrectionError),
+    /// 持续观察委任的拒绝原因（7.3）：六要素缺失、主体被撤权、委任不在生效态。
+    Delegation(crate::delivery_delegation::DelegationError),
     /// 授权事实取不到（3.6 B1/B2）。**单独一档**：它的处置是「报故障」，
     /// 不是「当成没有事实」——降级为全可见或全不可见都是把故障伪装成权限。
     Facts(facts::StageFactsError),
     /// 撤权命令不成立（缺公司、缺主体、缺操作者）。与 `Sql` 分开：这些是调用方
     /// 的错误，重试同一个请求只会得到同一个答案。
     Revocation(revoke::RevocationError),
+    /// 缺口的转换不成立（P9 / 1.5）：键不存在、关闭没给证据修订、终态倒退、自指取代。
+    /// 与 `Sql` 分开的理由同上——这些都要「改请求」而不是「重试」。
+    Gap(gaps::GapError),
+    /// 组织代次的提交被拒（P9 / 1.8）：代次过期、缺口不存在、同缺口差量不同、包不属于该项目。
+    ///
+    /// 与 `Gap` 分开：代次拒绝的处置是「重读当前代次后重规划」，而不是去补证据。
+    Generation(generations::GenerationError),
+    /// 研判事实装配失败（P9 4.2 提交前重验授权时读 `grants` / `authorization_revocations`）。
+    ///
+    /// 与 `Facts`（§8.1 的授权事实）分开：两者读的表不同、可用性也不同——
+    /// 把两者合成一档，排障时「哪一组读不出来」就被抹掉了。
+    /// 与 `Facts` 一样属于**读不到**而非**被拒**：`as_code` 有码是为了对外报 503 并指出
+    /// 是哪一组；"这次提交算不算被拒"由 `generations::is_rejection` 单独判，不看有没有码。
+    CoordinationFacts(coordination_facts::CoordinationFactsError),
+    /// 协调运行记录写不成（P9 4.4）：分支与规划调用次数矛盾、被拒却没写原因、
+    /// 同一 `run_id` 重复登记。
+    ///
+    /// 与 `Generation` 分开：`Generation` 是**差量**不成立（重读事实后重规划即可），
+    /// 这里是**记录**不成立（改 `run_id` 或改调用方自己声明的分支）。
+    /// 混成一档会让「运行记录写错了」看起来像「这次改组被拒」。
+    ///
+    /// 用 `Box`：`RunError::Store(StoreError)` 与 `StoreError::CoordinationRun(RunError)`
+    /// 互指，不装箱就是无穷大的类型。
+    CoordinationRun(Box<crate::coordination_run::RunError>),
+    /// 分发意图的入口拒绝（P10 1.2）：未声明通道、绑定字段为空、目标不存在。
+    ///
+    /// 与 `Send` 分开：发送是答复草稿，分发是制品落到目的地。合成一档会让
+    /// MP-T4 的错投注入看起来像「发信失败」。
+    Dispatch(crate::delivery_dispatch::DispatchError),
+    /// 部署纠正的入口拒绝（P11 2.2 / T05）：原动作不存在或结果未知、通道策略缺失/停用、
+    /// 授予不生效或对不上、批准跨授予借用、同幂等键复用于不同内容。
+    ///
+    /// 与 `Dispatch` 分开：拒完之后要做的动作不同——分发被拒是「补授权再受理」，
+    /// 纠正被拒常常是「先去对账，什么都别发」。合成一档，排障时会把「未知」读成「没授权」。
+    DeployCorrection(crate::delivery_deploy_correction::DeployCorrectionError),
+    /// 计算档位的写入被拒（P9 5.2 / §4.1）：结论待决、非待决却没有档位、
+    /// 依据缺触发事实或观察窗口、该工作包没有档位行。
+    ///
+    /// 与 `Generation` 分开：代次拒绝的处置是「重读当前代次后重规划」，档位拒绝的处置是
+    /// 「补齐依据」或「先确认该包有档位行」——合成一档，排障时就看不出该补哪一样。
+    Tier(tiers::TierError),
     /// 只读挂载的目标文件不存在。
     ///
     /// **单独一档且必须报错**：`Connection::open` 会顺手建出一个空库并跑完迁移，
@@ -218,7 +321,54 @@ impl StoreError {
             Self::Idempotency(err) => Some(err.code()),
             Self::Link(err) => Some(err.code()),
             Self::Observation(err) => Some(err.code()),
+            Self::Draft(err) => Some(err.code()),
+            Self::Send(err) => Some(err.code()),
+            Self::Correction(err) => Some(err.code()),
+            Self::Delegation(err) => Some(err.code()),
+            Self::Gap(err) => Some(err.code()),
+            Self::Generation(err) => Some(err.code()),
+            Self::Dispatch(err) => Some(err.code()),
+            Self::DeployCorrection(err) => Some(err.code()),
+            Self::Tier(err) => Some(err.code()),
             Self::Facts(err) => Some(err.as_code()),
+            Self::CoordinationFacts(err) => Some(err.as_code()),
+            Self::CoordinationRun(err) => Some(err.code()),
+            Self::Io(_)
+            | Self::Sql(_)
+            | Self::Pragma(_)
+            | Self::VersionConflict { .. }
+            | Self::DuplicateUsageKey { .. }
+            | Self::Audit(_)
+            | Self::Revocation(_)
+            | Self::MissingDatabase(_) => None,
+        }
+    }
+
+    /// 拒绝原因（人可读），与 [`as_code`](Self::as_code) 同集：有码才有原因。
+    ///
+    /// 为什么不直接用 `Display`：后者带「关联追加失败:」这类面向人的前缀，
+    /// 审计的 `reason` 要回答的是「为什么被拒」，前缀会把同一件事说两遍
+    /// （动作已经写在 `action` 列上）。两者同集不是巧合——「有稳定码」就是
+    /// 「这是一次业务拒绝」的判据，故障类错误不该被记成 `denied`。
+    pub fn rejection_reason(&self) -> Option<String> {
+        match self {
+            Self::Delivery(err) => Some(err.explain()),
+            Self::Source(err) => Some(err.explain()),
+            Self::Idempotency(err) => Some(err.explain()),
+            Self::Link(err) => Some(err.explain()),
+            Self::Observation(err) => Some(err.explain()),
+            Self::Draft(err) => Some(err.explain()),
+            Self::Send(err) => Some(err.explain()),
+            Self::Correction(err) => Some(err.explain()),
+            Self::Delegation(err) => Some(err.explain()),
+            Self::Gap(err) => Some(err.explain()),
+            Self::Generation(err) => Some(err.explain()),
+            Self::Dispatch(err) => Some(err.explain()),
+            Self::DeployCorrection(err) => Some(err.explain()),
+            Self::Tier(err) => Some(err.explain()),
+            Self::Facts(err) => Some(err.explain()),
+            Self::CoordinationFacts(err) => Some(err.explain()),
+            Self::CoordinationRun(err) => Some(err.explain()),
             Self::Io(_)
             | Self::Sql(_)
             | Self::Pragma(_)
@@ -249,8 +399,19 @@ impl fmt::Display for StoreError {
             Self::Idempotency(err) => write!(f, "幂等键冲突: {}", err.explain()),
             Self::Link(err) => write!(f, "关联追加失败: {}", err.explain()),
             Self::Observation(err) => write!(f, "观察登记失败: {}", err.explain()),
+            Self::Draft(err) => write!(f, "草稿装配失败: {}", err.explain()),
+            Self::Send(err) => write!(f, "发送失败: {}", err.explain()),
+            Self::Correction(err) => write!(f, "更正登记失败: {}", err.explain()),
+            Self::Delegation(err) => write!(f, "持续观察委任失败: {}", err.explain()),
             Self::Facts(err) => write!(f, "授权事实装配失败: {}", err.explain()),
             Self::Revocation(err) => write!(f, "撤权命令不成立: {}", err.explain()),
+            Self::Gap(err) => write!(f, "缺口转换被拒: {}", err.explain()),
+            Self::Generation(err) => write!(f, "组织代次提交被拒: {}", err.explain()),
+            Self::Dispatch(err) => write!(f, "分发意图被拒: {}", err.explain()),
+            Self::DeployCorrection(err) => write!(f, "部署纠正被拒: {}", err.explain()),
+            Self::Tier(err) => write!(f, "计算档位写入被拒: {}", err.explain()),
+            Self::CoordinationFacts(err) => write!(f, "研判事实装配失败: {}", err.explain()),
+            Self::CoordinationRun(err) => write!(f, "协调运行记录被拒: {}", err.explain()),
             Self::MissingDatabase(path) => write!(
                 f,
                 "数据库文件不存在: {}（只读挂载不创建库，也不跑迁移）",
@@ -304,9 +465,45 @@ impl From<crate::delivery_observation::ObservationError> for StoreError {
     }
 }
 
+impl From<crate::delivery_draft::DraftError> for StoreError {
+    fn from(value: crate::delivery_draft::DraftError) -> Self {
+        Self::Draft(value)
+    }
+}
+
+impl From<crate::delivery_send::SendError> for StoreError {
+    fn from(value: crate::delivery_send::SendError) -> Self {
+        Self::Send(value)
+    }
+}
+
+impl From<crate::delivery_correction::CorrectionError> for StoreError {
+    fn from(value: crate::delivery_correction::CorrectionError) -> Self {
+        Self::Correction(value)
+    }
+}
+
+impl From<crate::delivery_delegation::DelegationError> for StoreError {
+    fn from(value: crate::delivery_delegation::DelegationError) -> Self {
+        Self::Delegation(value)
+    }
+}
+
 impl From<facts::StageFactsError> for StoreError {
     fn from(value: facts::StageFactsError) -> Self {
         Self::Facts(value)
+    }
+}
+
+impl From<coordination_facts::CoordinationFactsError> for StoreError {
+    fn from(value: coordination_facts::CoordinationFactsError) -> Self {
+        Self::CoordinationFacts(value)
+    }
+}
+
+impl From<crate::coordination_run::RunError> for StoreError {
+    fn from(value: crate::coordination_run::RunError) -> Self {
+        Self::CoordinationRun(Box::new(value))
     }
 }
 
@@ -514,24 +711,13 @@ fn parse_owner_kind(text: &str) -> Option<OwnerKind> {
 }
 
 fn permission_str(permission: Permission) -> &'static str {
-    match permission {
-        Permission::Dispatch => "Dispatch",
-        Permission::ManageBudget => "ManageBudget",
-        Permission::Accept => "Accept",
-        Permission::ManageScope => "ManageScope",
-    }
+    permission.as_str()
 }
 
 /// `grants.permission` 的读侧。读不成已知权限说明有人绕过应用写库——
 /// 静默当成某个已知权限，等于把越权写成缺陷。
 fn parse_permission(text: &str) -> Option<Permission> {
-    match text {
-        "Dispatch" => Some(Permission::Dispatch),
-        "ManageBudget" => Some(Permission::ManageBudget),
-        "Accept" => Some(Permission::Accept),
-        "ManageScope" => Some(Permission::ManageScope),
-        _ => None,
-    }
+    Permission::parse(text)
 }
 
 fn phase_str(phase: crate::domain::Phase) -> &'static str {

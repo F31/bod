@@ -19,7 +19,7 @@
 
 use crate::coverage_receipt::{
     CoverageInput, CoverageSource, CoverageTuple, CoverageVerdict, DeploymentObservation,
-    InstallationReceipt, SwitchState, VerificationConclusion, judge_coverage,
+    InstallationReceipt, SwitchState, VerificationConclusion,
 };
 use crate::delivery_api::{self, DeliveryTrackingView, EvidenceStamp, TargetCoverage, TargetRef};
 use crate::delivery_link::WorkPackageLink;
@@ -312,6 +312,9 @@ pub struct TargetCoverageView {
     /// 决定该结论的那条观察。
     pub evidence_revision: Option<String>,
     pub observed_at: Option<String>,
+    /// 委任层给出的对外新鲜度。默认 `Fresh`：一次性补证没有委任，结论照常展示。
+    /// 它不是第四次覆盖判定，只决定已有结论能否当「当前结论」输出。
+    pub freshness: crate::delivery_delegation::DisplayFreshness,
 }
 
 /// 跟踪项的读模型。
@@ -335,6 +338,10 @@ impl TrackingView {
     pub fn gaps(&self) -> Vec<&'static str> {
         let mut set: BTreeSet<&'static str> = BTreeSet::new();
         for target in &self.targets {
+            // 陈旧/未知的目标，旧缺口与旧结论一样不能当当前事实输出。
+            if target.freshness != crate::delivery_delegation::DisplayFreshness::Fresh {
+                continue;
+            }
             set.extend(target.gaps.iter().copied());
         }
         set.into_iter().collect()
@@ -352,11 +359,10 @@ impl TrackingView {
         if self.tracking.state == TrackingState::Open {
             candidates.push(delivery_api::ACTION_LINK_SOURCE);
         }
-        if self
-            .targets
-            .iter()
-            .any(|target| target.verdict.is_covered())
-        {
+        if self.targets.iter().any(|target| {
+            target.verdict.is_covered()
+                && target.freshness == crate::delivery_delegation::DisplayFreshness::Fresh
+        }) {
             candidates.push(delivery_api::ACTION_DRAFT);
         }
         candidates
@@ -387,12 +393,45 @@ impl TrackingView {
             targets: self
                 .targets
                 .iter()
-                .map(|target| TargetCoverage {
-                    target: target.target.to_ref(),
-                    verdict: verdict_code(&target.verdict),
-                    reason: target.reason.clone(),
-                    evidence_revision: target.evidence_revision.clone(),
-                    observed_at: target.observed_at.clone(),
+                .map(|target| {
+                    // 陈旧/未知必须替换 verdict 本身，而不是只在旁边加个标记：
+                    // 客户端拿 verdict 当当前结论，标记会被忽略（规格明令禁止回显旧结论）。
+                    let (verdict, reason, evidence_revision, observed_at) = match target.freshness {
+                        crate::delivery_delegation::DisplayFreshness::Fresh => (
+                            verdict_code(&target.verdict),
+                            target.reason.clone(),
+                            target.evidence_revision.clone(),
+                            target.observed_at.clone(),
+                        ),
+                        crate::delivery_delegation::DisplayFreshness::Stale => (
+                            delivery_api::CoverageVerdictCode::Stale,
+                            Some(format!(
+                                "持续观察委任已失效或已停止，{}/{}（{}）的结论不再作为当前结论",
+                                target.target.customer_id,
+                                target.target.environment,
+                                if target.target.deployment_unit.is_empty() {
+                                    "整个环境"
+                                } else {
+                                    target.target.deployment_unit.as_str()
+                                }
+                            )),
+                            None,
+                            None,
+                        ),
+                        crate::delivery_delegation::DisplayFreshness::Unknown => (
+                            delivery_api::CoverageVerdictCode::Unknown,
+                            Some("委任主体已被撤权，当前结论不可判定".to_string()),
+                            None,
+                            None,
+                        ),
+                    };
+                    TargetCoverage {
+                        target: target.target.to_ref(),
+                        verdict,
+                        reason,
+                        evidence_revision,
+                        observed_at,
+                    }
                 })
                 .collect(),
             evidence: self.evidence.clone(),
@@ -487,6 +526,8 @@ pub fn coverage_input(
         verification,
         switch: target.switch_state,
         population_known: target.population_known,
+        // 验收条件的唯一来源是目标行。空串表示尚未提供，判定据此停在待核实。
+        acceptance_known: !target.acceptance.trim().is_empty(),
         installation,
     }
 }
@@ -499,7 +540,7 @@ pub fn coverage_input(
 ///
 /// 判据必须带版本。只比摘要的话，每次正常发版都会被判成冲突（新版本换摘要），
 /// 那会让「冲突」这个词失去意义——真正的冲突是**同一个版本**被描述成两份内容。
-fn digest_conflict(observations: &[ObservationRow]) -> Option<String> {
+pub(crate) fn digest_conflict(observations: &[ObservationRow]) -> Option<String> {
     let mut by_revision: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for observation in observations {
         if observation.revision.trim().is_empty() || observation.digest.trim().is_empty() {
@@ -522,31 +563,18 @@ fn digest_conflict(observations: &[ObservationRow]) -> Option<String> {
         })
 }
 
+/// 生产读路径的入口。两条入口的归一与判定统一走 `delivery_coverage`：
+/// 这里只保留签名为既有调用方服务，不再自己拼判定链。
 pub fn project_target(
     project_id: &str,
     target: &TargetRow,
     observations: &[ObservationRow],
     verification: VerificationConclusion,
 ) -> TargetCoverageView {
-    let input = coverage_input(project_id, target, observations, verification);
-    // 冲突优先于判定：两份证据互相矛盾时，任何「选一份」的结论都是替人做决定。
-    let verdict = match digest_conflict(observations) {
-        Some(reason) => CoverageVerdict::PendingVerification { reason },
-        None => judge_coverage(&input),
-    };
-    let gaps = gaps_for(&input, &verdict);
-    let decisive = decisive_observation(&verdict, observations);
-    TargetCoverageView {
-        target: target.clone(),
-        reason: verdict_reason(&verdict),
-        verdict,
-        gaps,
-        evidence_revision: decisive.map(|observation| evidence_reference(observation).to_string()),
-        observed_at: decisive.map(|observation| observation.observed_at.clone()),
-    }
+    crate::delivery_coverage::evaluate_from_facts(project_id, target, observations, verification)
 }
 
-fn verdict_reason(verdict: &CoverageVerdict) -> Option<String> {
+pub(crate) fn verdict_reason(verdict: &CoverageVerdict) -> Option<String> {
     match verdict {
         CoverageVerdict::Covered { .. } => None,
         CoverageVerdict::PendingVerification { reason }
@@ -600,7 +628,7 @@ pub fn gaps_for(input: &CoverageInput, verdict: &CoverageVerdict) -> Vec<&'stati
 ///
 /// `covered` 时按来源取对应的观察；其余情况取最近一条观察——「按哪一版证据得出的结论」
 /// 对未覆盖的目标同样要能回答，否则负责人不知道该去看哪次部署。
-fn decisive_observation<'a>(
+pub(crate) fn decisive_observation<'a>(
     verdict: &CoverageVerdict,
     observations: &'a [ObservationRow],
 ) -> Option<&'a ObservationRow> {
@@ -710,22 +738,29 @@ pub fn render_one(view: &TrackingView, allowed: &[&'static str]) -> String {
             } else {
                 target.target.deployment_unit.as_str()
             };
+            // 文本面与 DTO 面同一口径：陈旧/未知时替换判定词，不打印旧证据引用。
+            let verdict_label = match target.freshness {
+                crate::delivery_delegation::DisplayFreshness::Fresh => target.verdict.as_str(),
+                crate::delivery_delegation::DisplayFreshness::Stale => "stale（陈旧，非当前结论）",
+                crate::delivery_delegation::DisplayFreshness::Unknown => {
+                    "unknown（未知，非当前结论）"
+                }
+            };
             out.push_str(&format!(
                 "  - 客户 {} / 环境 {} / {}：{}\n",
-                target.target.customer_id,
-                target.target.environment,
-                unit,
-                target.verdict.as_str()
+                target.target.customer_id, target.target.environment, unit, verdict_label
             ));
             if let Some(reason) = &target.reason {
                 out.push_str(&format!("      原因：{reason}\n"));
             }
-            if let Some(revision) = &target.evidence_revision {
-                let observed_at = target.observed_at.as_deref().unwrap_or("时间未记录");
-                out.push_str(&format!("      证据：{revision}（{observed_at}）\n"));
-            }
-            if !target.gaps.is_empty() {
-                out.push_str(&format!("      缺口：{}\n", target.gaps.join(", ")));
+            if target.freshness == crate::delivery_delegation::DisplayFreshness::Fresh {
+                if let Some(revision) = &target.evidence_revision {
+                    let observed_at = target.observed_at.as_deref().unwrap_or("时间未记录");
+                    out.push_str(&format!("      证据：{revision}（{observed_at}）\n"));
+                }
+                if !target.gaps.is_empty() {
+                    out.push_str(&format!("      缺口：{}\n", target.gaps.join(", ")));
+                }
             }
         }
     }

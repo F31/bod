@@ -58,12 +58,25 @@ fn migration_creates_all_d1_tables() {
         )
         .expect("应能查询表目录");
     assert_eq!(
-        count, 64,
+        count, 85,
         "应创建 9 张 D1 + 3 张 D2 + 4 张 D3 + 6 张 D4 + 10 张 D5 + 5 张 D6 + 12 张 P2 表 \
              + 1 张审计表 + 3 张交付跟踪表（016）+ 4 张来源表（017：身份/候选/修订/观察关联）\
              + 2 张去重表（018：命令回执/来源关系）\
              + 1 张关联表（019：内部工作包关联）\
-             + 4 张授权事实表（020：项目成员/客户绑定/发布操作人/撤权修订）"
+             + 4 张授权事实表（020：项目成员/客户绑定/发布操作人/撤权修订）\
+             + 2 张表（022：delivery_drafts；023：delivery_send_intents；021 已作废）\
+             + 2 张更正表（024：delivery_corrections / delivery_correction_downstreams）\
+             + 3 张委任表（025：委任 / 撤权事件 / 观察关联）\
+             + 1 张目标绑定表（026：delivery_send_intent_bindings）\
+             + 4 张分发授权表（027：负责人/通道策略/目标授予/逐次批准）\
+             + 1 张协调运行表（028：coordination_runs）\
+             + 1 张缺口表（029：coordination_gaps）\
+             + 2 张代次表（030：organization_generations / work_package_tiers）\
+             + 1 张分发意图表（031：delivery_dispatches）\
+             + 1 张部署纠正表（032：delivery_deploy_corrections）\
+             + 1 张分发重验表（033：delivery_dispatch_reviews）\
+             + 1 张预算出站归属表（034：budget_outbox_scopes）\
+             + 1 张清理出站归属表（035：cleanup_outbox_scopes）"
     );
 }
 
@@ -317,5 +330,60 @@ fn readonly_mount_reads_existing_db_and_refuses_to_write_or_create() {
         Ok(_) => panic!("缺文件不得被打开（那意味着顺手建了空库）"),
     }
     assert!(!missing.exists(), "只读挂载不得创建空库");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// 028 必须可重放：同一个文件库连开两次，第二次不得报错。
+///
+/// 这条用例不是形式主义——`026` 就是因为给已有表 `ALTER TABLE ADD COLUMN`，
+/// 第二次打开直接报 `duplicate column name`，而当时只在全量测试里才暴露。
+/// 迁移是**每次 `open` 都重放**（`store.rs` 的 `for migration in MIGRATIONS`），
+/// 所以任何新脚本都要过这一关；只查「表建出来了」不算过。
+#[test]
+fn reopening_the_database_replays_028_and_029_without_error() {
+    let path = temp_db();
+
+    let first = SqliteStore::open(&path, &config()).expect("首次打开应成功");
+    let tables_first: i64 = first
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("应能查表目录");
+    drop(first);
+
+    let second = SqliteStore::open(&path, &config()).expect("重开应成功：迁移必须可重放");
+    let tables_second: i64 = second
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("应能查表目录");
+    assert_eq!(
+        tables_first, tables_second,
+        "重放不得改变表数量：变了说明有脚本不幂等"
+    );
+
+    let runs: i64 = second
+        .conn
+        .query_row("SELECT COUNT(*) FROM coordination_runs", [], |row| {
+            row.get(0)
+        })
+        .expect("028 的表应存在");
+    assert_eq!(runs, 0, "新表初始为空");
+
+    // 029 与 028 同一类风险：只要有一条语句不幂等，第二次打开就会炸或被 CHECK 拒。
+    let gaps: i64 = second
+        .conn
+        .query_row("SELECT COUNT(*) FROM coordination_gaps", [], |row| {
+            row.get(0)
+        })
+        .expect("029 的表应存在");
+    assert_eq!(gaps, 0, "新表初始为空");
+
     let _ = std::fs::remove_file(&path);
 }

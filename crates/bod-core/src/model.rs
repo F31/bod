@@ -83,6 +83,37 @@ pub enum Permission {
     ManageBudget,
     Accept,
     ManageScope,
+    /// 只读权（P10 D1 / v1.5.1 MP-T5）。可见性 = 成员资格 ∪ 本授予。
+    ///
+    /// 落库文本是 `Read`。`grants.permission` 无 CHECK，加枚举不需要迁移。
+    /// 本变体**不改变**现有读路径：`authorization::is_visible` 仍只看成员与指派，
+    /// 接线留给与 MP02 同批的读端点（P10 D1）。
+    Read,
+}
+
+impl Permission {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dispatch => "Dispatch",
+            Self::ManageBudget => "ManageBudget",
+            Self::Accept => "Accept",
+            Self::ManageScope => "ManageScope",
+            Self::Read => "Read",
+        }
+    }
+
+    /// 未知文本返回 `None`：库里出现表外权限说明有人绕过应用写库，
+    /// 读侧应当失败，不能把它当成某个已知权限。
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "Dispatch" => Some(Self::Dispatch),
+            "ManageBudget" => Some(Self::ManageBudget),
+            "Accept" => Some(Self::Accept),
+            "ManageScope" => Some(Self::ManageScope),
+            "Read" => Some(Self::Read),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

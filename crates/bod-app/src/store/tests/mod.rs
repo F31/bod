@@ -7,10 +7,19 @@
 //! 「公共夹具」区。加用例时先找域、再加到对应文件——不要往本文件里塞测试。
 
 mod audit;
+mod coordination_facts;
+mod correction;
+mod delegation;
 mod delivery;
+mod dispatch;
+mod draft;
+mod evidence;
+mod gaps;
+mod generations;
 mod import;
 mod link;
 mod observation;
+mod send;
 mod source;
 mod store_core;
 

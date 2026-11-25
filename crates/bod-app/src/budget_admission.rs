@@ -165,7 +165,7 @@ pub fn admit_in(
     })?;
 
     // 派发意图与预留同事务提交；外部调用在 commit 后由 outbox 执行。
-    uow.put_outbox(&OutboxDelivery {
+    let outbox = OutboxDelivery {
         event_or_command_id: req.logical_key.clone(),
         destination_id: req.destination_id.clone(),
         company_id: req.company_id.clone(),
@@ -181,7 +181,20 @@ pub fn admit_in(
         next_due_at_ms: now_ms,
         result_ref: None,
         created_at_ms: now_ms,
-    })?;
+    };
+    // 如果已有 outbox，同键可能来自不同命令；不凭相似字段追认归属。
+    let existed = uow
+        .get_outbox(&outbox.event_or_command_id, &outbox.destination_id)?
+        .is_some();
+    uow.put_outbox(&outbox)?;
+    if !existed {
+        uow.bind_new_budget_outbox(
+            &outbox,
+            &req.reservation_id,
+            req.project_id.as_str(),
+            req.work_package_id.as_str(),
+        )?;
+    }
 
     Ok(AdmissionReceipt {
         reservation_id: req.reservation_id.clone(),
@@ -597,6 +610,170 @@ mod tests {
         assert_eq!(ledger[0].amount, 300);
         let outbox = store.list_outbox_by_status(EffectStatus::Prepared).unwrap();
         assert_eq!(outbox.len(), 1, "预留与派发意图同事务提交");
+    }
+
+    #[test]
+    fn budget_outbox_scope_survives_reopen_and_unknown_is_project_scoped() {
+        let path = temp_db();
+        let cfg = config();
+        {
+            let mut store = SqliteStore::open(&path, &cfg).unwrap();
+            seed_limits(&mut store, 1_000);
+            store.execute_batch_for_test("INSERT INTO issues (uid, company_id, project_id, kind, title) VALUES ('wp-1', 'company-default', 'project-1', 'General', 'work')").unwrap();
+            store.execute_batch_for_test("INSERT INTO project_members (company_id, project_id, principal_id, kind, revision, active, updated_at_ms) VALUES ('company-default', 'project-1', 'member', 'user', 1, 1, 1)").unwrap();
+            let first = admit(&mut store, &request("bound", 300), 1_000).unwrap();
+            assert!(!first.reused);
+            assert!(
+                admit(&mut store, &request("bound", 300), 1_001)
+                    .unwrap()
+                    .reused
+            );
+            let uow = store.transaction().unwrap();
+            uow.set_outbox_status(
+                "logic-bound",
+                "executor-1",
+                EffectStatus::Unknown,
+                1,
+                0,
+                None,
+            )
+            .unwrap();
+            uow.commit().unwrap();
+            let count: i64 = store
+                .read_connection()
+                .query_row("SELECT COUNT(*) FROM budget_outbox_scopes", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 1);
+            assert!(
+                store
+                    .execute_batch_for_test(
+                        "UPDATE budget_outbox_scopes SET project_id='project-other'"
+                    )
+                    .is_err()
+            );
+            assert!(
+                store
+                    .execute_batch_for_test("DELETE FROM budget_outbox_scopes")
+                    .is_err()
+            );
+        }
+        let store = SqliteStore::open(&path, &cfg).unwrap();
+        let snapshot = store
+            .inspect_resume("company-default", "project-1")
+            .unwrap();
+        let action = snapshot
+            .unknown_actions
+            .iter()
+            .find(|a| a.event_or_command_id == "logic-bound")
+            .unwrap();
+        assert_eq!(action.project_id.as_deref(), Some("project-1"));
+        assert_eq!(action.target_id, None);
+        use crate::authorization::{Principal, PrincipalKind};
+        use crate::delivery_api::{ProjectResumeRead, TrackingRead};
+        let reader = crate::store::read_port::StoreTrackingRead::new(store);
+        let principal = Principal {
+            id: DomainId::new("member"),
+            kind: PrincipalKind::User,
+            claimed_roles: vec![],
+        };
+        let ProjectResumeRead::Visible(project) = reader
+            .project_resume("company-default", "project-1", &principal)
+            .unwrap()
+        else {
+            panic!("项目成员应可读")
+        };
+        assert!(
+            project
+                .unknown_actions
+                .iter()
+                .any(|action| action.event_or_command_id == "logic-bound")
+        );
+        assert!(matches!(
+            reader
+                .project_resume("company-default", "project-other", &principal)
+                .unwrap(),
+            ProjectResumeRead::NotFound
+        ));
+        drop(reader);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn budget_scope_never_claims_an_existing_outbox_or_a_foreign_work_package() {
+        let mut store = store();
+        seed_limits(&mut store, 1_000);
+        store.execute_batch_for_test("INSERT INTO issues (uid, company_id, project_id, kind, title) VALUES ('wp-1', 'company-default', 'project-other', 'General', 'work')").unwrap();
+        admit(&mut store, &request("foreign", 100), 1_000).unwrap();
+        let uow = store.transaction().unwrap();
+        uow.set_outbox_status(
+            "logic-foreign",
+            "executor-1",
+            EffectStatus::Unknown,
+            1,
+            0,
+            None,
+        )
+        .unwrap();
+        uow.put_outbox(&OutboxDelivery {
+            event_or_command_id: "logic-collision".into(),
+            destination_id: "executor-1".into(),
+            company_id: DomainId::new("company-default"),
+            queue_key: "wp-1".into(),
+            request_digest: "money_micros:100:CNY".into(),
+            status: EffectStatus::Unknown,
+            attempts: 1,
+            next_due_at_ms: 0,
+            result_ref: None,
+            created_at_ms: 1,
+        })
+        .unwrap();
+        uow.commit().unwrap();
+        store
+            .execute_batch_for_test("UPDATE issues SET project_id='project-1' WHERE uid='wp-1'")
+            .unwrap();
+        admit(&mut store, &request("collision", 100), 1_001).unwrap();
+        let snapshot = store
+            .inspect_resume("company-default", "project-1")
+            .unwrap();
+        assert_eq!(snapshot.unknown_actions.len(), 2);
+        assert!(
+            snapshot
+                .unknown_actions
+                .iter()
+                .all(|a| a.project_id.is_none())
+        );
+        let count: i64 = store
+            .read_connection()
+            .query_row("SELECT COUNT(*) FROM budget_outbox_scopes", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "旧动作和事后转项目不能补造归属");
+    }
+
+    #[test]
+    fn budget_scope_rolls_back_with_reservation_and_outbox() {
+        let mut store = store();
+        seed_limits(&mut store, 1_000);
+        store.execute_batch_for_test("INSERT INTO issues (uid, company_id, project_id, kind, title) VALUES ('wp-1', 'company-default', 'project-1', 'General', 'work')").unwrap();
+        {
+            let uow = store.transaction().unwrap();
+            admit_in(&uow, &request("rollback", 100), 1_000).unwrap();
+        }
+        for table in [
+            "reservations",
+            "ledger_entries",
+            "outbox_deliveries",
+            "budget_outbox_scopes",
+        ] {
+            let count: i64 = store
+                .read_connection()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table} 必须随事务回滚");
+        }
     }
 
     #[test]

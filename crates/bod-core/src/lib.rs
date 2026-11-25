@@ -5,6 +5,8 @@
 
 pub mod artifact;
 pub mod budget;
+pub mod compute_tier;
+pub mod coordination;
 pub mod execution;
 pub mod model;
 pub mod queue;
@@ -12,6 +14,8 @@ pub mod rules;
 
 pub use artifact::*;
 pub use budget::*;
+pub use compute_tier::*;
+pub use coordination::*;
 pub use execution::*;
 pub use model::*;
 pub use queue::*;
@@ -56,5 +60,14 @@ mod tests {
     fn version_initial_is_one() {
         assert_eq!(Version::INITIAL, Version(1));
         assert_eq!(Version::INITIAL.next(), Version(2));
+    }
+
+    #[test]
+    fn permission_read_round_trips_and_unknown_text_is_rejected() {
+        assert_eq!(Permission::Read.as_str(), "Read");
+        assert_eq!(Permission::parse("Read"), Some(Permission::Read));
+        assert_eq!(Permission::parse("Dispatch"), Some(Permission::Dispatch));
+        assert_eq!(Permission::parse("read"), None);
+        assert_eq!(Permission::parse("Viewer"), None);
     }
 }

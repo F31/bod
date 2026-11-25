@@ -418,6 +418,55 @@ const MIGRATION_TABLES: &[(&str, &[&str])] = &[
             "authorization_revocations",
         ],
     ),
+    // 021 由 p9 保留；草稿表取 022。补登记同样不是放宽检查，只是把新表纳入核对。
+    ("022_delivery_drafts.sql", &["delivery_drafts"]),
+    ("023_delivery_send_intents.sql", &["delivery_send_intents"]),
+    (
+        "024_delivery_corrections.sql",
+        &["delivery_corrections", "delivery_correction_downstreams"],
+    ),
+    (
+        "025_observation_delegations.sql",
+        &[
+            "observation_delegations",
+            "observation_delegation_revocations",
+            "observation_delegation_links",
+        ],
+    ),
+    // 026 是「意图 → 目标」的一对一绑定表（加列不幂等，只能另建表）。
+    (
+        "026_send_intent_binding.sql",
+        &["delivery_send_intent_bindings"],
+    ),
+    (
+        "027_dispatch_authorization.sql",
+        &[
+            "project_owners",
+            "project_channel_policies",
+            "dispatch_target_grants",
+            "dispatch_approvals",
+        ],
+    ),
+    // 028 是一次协调运行的记录（v1.3.4 §16）。
+    ("028_coordination_runs.sql", &["coordination_runs"]),
+    ("029_coordination_gaps.sql", &["coordination_gaps"]),
+    (
+        "030_organization_generations.sql",
+        &["organization_generations", "work_package_tiers"],
+    ),
+    // 031 是 P10 1.2 分发意图。授权三表在 027。
+    ("031_delivery_dispatches.sql", &["delivery_dispatches"]),
+    // 032 是 P11 2.1 部署纠正意图（T05 / MP-T6）。
+    (
+        "032_delivery_deploy_corrections.sql",
+        &["delivery_deploy_corrections"],
+    ),
+    (
+        "033_delivery_dispatch_reviews.sql",
+        &["delivery_dispatch_reviews"],
+    ),
+    ("034_budget_outbox_scope.sql", &["budget_outbox_scopes"]),
+    ("035_cleanup_outbox_scope.sql", &["cleanup_outbox_scopes"]),
 ];
 
 fn inspect_migration_tables<'a>(sql: &str, required: &'a [&str]) -> (Vec<&'a str>, Vec<String>) {

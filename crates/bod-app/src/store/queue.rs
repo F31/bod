@@ -232,6 +232,23 @@ impl<'a> UnitOfWork<'a> {
         Ok(())
     }
 
+    /// 为本事务新建的预算派发登记可验证归属；工作包未登记或不匹配时不猜测。
+    pub(crate) fn bind_new_budget_outbox(
+        &self,
+        delivery: &OutboxDelivery,
+        reservation_id: &str,
+        project_id: &str,
+        work_package_id: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO budget_outbox_scopes (event_or_command_id, destination_id, company_id, project_id, work_package_id, reservation_id)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE EXISTS (SELECT 1 FROM issues WHERE uid = ?5 AND company_id = ?3 AND project_id = ?4)",
+            params![delivery.event_or_command_id, delivery.destination_id, delivery.company_id.as_str(), project_id, work_package_id, reservation_id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_outbox(
         &self,
         event_or_command_id: &str,

@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use super::SqliteStore;
 use super::facts::{StageFactsError, StageFactsPort};
 use crate::authorization::{Principal, StageFacts};
-use crate::delivery_api::TrackingRead;
+use crate::delivery_api::{ProjectResumeRead, TrackingRead};
 use crate::delivery_tracking::TrackingView;
 
 /// 只读端口的库侧实现。持有 store 的所有权，靠 `Mutex` 提供 `Sync`。
@@ -47,6 +47,71 @@ impl StoreTrackingRead {
 }
 
 impl TrackingRead for StoreTrackingRead {
+    fn project_resume(
+        &self,
+        company_id: &str,
+        project_id: &str,
+        principal: &Principal,
+    ) -> Result<ProjectResumeRead, StageFactsError> {
+        use crate::authorization::{
+            ContainerRead, RecordAccess, ScopedRecord, StageAction, StageTarget,
+        };
+        use crate::domain::{DomainId, Scope};
+
+        self.with_store(|store| {
+            let transaction = store
+                .read_connection()
+                .unchecked_transaction()
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "resume",
+                    detail: err.to_string(),
+                })?;
+            let facts = StageFactsPort::new(&transaction).assemble(company_id, &principal.id)?;
+            if facts.revoked_at_revision.is_some() {
+                return Ok(ProjectResumeRead::Revoked);
+            }
+            let scope = Scope {
+                company_id: DomainId::new(company_id),
+                project_id: Some(DomainId::new(project_id)),
+                issue_id: None,
+            };
+            let record = ScopedRecord::new(project_id, scope.clone());
+            // 项目接续含内部工作包；客户主体即便绑定目标也不能读取整个项目。
+            if crate::authorization::read_container(&facts, principal, &record)
+                != ContainerRead::Whole
+            {
+                return Ok(ProjectResumeRead::NotFound);
+            }
+            let access = crate::authorization::access_record(
+                &facts,
+                principal,
+                &record,
+                StageAction::Submit,
+                &StageTarget::new(scope, 1),
+                "",
+            );
+            if !matches!(access, RecordAccess::Allowed(ref decision) if decision.is_allowed()) {
+                return Ok(ProjectResumeRead::NotFound);
+            }
+            let mut snapshot = store
+                .inspect_resume(company_id, project_id)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "resume",
+                    detail: err.to_string(),
+                })?;
+            snapshot
+                .unknown_actions
+                .retain(|action| action.project_id.as_deref() == Some(project_id));
+            transaction
+                .commit()
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "resume",
+                    detail: err.to_string(),
+                })?;
+            Ok(ProjectResumeRead::Visible(snapshot))
+        })
+    }
+
     fn stage_facts(
         &self,
         company_id: &str,

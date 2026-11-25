@@ -25,6 +25,7 @@ fn observe_command(key: &str, target: TargetRef, at: &str) -> RecordObservationC
         company_id: "company-default".to_string(),
         tracking_id: "dt-1".to_string(),
         target,
+        delegation_id: None,
         kind: ObservationKind::Deployment,
         // 主路径用人工观察：连接器观察必须先登记来源修订，那条路径单独一条用例覆盖。
         source_kind: "manual",
@@ -481,4 +482,41 @@ fn a_late_arriving_older_rollback_does_not_flip_the_conclusion() {
         2,
         "两条事实都留下，一条都没被丢掉"
     );
+}
+
+/// 3.5：观察写入与既有 Company 写操作共用同一个事务边界。
+///
+/// 之前只有各自的 `UnitOfWork` 用例，没人证明「同一次 Company 写事务里先记观察、
+/// 后一步失败」会把观察一并回滚。若两段各自提交，就会留下没有业务动作支撑的孤立观察。
+#[test]
+fn observation_rolls_back_with_the_company_write_that_failed_after_it() {
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
+    seed_tracking_with_target(&mut store);
+
+    let result = (|| -> Result<(), StoreError> {
+        let uow = UnitOfWork::begin(&mut store.conn).expect("开启事务");
+        uow.record_delivery_observation(
+            &observe_command(
+                "k-cross-domain",
+                observe_target("acme", "prod", Some("web")),
+                "2026-11-21T10:00:00Z",
+            ),
+            2_000,
+        )?;
+        // 同一 Company 事务里的既有写操作：重复主键必然失败。
+        uow.insert_delivery_tracking(&delivery_tracking("company-default", "dt-1"))?;
+        uow.commit()
+    })();
+
+    assert!(result.is_err(), "后一步重复写入必须让整段失败");
+    assert_eq!(observation_count(&store), 0, "观察不得在回滚后留下半截事实");
+    for table in ["audit_events", "delivery_command_receipts"] {
+        let remaining = store
+            .read_connection()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("应能计数");
+        assert_eq!(remaining, 0, "{table} 应与观察同事务回滚");
+    }
 }

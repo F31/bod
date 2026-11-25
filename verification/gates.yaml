@@ -210,10 +210,11 @@
 - id: I-72
   kind: invariant
   requirement: 两条交付入口（外部导入与内部研发）共同使用覆盖投影，同一组有效证据必须得出同一结论
-  module: bod-app::coverage_receipt
-  status: planned
-  evidence: cargo test -p bod-app coverage_receipt
-  note: "V2.9.8 §11 原文：『两条入口共同使用覆盖投影，同一组有效证据应得出同一结论』。现状：`judge_coverage` 是纯函数、结论可复用，但「外部导入」入口尚未实现，因此目前只能保证单入口内部一致；本条**不填 tests**——计划路径不得当证据。待 `p8-delivery-tracking` 首切片接入后补跨入口同结论用例。另注：G-51 的 note 引用了不存在的 I-77（既有悬空引用，未在本条顺手编造内容）"
+  module: bod-app::delivery_coverage
+  tests: bod-app::delivery_coverage::tests::i_72_both_entries_reach_the_same_verdict_and_level
+  status: implemented
+  evidence: cargo test -p bod-app delivery_coverage
+  note: "V2.9.8 §11 原文：『两条入口共同使用覆盖投影，同一组有效证据应得出同一结论』。2026-11-23 由 P8 4.1/4.2 落地：两条入口的原始事实先归一到 `CoverageEvidence`，入口特异性字段（内部锚点/工作包关联/来源类别）不进 `CoverageInput`；判定仍只有 `judge_coverage` 一处。用例还分别钉住「没有内部运行不降级」与「有内部锚点不升级」人工安装的证据等级。另注：G-51 的 note 引用了不存在的 I-77（既有悬空引用，未在本条顺手编造内容）"
 - id: G-1
   kind: gate
   requirement: 依赖方向与分层（bod-core 不依赖存储/网络/UI；bod-app 不反向依赖 CLI/桌面）

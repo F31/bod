@@ -115,7 +115,97 @@ impl<'a> UnitOfWork<'a> {
         event: &crate::audit_log::AuditEvent,
         recorded_at_ms: i64,
     ) -> Result<i64, StoreError> {
+        insert_audit_event(self.conn, event, recorded_at_ms)
+    }
+}
+
+/// 审计行的唯一 INSERT。
+///
+/// 两道闸门都在这里：`validate()` 拦「字段为空 / 决策与原因不一致 / 文本里带凭据」，
+/// 库层 CHECK 只兜决策与原因那一半，拦不住凭据形态——所以不能因为库里有约束就跳过校验。
+///
+/// 为什么是自由函数而不是 `UnitOfWork` 上的方法：`SqliteStore` 已有同名方法，
+/// 再在 `UnitOfWork` 上加一个同名的，会让 `self.append_audit_event(..)` 在两个候选之间
+/// 产生歧义（`delivery.rs` 里十几处调用会一起报 E0034）。共用一个自由函数就够了——
+/// 两种持有者都能把 `&Connection` 拿出来。
+pub(super) fn insert_audit_event(
+    conn: &Connection,
+    event: &crate::audit_log::AuditEvent,
+    recorded_at_ms: i64,
+) -> Result<i64, StoreError> {
+    event.validate().map_err(StoreError::Audit)?;
+    conn.execute(
+        "INSERT INTO audit_events (
+            company_id, correlation_id, actor_id, action,
+            scope_company, scope_project, scope_issue,
+            basis, decision, reason, decided_at, recorded_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            event.company_id,
+            event.correlation_id,
+            event.actor.as_str(),
+            event.action.as_str(),
+            event.scope.company_id.as_str(),
+            event.scope.project_id.as_ref().map(DomainId::as_str),
+            event.scope.issue_id.as_ref().map(DomainId::as_str),
+            event.basis,
+            event.decision.as_str(),
+            event.reason,
+            event.decided_at,
+            recorded_at_ms,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+impl SqliteStore {
+    /// 在**业务事务之外**补写一条拒绝审计（P8 3.5）。
+    ///
+    /// 为什么不能用 `UnitOfWork`：拒绝意味着业务事务要回滚，同事务里的审计行会被
+    /// 一起带走——那正是「拒绝无痕」的成因。这里自己开一段短事务，与业务写入互不
+    /// 相干：业务行回滚归零，审计行留下。
+    ///
+    /// 为什么不需要「另一个连接」：`&self` 拿到的是同一条连接，但此时业务事务已经
+    /// 结束（`UnitOfWork` 持有 `&mut Connection`，它活着的时候编译器不允许这里拿
+    /// `&self`）。所以「事务之外」不是靠自觉，而是被借用检查器强制的。
+    ///
+    /// 只接受 `denied`：业务写入的 `allowed` 审计必须与业务行同事务，事后补一条
+    /// 放行等于给一个可能没发生的事实作证（见 `AuditRejection::ExpectsDenial`）。
+    pub fn record_write_rejection(
+        &self,
+        event: &crate::audit_log::AuditEvent,
+        recorded_at_ms: i64,
+    ) -> Result<i64, StoreError> {
+        if event.decision != AuditDecision::Denied {
+            return Err(StoreError::Audit(
+                crate::audit_log::AuditRejection::ExpectsDenial,
+            ));
+        }
+        // 先校验再开事务：校验失败不该在连接上留下任何状态。
         event.validate().map_err(StoreError::Audit)?;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let outcome = self.insert_audit_row(event, recorded_at_ms);
+        match outcome {
+            Ok(sequence) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(sequence)
+            }
+            Err(err) => {
+                // 回滚失败不该盖掉真正的错误：写不进去的原因才是要报的那条。
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    /// `record_write_rejection` 的插入段。与 `UnitOfWork::append_audit_event` 共用
+    /// 同一份列清单与参数顺序——两处各写一份，列序漂移时只会得到一条「写进去了但
+    /// 字段错位」的审计，比报错难查得多。
+    fn insert_audit_row(
+        &self,
+        event: &crate::audit_log::AuditEvent,
+        recorded_at_ms: i64,
+    ) -> Result<i64, StoreError> {
         self.conn.execute(
             "INSERT INTO audit_events (
                 company_id, correlation_id, actor_id, action,

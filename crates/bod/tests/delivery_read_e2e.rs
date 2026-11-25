@@ -246,6 +246,40 @@ fn mounted_host_serves_the_view_and_ignores_self_reported_subject() {
 }
 
 #[test]
+fn project_resume_rechecks_membership_and_hides_unbound_unknown_actions() {
+    let dir = temp_dir("project-resume");
+    let db = dir.join("bod.db");
+    seed_database(&db);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("INSERT INTO project_members (company_id, project_id, principal_id, kind, revision, active, updated_at_ms) VALUES ('company-default', 'project-1', ?1, 'user', 1, 1, 1)", [HOST_PRINCIPAL]).unwrap();
+    conn.execute_batch("INSERT INTO outbox_deliveries (event_or_command_id, destination_id, company_id, queue_key, request_digest, status, attempts, next_due_at_ms, created_at_ms) VALUES ('secret-unbound', 'secret-destination', 'company-default', 'q', 'd', 'unknown', 1, 0, 1)").unwrap();
+    let host = start_host("resume-host", Some(&db));
+    let address = address_of(&host);
+    let key = session_key(&host, &address);
+    let get = |project: &str| {
+        raw_request(
+            &address,
+            &format!(
+                "GET /api/v1/projects/{project}/resume HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nX-Bod-Actor: somebody-else\r\nConnection: close\r\n\r\n"
+            ),
+        )
+    };
+    let response = get("project-1");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        !response.contains("secret-unbound") && !response.contains("secret-destination"),
+        "{response}"
+    );
+    assert!(get("project-2").starts_with("HTTP/1.1 404"));
+    conn.execute("UPDATE project_members SET active = 0 WHERE company_id = 'company-default' AND project_id = 'project-1' AND principal_id = ?1", [HOST_PRINCIPAL]).unwrap();
+    let response = get("project-1");
+    assert!(
+        response.starts_with("HTTP/1.1 404"),
+        "成员资格撤销必须立即生效：{response}"
+    );
+}
+
+#[test]
 fn unmounted_product_api_still_denies_every_request() {
     // 没有 --db，且把默认库指到一个空目录：没有任何可挂载的库。
     let empty_home = temp_dir("unmounted-home");

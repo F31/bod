@@ -276,6 +276,12 @@ pub struct CoverageInput {
     pub switch: SwitchState,
     /// 人群是否已知。未知人群不能给覆盖结论。
     pub population_known: bool,
+    /// 验收条件是否已提供。
+    ///
+    /// 覆盖问的是「这一版**是否满足**该客户或环境的确认目标」。目标本身没写下来时，
+    /// 这个问题不可答——不是「证据不足」，是「不知道要满足什么」。判定必须停在
+    /// 待核实，而不是拿部署成功替代「满足验收条件」。
+    pub acceptance_known: bool,
     pub installation: Option<InstallationReceipt>,
 }
 
@@ -320,6 +326,14 @@ impl CoverageVerdict {
 /// 顺序是刻意的：先排除"根本判断不了"（缺制品、人群未知、开关未同步、验证没通过），
 /// 再看部署事实，最后才认离线安装回执。
 pub fn judge_coverage(input: &CoverageInput) -> CoverageVerdict {
+    // 验收条件排在第一位：没有确认目标时，「满足没满足」无从谈起。
+    // 放到后面会让「部署观察到了、开关也同步了」先成立，然后被误读成已覆盖——
+    // 那正是本列注释一直声称（空串必然待核实）却没人执行的那条。
+    if !input.acceptance_known {
+        return CoverageVerdict::PendingVerification {
+            reason: "验收条件未提供：没有确认目标就无法判定是否满足".to_string(),
+        };
+    }
     if !input.tuple.is_complete() {
         return CoverageVerdict::PendingVerification {
             reason: "缺少制品对应关系".to_string(),
@@ -949,6 +963,7 @@ mod tests {
             verification: VerificationConclusion::Passed,
             switch: SwitchState::Synced,
             population_known: true,
+            acceptance_known: true,
             installation: None,
         }
     }
@@ -1038,6 +1053,32 @@ mod tests {
         assert!(c.1.contains("not-synced"));
     }
 
+    /// 验收条件未提供：即便部署、开关、人群、验证样样成立，也不能判 covered。
+    ///
+    /// `delivery_targets.acceptance` 的列注释一直声称「空串表示尚未提供，覆盖结论必然
+    /// 停在待核实」，但判定输入里从来没有这个字段——注释在承诺一件没人执行的事。
+    /// 覆盖问的是「这一版是否**满足**该客户或环境的确认目标」；目标没写下来时，
+    /// 拿「部署成功」代替「满足验收」就是把观察到的事实当成结论。
+    #[test]
+    fn a_target_without_acceptance_criteria_is_never_covered() {
+        let mut input = covered_input("group-a");
+        assert_eq!(
+            judge_coverage(&input),
+            CoverageVerdict::Covered {
+                source: CoverageSource::ObservedDeployment
+            },
+            "对照组：有验收条件时应能得出结论"
+        );
+
+        input.acceptance_known = false;
+        match judge_coverage(&input) {
+            CoverageVerdict::PendingVerification { reason } => {
+                assert!(reason.contains("验收条件"), "{reason}");
+            }
+            other => panic!("未提供验收条件不得给覆盖结论，实际 {other:?}"),
+        }
+    }
+
     /// 4.2：人群未知、开关未同步、验证未通过、缺制品关系都只能待核实。
     #[test]
     fn unsynced_switch_and_unknown_population_stay_pending() {
@@ -1094,6 +1135,7 @@ mod tests {
                 verification,
                 switch,
                 population_known,
+                acceptance_known,
                 installation,
             } = input;
             let _ = (
@@ -1101,6 +1143,7 @@ mod tests {
                 verification,
                 switch,
                 population_known,
+                acceptance_known,
                 installation,
             );
             1 + tuple.unit_id.len()

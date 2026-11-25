@@ -23,11 +23,13 @@
         "type": "object"
       },
       "CoverageVerdictCode": {
-        "description": "覆盖结论。取值与 `coverage_receipt::CoverageVerdict` 一一对应——\n这里只做线上表示，不做第二套判定。\n\n三个取值的含义：`covered` 部署已观察 + 验证通过 + 开关就绪；\n`pending-verification` 已提供但缺部署观察或验证结论；\n`pending-install` 缺安装回执（离线安装、人群未知）。\n\n变体上不写注释：`schemars` 会把「带注释的变体」编译成 `oneOf` + `const`，\n客户端生成器便得到 union 而不是 enum。说明统一写在类型注释里，\nschema 保持为朴素字符串枚举（ADR-0004 的撤销条件因此仍然不成立）。",
+        "description": "覆盖结论。取值与 `coverage_receipt::CoverageVerdict` 一一对应——\n这里只做线上表示，不做第二套判定。\n\n三个取值的含义：`covered` 部署已观察 + 验证通过 + 开关就绪；\n`pending-verification` 已提供但缺部署观察或验证结论；\n`pending-install` 缺安装回执（离线安装、人群未知）。\n\n另两值 `stale` / `unknown` 不是新的覆盖判定，而是**对外新鲜度**：\n委任到期、预算耗尽或观测中断时，上次成立的结论只能算陈旧；主体被撤权时连\n「是谁的结论」都不可信，算未知。两者都不携带旧结论的 `evidence_revision`，\n防止客户端拿它当当前依据。\n\n变体上不写注释：`schemars` 会把「带注释的变体」编译成 `oneOf` + `const`，\n客户端生成器便得到 union 而不是 enum。说明统一写在类型注释里，\nschema 保持为朴素字符串枚举（ADR-0004 的撤销条件因此仍然不成立）。",
         "enum": [
           "covered",
           "pending-verification",
-          "pending-install"
+          "pending-install",
+          "stale",
+          "unknown"
         ],
         "type": "string"
       },
@@ -613,6 +615,146 @@
           "manual-evidence"
         ],
         "type": "string"
+      },
+      "ResumeGap": {
+        "properties": {
+          "rule_revision": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "subject_id": {
+            "type": "string"
+          },
+          "trigger_source": {
+            "type": "string"
+          },
+          "window_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject_id",
+          "state",
+          "rule_revision",
+          "trigger_source",
+          "window_key"
+        ],
+        "type": "object"
+      },
+      "ResumePackage": {
+        "properties": {
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "issue_uid": {
+            "type": "string"
+          },
+          "owner_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "type": "string"
+          },
+          "revision_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "issue_uid",
+          "generation",
+          "phase"
+        ],
+        "type": "object"
+      },
+      "ResumeSnapshot": {
+        "description": "一个项目在接续时能从持久记录恢复的事实。",
+        "properties": {
+          "company_id": {
+            "type": "string"
+          },
+          "generation": {
+            "description": "没有组级行就是初始代次 1。",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open_gaps": {
+            "items": {
+              "$ref": "#/components/schemas/ResumeGap"
+            },
+            "type": "array"
+          },
+          "packages": {
+            "items": {
+              "$ref": "#/components/schemas/ResumePackage"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "unknown_actions": {
+            "description": "Company inspection includes unbound actions; the authorized project endpoint\nincludes only actions whose durable binding proves this project.",
+            "items": {
+              "$ref": "#/components/schemas/ResumeUnknownAction"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "company_id",
+          "project_id",
+          "generation",
+          "packages",
+          "open_gaps",
+          "unknown_actions"
+        ],
+        "title": "ResumeSnapshot",
+        "type": "object"
+      },
+      "ResumeUnknownAction": {
+        "properties": {
+          "attempts": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "destination_id": {
+            "type": "string"
+          },
+          "event_or_command_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "description": "Present only when the durable send binding agrees with the outbox and tracking item.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "event_or_command_id",
+          "destination_id",
+          "attempts"
+        ],
+        "type": "object"
       },
       "ShutdownResponse": {
         "description": "`POST /_bod/shutdown` 的响应。\n\n`stopping: true` 只表示「授权停止已置位」，不表示进程已经退出——\n退出发生在 `run` 的下一轮循环。客户端要确认退出，应看描述文件是否消失。",
@@ -1443,6 +1585,69 @@
         "summary": "提交草稿发送意图（渠道结果另查）",
         "x-bod-auth": "bearer",
         "x-bod-status": "planned"
+      }
+    },
+    "/api/v1/projects/{id}/resume": {
+      "get": {
+        "description": "只允许当前项目内部成员；客户绑定主体、未归属动作及其他项目动作不返回。授权与事实在同一只读快照中读取；撤权即时拒绝。",
+        "operationId": "get_api_v1_projects_id_resume",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResumeSnapshot"
+                }
+              }
+            },
+            "description": "项目接续视图，不包含未归属或其他项目的未知动作"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "按当前授权读取项目接续视图",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
       }
     }
   }

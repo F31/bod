@@ -262,6 +262,9 @@ pub struct RecordObservationCommand {
     pub tracking_id: String,
     /// 事实发生在哪个目标上。**不建目标**：见模块注释第 4 条。
     pub target: TargetRef,
+    /// 持续观察所依据的委任。`None` 是一次性补证；`Some` 时写入前必须过委任闸门。
+    /// 它进载荷指纹（同一把键换委任是不同命令），不进观察 ID（不是「发生了什么」）。
+    pub delegation_id: Option<String>,
     pub kind: ObservationKind,
     /// 已校验过的稳定取值：`connector` / `manual` / `internal`。
     pub source_kind: &'static str,
@@ -383,6 +386,7 @@ impl RecordObservationCommand {
         vec![
             ("tracking_id", self.tracking_id.clone()),
             ("target", self.target_identity_key()),
+            ("delegation", self.delegation_id.clone().unwrap_or_default()),
             ("kind", self.kind.as_str().to_string()),
             ("source_kind", self.source_kind.to_string()),
             ("source_ref", self.source_ref.clone()),
@@ -450,6 +454,13 @@ pub struct RecordObservationOutcome {
     /// 恒为 `false`。放在结果里而不是省略：调用方要能看见「这条补证还不算授权」。
     pub authorized: bool,
     pub version: u64,
+    /// 回滚观察触发的自动更正（P8 6.2）。
+    ///
+    /// `Some` 表示这条回滚让某个「可能已外发」的答复失效，系统已追加一条 withdraw 更正；
+    /// `None` 表示没有这样的答复（还没出站，或压根没起草过），因此没有更正可追加。
+    /// 用 `skip_serializing_if` 保持既有回执体形状不变：空字段不该让老结果体看起来变了。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_id: Option<String>,
 }
 
 impl RecordObservationOutcome {
@@ -482,6 +493,7 @@ mod tests {
             company_id: "company-default".to_string(),
             tracking_id: "dt-1".to_string(),
             target: target("acme", "prod", Some("web")),
+            delegation_id: None,
             kind: ObservationKind::Deployment,
             source_kind: "connector",
             source_ref: "acme/web#318".to_string(),

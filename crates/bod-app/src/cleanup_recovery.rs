@@ -762,8 +762,11 @@ pub fn request_cleanup(
             }
             CleanupTargetKind::Run | CleanupTargetKind::Artifact => {}
         }
-        uow.put_cleanup_request(&request)?;
+        let inserted = uow.put_cleanup_request(&request)?;
         let prepared = effect_recovery::prepare_in(&uow, &delivery)?;
+        if inserted && prepared.created {
+            uow.bind_new_cleanup_outbox(&scope.company_id, request_id)?;
+        }
         uow.commit()?;
         prepared
     };
@@ -1613,6 +1616,230 @@ mod tests {
             1,
             "重复完成不产生第二个副作用"
         );
+    }
+
+    #[test]
+    fn cleanup_scope_binding_survives_restart_for_each_verified_target_kind() {
+        for kind in [
+            CleanupTargetKind::Project,
+            CleanupTargetKind::Issue,
+            CleanupTargetKind::Artifact,
+            CleanupTargetKind::Run,
+        ] {
+            let mut fx = Fixture::new();
+            fx.with_issue();
+            fx.artifact("artifact-1");
+            fx.run_row("run-1");
+            let target = match kind {
+                CleanupTargetKind::Project => PROJECT,
+                CleanupTargetKind::Issue => "issue-1",
+                CleanupTargetKind::Artifact => "artifact-1",
+                CleanupTargetKind::Run => "run-1",
+            };
+            let scope = CleanupScope::new(COMPANY, kind, target);
+            let first = request_cleanup(
+                &mut fx.store,
+                &scope,
+                "user-1",
+                &dispose_only(),
+                "cleanup-bound",
+                NOW,
+            )
+            .unwrap();
+            assert!(first.effect.unwrap().created);
+            assert!(
+                !request_cleanup(
+                    &mut fx.store,
+                    &scope,
+                    "user-1",
+                    &dispose_only(),
+                    "different-request",
+                    NOW + 1
+                )
+                .unwrap()
+                .created
+            );
+            let uow = fx.store.transaction().unwrap();
+            uow.set_outbox_status(
+                "cleanup-bound",
+                CLEANUP_DESTINATION,
+                EffectStatus::Unknown,
+                1,
+                0,
+                None,
+            )
+            .unwrap();
+            uow.commit().unwrap();
+            assert!(
+                fx.store
+                    .execute_batch_for_test(
+                        "UPDATE cleanup_outbox_scopes SET project_id='project-other'"
+                    )
+                    .is_err()
+            );
+            assert!(
+                fx.store
+                    .execute_batch_for_test("DELETE FROM cleanup_outbox_scopes")
+                    .is_err()
+            );
+            let path = fx._root.join("bod.sqlite");
+            drop(fx);
+            let store = SqliteStore::open(&path, &BodConfig::default()).unwrap();
+            let snapshot = store.inspect_resume(COMPANY, PROJECT).unwrap();
+            let row = snapshot
+                .unknown_actions
+                .iter()
+                .find(|row| row.event_or_command_id == "cleanup-bound")
+                .unwrap();
+            assert_eq!(row.project_id.as_deref(), Some(PROJECT), "{kind:?}");
+            assert_eq!(row.target_id, None);
+            let count: i64 = store
+                .read_connection()
+                .query_row("SELECT COUNT(*) FROM cleanup_outbox_scopes", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 1);
+            if matches!(kind, CleanupTargetKind::Issue | CleanupTargetKind::Run) {
+                store
+                    .execute_batch_for_test(
+                        "UPDATE issues SET project_id = 'project-other' WHERE uid = 'issue-1'",
+                    )
+                    .unwrap();
+                let changed = store.inspect_resume(COMPANY, PROJECT).unwrap();
+                let row = changed
+                    .unknown_actions
+                    .iter()
+                    .find(|row| row.event_or_command_id == "cleanup-bound")
+                    .unwrap();
+                assert_eq!(
+                    row.project_id, None,
+                    "项目事实变化后不得沿用旧绑定：{kind:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cleanup_scope_does_not_claim_existing_or_unresolvable_actions() {
+        let mut fx = Fixture::new();
+        fx.with_issue();
+        let missing = CleanupScope::new(COMPANY, CleanupTargetKind::Run, "missing-run");
+        request_cleanup(
+            &mut fx.store,
+            &missing,
+            "user-1",
+            &dispose_only(),
+            "missing-request",
+            NOW,
+        )
+        .unwrap();
+        let foreign = CleanupScope::new("other-company", CleanupTargetKind::Issue, "issue-1");
+        request_cleanup(
+            &mut fx.store,
+            &foreign,
+            "user-1",
+            &dispose_only(),
+            "foreign-request",
+            NOW,
+        )
+        .unwrap();
+        let delivery = cleanup_delivery(&scope(), "existing-request", NOW);
+        {
+            let uow = fx.store.transaction().unwrap();
+            uow.put_outbox(&delivery).unwrap();
+            uow.commit().unwrap();
+        }
+        request_cleanup(
+            &mut fx.store,
+            &scope(),
+            "user-1",
+            &dispose_only(),
+            "existing-request",
+            NOW,
+        )
+        .unwrap();
+        let count: i64 = fx
+            .store
+            .read_connection()
+            .query_row("SELECT COUNT(*) FROM cleanup_outbox_scopes", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "缺目标和已存在的出站动作均不追认归属");
+        let uow = fx.store.transaction().unwrap();
+        uow.set_outbox_status(
+            "missing-request",
+            CLEANUP_DESTINATION,
+            EffectStatus::Unknown,
+            1,
+            0,
+            None,
+        )
+        .unwrap();
+        uow.set_outbox_status(
+            "existing-request",
+            CLEANUP_DESTINATION,
+            EffectStatus::Unknown,
+            1,
+            0,
+            None,
+        )
+        .unwrap();
+        uow.commit().unwrap();
+        let snapshot = fx.store.inspect_resume(COMPANY, PROJECT).unwrap();
+        assert_eq!(snapshot.unknown_actions.len(), 2);
+        assert!(
+            snapshot
+                .unknown_actions
+                .iter()
+                .all(|row| row.project_id.is_none())
+        );
+    }
+
+    #[test]
+    fn cleanup_scope_rolls_back_with_request_and_outbox() {
+        let mut fx = Fixture::new();
+        fx.with_issue();
+        let request = CleanupRequest {
+            request_id: "rollback-cleanup".into(),
+            company_id: DomainId::new(COMPANY),
+            target_kind: CleanupTargetKind::Issue,
+            target_id: "issue-1".into(),
+            state: CleanupState::Requested,
+            blockers: vec![],
+            requested_by: "user-1".into(),
+            created_at_ms: NOW,
+            updated_at_ms: NOW,
+        };
+        let delivery = cleanup_delivery(
+            &CleanupScope::new(COMPANY, CleanupTargetKind::Issue, "issue-1"),
+            &request.request_id,
+            NOW,
+        );
+        {
+            let uow = fx.store.transaction().unwrap();
+            uow.put_cleanup_request(&request).unwrap();
+            assert!(
+                effect_recovery::prepare_in(&uow, &delivery)
+                    .unwrap()
+                    .created
+            );
+            uow.bind_new_cleanup_outbox(COMPANY, &request.request_id)
+                .unwrap();
+        }
+        for table in [
+            "cleanup_requests",
+            "outbox_deliveries",
+            "cleanup_outbox_scopes",
+        ] {
+            let count: i64 = fx
+                .store
+                .read_connection()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table} 必须回滚");
+        }
     }
 
     #[test]
