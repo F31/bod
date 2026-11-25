@@ -1,34 +1,37 @@
 # AGENTS.md — bod 仓库协作边界
 
 > 本文件是给 Coding Agent 的硬边界声明。P0 已归档（2026-11-19），P1 已归档（2026-11-20），
-> 现行能力规格在 `openspec/specs/`（13 个 capability）；历史约定分别见
+> P8 / P9 / P10 / P11 已归档（2026-11-25）；现行能力规格在 `openspec/specs/`（18 个 capability）；历史约定分别见
 > `openspec/changes/archive/2026-11-19-p0-minimal-trusted-core/tasks.md` 与
 > `openspec/changes/archive/2026-11-20-p1-single-executor-delivery/tasks.md`；
 > 后续切片由 `openspec/changes/` 下对应 Change 驱动。修改本声明需同步现行规格。
 
-## 现行规格版本（2026-11-22 起）
+## 现行规格版本（2026-11-25 起）
 
-**产品与架构规格以 v1.0 为准**：`docs/智能体协作与可验证交付规范-v1.0.md`、
-`docs/bod智能体协作与可验证交付技术架构规格-v1.0.md`。V2.9.9 是承接基线，不是替代关系——
-v1.0 技术规格 §8 明确要求**复用** `authorization::access_record` 与
-`coverage_receipt::judge_coverage`，所以不存在「为 v1.0 重写判定层」这回事。
+**产品与架构规格以 v1.5.1 为准**：`docs/智能体协作与可验证交付规范-v1.5.1.md`、
+`docs/bod智能体协作与可验证交付技术架构规格-v1.5.1.md`。V2.9.9 是承接基线；
+v1.0–v1.3.4 是演进记录。技术规格仍要求**复用** `authorization::access_record` 与
+`coverage_receipt::judge_coverage`。架构图中的 Tokio/Axum/Vue 是拟实施，
+ADR-0001/0002 未撤销前不得引入。
 
-切片对应关系（v1.0 技术规格 §9）：
+切片对应关系（v1.5.1 架构 §9）：
 
 | 切片 | 载体 | 状态 |
 |---|---|---|
-| 1 交付基线 | `openspec/changes/p8-delivery-tracking` | 未完成（6 条交付路由仅 `GET /{id}` 为 served） |
-| 2 在线协作 | `openspec/changes/p9-adaptive-collaboration` | 已立变更，任务全未开始 |
-| 3 离线核验 | 未立变更（V05 无实现） | 计划 |
-| 4 离线校准 | 未立变更（`feedback_knowledge` 仅测试） | 计划 |
+| 1 交付基线 | `openspec/changes/archive/2026-11-25-p8-delivery-tracking` | **已归档（2026-11-25，70 / 70 全勾）**：`delivery-tracking` 9 条 + `delivery-draft` 8 条需求、32 个场景进 `openspec/specs/`；三条做不出的要求收窄进 Non-Goals（`adr/0010`：写命令判成员资格 / 第三方只读凭据 / 更正投递失败）；写端点按 ADR-0009-B 保持 planned；归档前置四问见 design D8，支持矩阵 §16 记 0 Supported |
+| 2 在线协作 | `openspec/changes/archive/2026-11-25-p9-adaptive-collaboration` | **已归档（2026-11-25，48 / 53 勾、5 项未勾均经 D27 定性不阻塞）**：缺口五态 + 组织代次 + 协调运行六项记录 + 计算档位；3 处做不到的 MUST 归档前收窄进 Non-Goals（D25 ①③④⑦）；8 条需求进 `openspec/specs/adaptive-collaboration/`；归档前置四问见 design D28，支持矩阵 §15 记 0 Supported（观察器与执行者入口未接） |
+| MP 分发 | `openspec/changes/archive/2026-11-25-p10-multi-project-delivery` | **已归档（2026-11-25，15 / 15 全勾）**：031 / 027 / 033 + `dispatch` + `dispatch-check` + `versions` + 拒绝留痕；4 条需求进 `openspec/specs/delivery-dispatch/`；归档前置四问见 `design.md` D14，支持矩阵 §13 记 0 Supported（无渠道适配器） |
+| 长程接续 | `openspec/changes/archive/2026-11-25-p11-recoverable-delivery` | **已归档（2026-11-25，10 / 10 全勾）**：`resume_inspect` + `coordination resume`；031→032 部署纠正（五项绑定 + 五触发器 + `bod tracking deploy-correct`，unknown 判据查 outbox 见 D8）；MP-T6 五分支三条真用例、两条如实记不可达（D9）；3 条需求进 `openspec/specs/recoverable-delivery/`；归档前置四问见 design D10，支持矩阵 §14 记 0 Supported |
+| 3 离线核验 | 未立（V05 无实现；`evidence_publication` 不是它） | 计划 |
+| 4 离线校准 | 未立（`feedback_knowledge` 仅测试） | 计划 |
 
-**规格库存的口径要点**：`openspec/specs/` 只含已归档的 P0+P1（13 capability / 78 需求）；
-P2–P8 的需求还在各自未归档 change 的 `specs/` delta 里。因此「条款 → 实现」的映射
+**规格库存的口径要点**：`openspec/specs/` 只含已归档的切片（P0 + P1 + P8 + P9 + P10 + P11，18 capability / 110 需求 / 152 场景）；
+P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「条款 → 实现」的映射
 必须同时查 `specs/` 与 `changes/*/specs/`，只看 `specs/` 会得出「大部分能力都不存在」的错误结论。
 
 ## 当前切片
 
-- **阶段**：P0 最小可信核心，D0—D7 全部完成并**已归档**（任务 1.1—1.4、2.1—2.7、3.1—3.5、4.1—4.6、5.1—5.6、6.1—6.6、7.1—7.6、8.1—8.4；44/44 勾选，`openspec archive` 于 2026-11-19 将 9 份 spec delta 的 57 条需求、66 个场景同步进 `openspec/specs/`）。P1 单执行者交付全部完成并**已归档**（1.x—5.x 全部勾选，`openspec archive` 于 2026-11-20 将 4 份 delta 的 21 条需求、21 个场景同步进 `openspec/specs/`；现行合计 13 个 capability / 78 条需求 / 87 个场景）。
+- **阶段**：P0 最小可信核心，D0—D7 全部完成并**已归档**（任务 1.1—1.4、2.1—2.7、3.1—3.5、4.1—4.6、5.1—5.6、6.1—6.6、7.1—7.6、8.1—8.4；44/44 勾选，`openspec archive` 于 2026-11-19 将 9 份 spec delta 的 57 条需求、66 个场景同步进 `openspec/specs/`）。P1 单执行者交付全部完成并**已归档**（1.x—5.x 全部勾选，`openspec archive` 于 2026-11-20 将 4 份 delta 的 21 条需求、21 个场景同步进 `openspec/specs/`）；P10 多项目交付 MP04 已完成并**已归档**（15/15 勾选，`openspec archive` 于 2026-11-25 将 `delivery-dispatch` 的 4 条需求、10 个场景同步进 `openspec/specs/`；至 P10 归档时合计 15 个 capability / 85 条需求 / 102 个场景）；P11 可恢复交付（LR01 接续 + 部署纠正）已完成并**已归档**（10/10 勾选，`openspec archive` 于 2026-11-25 将 `recoverable-delivery` 的 3 条需求、5 个场景同步进 `openspec/specs/`，支持矩阵 §14 记 0 Supported）；P8 双入口交付已完成并**已归档**（70/70 勾选，原 66 勾 / 4 未勾按 `adr/0010` 三条收窄、一条登记后勾满；`openspec archive` 于 2026-11-25 将 `delivery-tracking` 的 9 条与 `delivery-draft` 的 8 条需求、32 个场景同步进 `openspec/specs/`，支持矩阵 §16 记 0 Supported）；P9 组织代次与缺口驱动的改组已完成并**已归档**（48/53 勾选，5 项未勾按 design D27 逐条定性不阻塞；`openspec archive` 于 2026-11-25 将 `adaptive-collaboration` 的 8 条需求、18 个场景同步进 `openspec/specs/`；至 P9 归档时合计 16 个 capability / 93 条需求 / 120 个场景，支持矩阵 §15 记 0 Supported）；现行合计 **18 个 capability / 110 条需求 / 152 个场景**。
 - **已落地**：五 crate workspace（`bod-core` / `bod-app` / `bod` / `bod-desktop` / `xtask`）、
   最小 headless 启动、依赖方向守卫（`xtask verify --stage P0`）、工具链兼容记录、
   §37.14 配置 schema 与 `config explain` / `config validate`（保留来源与语义）、
