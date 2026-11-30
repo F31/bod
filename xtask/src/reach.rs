@@ -9,7 +9,11 @@
 //! - 孤岛可能是下一段要接线的资产（例如 `coverage_receipt` 对 §11 就是这样），
 //!   也可能是该删的沉淀。判定权在评审，工具只负责把这件事列出来。
 //! - 因此默认**不进硬门禁**。要防「新增模块悄悄变孤岛」，用 `--check BASELINE`
-//!   与冻结的基线比对，只对**相对基线新增**的孤岛报警。
+//!   与冻结的基线比对。基线的唯一职责是**与代码同步**：它只记模块名与三值状态，
+//!   任何不同步（漏录、状态变了没更新、模块被删）都算不可用，要求先更新基线再当门禁。
+//!
+//! 基线**不记行数**。行数每天都在变，`compare` 也从不比较它；存进去只会让每次
+//! 重写都产生几十行与语义无关的重排 diff，把真正的增删与状态变化埋掉。
 //!
 //! 口径（写进输出，避免被当成精确的编译器语义）：
 //!
@@ -483,76 +487,133 @@ pub fn render(report: &Report, top: usize, show_all: bool) -> String {
     out
 }
 
-/// 基线文本（TSV，零依赖可解析）。首行是版本与 crate 名。
+/// 基线文本（TSV，零依赖可解析）。
+///
+/// **只存判定用到的事实**：模块名与三值可达状态。行数刻意不落盘——`compare`
+/// 从不比较它，存进来就是死数据；而且行数每天都在变，按行数排序还会让每次重写
+/// 都产出几十行与语义无关的重排 diff。要看规模用 `reach` 报表（实时算）。
+///
+/// 排序按模块名字典序，不按行数：diff 要只反映「增删与状态变化」。
 pub fn baseline_text(report: &Report) -> String {
     let mut out = format!(
-        "# bod-reach-baseline v1 crate={} modules={} lines={}\n",
-        report.crate_name,
-        report.rows.len(),
-        report.total_lines
+        "# bod-reach-baseline v{BASELINE_VERSION} crate={}\n",
+        report.crate_name
     );
-    out.push_str("# name\tlines\treach\n");
-    for row in &report.rows {
-        out.push_str(&format!(
-            "{}\t{}\t{}\n",
-            row.name,
-            row.lines,
-            row.reach().label()
-        ));
+    out.push_str("# name\treach\n");
+    let mut rows: Vec<&ModuleRow> = report.rows.iter().collect();
+    rows.sort_by(|left, right| left.name.cmp(&right.name));
+    for row in rows {
+        out.push_str(&format!("{}\t{}\n", row.name, row.reach().label()));
     }
     out
 }
+
+/// 基线格式版本。
+///
+/// v1 是三列（`name / lines / reach`）加首行的 `modules=`/`lines=` 汇总。那两处
+/// 都不参与判定：首行被注释过滤掉，`lines` 解析后无人读取。它们只会随时间腐坏
+/// （首行写过 `modules=102` 而文件里实际 103 条）。v2 只留判定用到的事实。
+const BASELINE_VERSION: u32 = 2;
 
 /// 基线里的一条记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaselineEntry {
     pub name: String,
-    pub lines: usize,
     pub reach: Reach,
 }
 
-/// 解析基线。未知行直接报错，避免「格式悄悄变了但比对照样通过」。
+/// 解析基线。缺版本头、旧版本号、字段数不对、状态未知一律报错——
+/// 「格式悄悄变了但比对照样通过」比直接失败危险得多。
 pub fn parse_baseline(text: &str) -> Result<Vec<BaselineEntry>, String> {
     let mut entries = Vec::new();
+    let mut header_seen = false;
     for (index, raw) in text.lines().enumerate() {
         let line = raw.trim_end();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 3 {
-            return Err(format!("基线第 {} 行字段数不是 3：{line}", index + 1));
+        if let Some(rest) = line.strip_prefix('#') {
+            if !header_seen && rest.trim_start().starts_with("bod-reach-baseline") {
+                header_seen = true;
+                check_baseline_version(rest)?;
+            }
+            continue;
         }
-        let lines = fields[1]
-            .parse::<usize>()
-            .map_err(|_| format!("基线第 {} 行行数不是整数：{line}", index + 1))?;
-        let reach = Reach::parse(fields[2])
+        if !header_seen {
+            return Err(format!(
+                "基线第 {} 行之前缺少版本头，应为 `# bod-reach-baseline v{BASELINE_VERSION} crate=<名字>`",
+                index + 1
+            ));
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 2 {
+            return Err(format!(
+                "基线第 {} 行字段数不是 2（name / reach）：{line}",
+                index + 1
+            ));
+        }
+        let reach = Reach::parse(fields[1])
             .ok_or_else(|| format!("基线第 {} 行状态未知：{line}", index + 1))?;
         entries.push(BaselineEntry {
             name: fields[0].to_string(),
-            lines,
             reach,
         });
     }
+    if !header_seen {
+        return Err(format!(
+            "基线缺少版本头，应为 `# bod-reach-baseline v{BASELINE_VERSION} crate=<名字>`"
+        ));
+    }
     Ok(entries)
+}
+
+/// 首行头的版本判定：只读当前版本，旧版本给出可执行的迁移动作。
+fn check_baseline_version(rest: &str) -> Result<(), String> {
+    let mut tokens = rest.split_whitespace();
+    let _ = tokens.next(); // `bod-reach-baseline`
+    let version = tokens.next().unwrap_or("");
+    match version
+        .strip_prefix('v')
+        .and_then(|digits| digits.parse::<u32>().ok())
+    {
+        Some(BASELINE_VERSION) => Ok(()),
+        Some(other) => Err(format!(
+            "基线是 v{other} 格式（含行数列与首行汇总），本工具只读 v{BASELINE_VERSION}（name + reach）；\
+             用 `reach --write-baseline <路径>` 重生成"
+        )),
+        None => Err(format!(
+            "基线版本头无法解析：`{rest}`，应为 `# bod-reach-baseline v{BASELINE_VERSION} crate=<名字>`"
+        )),
+    }
 }
 
 /// 与基线比对的结果。
 #[derive(Debug, Clone, Default)]
 pub struct Drift {
-    /// 基线里没有、现在不可达的模块——这是要拦的。
+    /// 基线里没有、现在不可达的模块——这是最危险的一类，单独列。
     pub new_unreachable: Vec<String>,
+    /// 基线里没有、现在可达的模块：不危险，但基线已与代码不同步。
+    pub unrecorded: Vec<String>,
     /// 基线可达、现在变不可达——退化。
     pub regressed: Vec<String>,
-    /// 基线不可达、现在可达——改善，只报喜。
+    /// 基线不可达、现在可达——接线了，但基线仍写着不可达。
+    ///
+    /// 这不是「报喜」而是「该更新了」：基线停在 `orphan` 而不刷新，等它哪天再变回
+    /// 孤岛，`compare` 会拿 `orphan` 比 `orphan`，一个本该被拦的退化被静默放过。
     pub fixed: Vec<String>,
     /// 已不存在的基线条目——模块被删或改名。
     pub vanished: Vec<String>,
 }
 
 impl Drift {
+    /// 基线的唯一职责是「与代码同步」。任何一项不为空都说明它已经不能用来判断
+    /// 「新增孤岛」，必须先更新基线才能继续当门禁。
     pub fn is_clean(&self) -> bool {
-        self.new_unreachable.is_empty() && self.regressed.is_empty()
+        self.new_unreachable.is_empty()
+            && self.unrecorded.is_empty()
+            && self.regressed.is_empty()
+            && self.fixed.is_empty()
+            && self.vanished.is_empty()
     }
 }
 
@@ -560,13 +621,12 @@ pub fn compare(report: &Report, baseline: &[BaselineEntry]) -> Drift {
     let mut drift = Drift::default();
     for row in &report.rows {
         let current = row.reach();
-        let was = baseline.iter().find(|entry| entry.name == row.name);
-        match was {
-            None => {
-                if current != Reach::Live {
-                    drift.new_unreachable.push(row.name.clone());
-                }
-            }
+        match baseline.iter().find(|entry| entry.name == row.name) {
+            None => match current {
+                // 未录且可达：不拦功能，但基线漏了一行，下次改状态就查不出来。
+                Reach::Live => drift.unrecorded.push(row.name.clone()),
+                _ => drift.new_unreachable.push(row.name.clone()),
+            },
             Some(entry) => {
                 let before_reachable = entry.reach == Reach::Live;
                 let now_reachable = current == Reach::Live;
@@ -589,8 +649,9 @@ pub fn compare(report: &Report, baseline: &[BaselineEntry]) -> Drift {
 pub fn render_drift(drift: &Drift) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "[reach] 基线比对：新增不可达 {} / 退化 {} / 改善 {} / 消失 {}\n",
+        "[reach] 基线比对：新增不可达 {} / 未录 {} / 退化 {} / 状态待更新 {} / 消失 {}\n",
         drift.new_unreachable.len(),
+        drift.unrecorded.len(),
         drift.regressed.len(),
         drift.fixed.len(),
         drift.vanished.len()
@@ -598,20 +659,28 @@ pub fn render_drift(drift: &Drift) -> String {
     for name in &drift.new_unreachable {
         out.push_str(&format!("[reach]   新增不可达：{name}\n"));
     }
+    for name in &drift.unrecorded {
+        out.push_str(&format!("[reach]   基线未录（现在可达）：{name}\n"));
+    }
     for name in &drift.regressed {
         out.push_str(&format!("[reach]   退化（原可达现不可达）：{name}\n"));
     }
     for name in &drift.fixed {
-        out.push_str(&format!("[reach]   已接线：{name}\n"));
+        out.push_str(&format!(
+            "[reach]   状态待更新（基线记不可达，现已可达）：{name}\n"
+        ));
     }
     for name in &drift.vanished {
         out.push_str(&format!("[reach]   基线中有、现在找不到：{name}\n"));
     }
     if drift.is_clean() {
-        out.push_str("[reach] 结论：没有新增不可达模块，也没有退化\n");
+        out.push_str("[reach] 结论：基线与代码一致\n");
     } else {
         out.push_str(
-            "[reach] 结论：有新增不可达或退化。要么接线，要么在支持矩阵登记 integration: planned\n",
+            "[reach] 结论：基线已与代码不同步。跑 `reach --write-baseline verification/reach-baseline.tsv` 后逐条复核；\n",
+        );
+        out.push_str(
+            "[reach]       新增不可达的模块要么接线，要么在支持矩阵登记 integration: planned\n",
         );
     }
     out
@@ -715,29 +784,73 @@ mod tests {
         assert!(report.find("missing").is_none());
     }
 
+    /// 基线的形状：v2 头、两列、按模块名排序（不是按行数）。
+    ///
+    /// 排序这条是实测出来的：按行数降序时，任何模块行数一变就整体重排，一次
+    /// `--write-baseline` 刷出 59 行 diff，真正的增删与状态变化被埋在重排里。
     #[test]
-    fn baseline_round_trip() {
+    fn baseline_is_two_columns_sorted_by_name() {
         let report = Report {
             crate_name: "x".to_string(),
             total_lines: 200,
             rows: vec![
-                row("live", 100, &["crates/x/src/b.rs"], &[]),
-                row("orphan", 100, &[], &[]),
+                // 名字序与行数序故意相反：按行数排会先出 `z_big`，按名字排必须
+                // 先出 `a_small`——这样才证明排的是名字。
+                row("a_small", 10, &[], &[]),
+                row("z_big", 190, &["crates/x/src/b.rs"], &[]),
             ],
         };
         let text = baseline_text(&report);
+        assert!(
+            text.starts_with("# bod-reach-baseline v2 crate=x\n"),
+            "{text}"
+        );
+        assert!(text.contains("# name\treach\n"), "{text}");
+        assert!(!text.contains("\tlines"), "基线不得再写行数列：{text}");
         let parsed = parse_baseline(&text).expect("基线应可解析");
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].name, "live");
-        assert_eq!(parsed[1].reach, Reach::Orphan);
+        assert_eq!(
+            parsed,
+            vec![
+                BaselineEntry {
+                    name: "a_small".to_string(),
+                    reach: Reach::Orphan,
+                },
+                BaselineEntry {
+                    name: "z_big".to_string(),
+                    reach: Reach::Live,
+                },
+            ]
+        );
     }
 
     #[test]
     fn malformed_baseline_is_an_error_not_a_pass() {
-        assert!(parse_baseline("name\tlines\n").is_err());
-        assert!(parse_baseline("name\tnot-a-number\torphan\n").is_err());
-        assert!(parse_baseline("name\t10\tunknown\n").is_err());
-        assert!(parse_baseline("# comment only\n").is_ok());
+        const HEAD: &str = "# bod-reach-baseline v2 crate=x\n";
+        // 缺头不能靠「猜格式」通过：没有版本头就不知道是不是两列。
+        assert!(parse_baseline("").is_err(), "空文件缺版本头");
+        assert!(
+            parse_baseline("store\tlive\n").is_err(),
+            "数据行之前必须有头"
+        );
+        // 旧格式要给迁移动作，而不是当成两列硬解。
+        let v1 = "# bod-reach-baseline v1 crate=x modules=1 lines=1\nstore\t10\tlive\n";
+        let err = parse_baseline(v1).expect_err("v1 必须被拒绝");
+        assert!(err.contains("v1"), "{err}");
+        assert!(err.contains("--write-baseline"), "错误要给下一步：{err}");
+        // 数据行本身仍然严格。
+        assert!(
+            parse_baseline(&format!("{HEAD}store\n")).is_err(),
+            "字段数不足"
+        );
+        assert!(
+            parse_baseline(&format!("{HEAD}store\tlive\tx\n")).is_err(),
+            "字段数过多"
+        );
+        assert!(
+            parse_baseline(&format!("{HEAD}store\tunknown\n")).is_err(),
+            "状态未知"
+        );
+        assert!(parse_baseline(&format!("{HEAD}store\tlive\n")).is_ok());
     }
 
     #[test]
@@ -755,31 +868,72 @@ mod tests {
         let baseline = vec![
             BaselineEntry {
                 name: "stays_live".to_string(),
-                lines: 100,
                 reach: Reach::Live,
             },
             BaselineEntry {
                 name: "regressed".to_string(),
-                lines: 100,
                 reach: Reach::Live,
             },
             BaselineEntry {
                 name: "fixed".to_string(),
-                lines: 100,
                 reach: Reach::Orphan,
             },
             BaselineEntry {
                 name: "gone".to_string(),
-                lines: 10,
                 reach: Reach::Orphan,
             },
         ];
         let drift = compare(&report, &baseline);
         assert_eq!(drift.new_unreachable, vec!["new_orphan".to_string()]);
+        assert!(drift.unrecorded.is_empty(), "四个模块都已录入");
         assert_eq!(drift.regressed, vec!["regressed".to_string()]);
         assert_eq!(drift.fixed, vec!["fixed".to_string()]);
         assert_eq!(drift.vanished, vec!["gone".to_string()]);
         assert!(!drift.is_clean());
+    }
+
+    /// 漏录一个**可达**模块也要红。
+    ///
+    /// 旧语义只在「未录且不可达」时报警，于是 13 个新模块进了代码却没进基线，
+    /// 而 `--check` 一直是绿的——基线越漂越远，最后连它自己在保护什么都说不清。
+    #[test]
+    fn unrecorded_live_module_breaks_the_gate() {
+        let report = Report {
+            crate_name: "x".to_string(),
+            total_lines: 200,
+            rows: vec![
+                row("recorded", 100, &["crates/x/src/b.rs"], &[]),
+                row("fresh", 100, &["crates/x/src/b.rs"], &[]),
+            ],
+        };
+        let baseline = vec![BaselineEntry {
+            name: "recorded".to_string(),
+            reach: Reach::Live,
+        }];
+        let drift = compare(&report, &baseline);
+        assert!(drift.new_unreachable.is_empty(), "它是可达的，不算新增孤岛");
+        assert_eq!(drift.unrecorded, vec!["fresh".to_string()]);
+        assert!(!drift.is_clean(), "未录的可达模块必须让门禁红");
+    }
+
+    /// 基线写 `orphan`、现在 `live` 也算不同步。
+    ///
+    /// 这不是「报喜」：基线停在 `orphan` 不刷新，等它哪天再变回孤岛，
+    /// `compare` 会拿 `orphan` 比 `orphan`，一个本该被拦的退化被静默放过。
+    #[test]
+    fn stale_orphan_entry_breaks_the_gate() {
+        let report = Report {
+            crate_name: "x".to_string(),
+            total_lines: 100,
+            rows: vec![row("wired", 100, &["crates/x/src/b.rs"], &[])],
+        };
+        let baseline = vec![BaselineEntry {
+            name: "wired".to_string(),
+            reach: Reach::Orphan,
+        }];
+        let drift = compare(&report, &baseline);
+        assert_eq!(drift.fixed, vec!["wired".to_string()]);
+        assert!(!drift.is_clean(), "状态变了不更新基线，防护就断了");
     }
 
     #[test]
@@ -791,7 +945,6 @@ mod tests {
         };
         let baseline = vec![BaselineEntry {
             name: "a".to_string(),
-            lines: 100,
             reach: Reach::Live,
         }];
         assert!(compare(&report, &baseline).is_clean());
