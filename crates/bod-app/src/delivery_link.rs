@@ -396,14 +396,19 @@ impl LinkOutcome {
 
     /// 投影成冻结契约里的响应体（`POST /api/v1/delivery-tracking/{id}/links`）。
     ///
-    /// `replayed` 不进契约：那一刻的事实已经体现在 `appended` 与 `version` 上，
-    /// 而契约里多一个字段就要改 2.2 冻结的响应形状。
+    /// 早先这里刻意不带 `replayed` 与 `created_targets`，理由是「那一刻的事实已经体现在
+    /// `appended` 与 `version` 上」。两个都站不住：全新提交但关系已在、与同键重放，
+    /// 会给出完全相同的 `appended` 和 `version`，而前者要「换个键重试」、后者要「别再发了」；
+    /// 目标是不是这条命令建的，更是只存在于回执里。回执缺一项，命令行就只能再读一次，
+    /// 而读到的已经是另一个时刻的状态。
     pub fn to_dto(&self) -> DeliveryLinkResponse {
         DeliveryLinkResponse {
             tracking_id: self.tracking_id.clone(),
             link_id: self.link_id.clone(),
             appended: self.appended,
             version: self.version,
+            created_targets: self.created_targets.clone(),
+            replayed: self.replayed,
         }
     }
 }
@@ -627,7 +632,10 @@ mod tests {
         assert!(LinkOutcome::replayed_from("not json").is_err());
     }
 
-    /// 契约投影只出四个字段：多一个字段就要改 2.2 冻结的响应形状。
+    /// 契约投影的字段集是**冻结过又改过一次**的：`replayed` 是后加的，因为
+    /// 「全新提交但关系本来就在」与「同键重放」在结果上长得一样，没有它调用方
+    /// 只能靠猜。改这个列表等于改已冻结的响应形状，必须同时重生成
+    /// `verification/openapi.json`。
     #[test]
     fn outcome_projects_onto_the_frozen_contract() {
         let outcome = LinkOutcome {
@@ -646,8 +654,12 @@ mod tests {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        assert_eq!(keys, vec!["appended", "link_id", "tracking_id", "version"]);
+        assert_eq!(
+            keys,
+            vec!["appended", "link_id", "replayed", "tracking_id", "version"]
+        );
         assert_eq!(rendered["version"], serde_json::json!(3));
+        assert_eq!(rendered["replayed"], serde_json::json!(true));
     }
 
     /// 校验只挑字段问题：公司、跟踪项、操作者、引用都不能空。

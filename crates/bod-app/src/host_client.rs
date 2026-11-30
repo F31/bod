@@ -105,6 +105,14 @@ impl HostClient {
         self.call("GET", path, None)
     }
 
+    /// 删除一个资源（成员/发布操作人的停用）。
+    ///
+    /// 停用不带请求体：被停用的主体身份在路径里。允许「路径 + 体」两处都能指定主体，
+    /// 写错一处就会被另一处盖住，而这里盖掉的是权限。
+    pub fn delete(&self, path: &str) -> Result<(u16, String), ClientError> {
+        self.call("DELETE", path, None)
+    }
+
     fn call(
         &self,
         method: &str,

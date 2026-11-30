@@ -11,6 +11,7 @@ pub mod artifact_acceptance;
 pub mod audit_log;
 pub mod authorization;
 pub mod backoff;
+pub mod bootstrap;
 pub mod bottleneck;
 pub mod budget_admission;
 pub mod budget_dispatch_gate;

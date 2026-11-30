@@ -12,7 +12,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{StoreError, UnitOfWork};
+use super::{StoreError, UnitOfWork, finish_savepoint};
 use crate::audit_log::{AuditAction, AuditEvent};
 use crate::domain::{DomainId, Scope};
 use crate::release_operator::{ReleaseOperatorCommand, ReleaseOperatorOutcome};
@@ -148,24 +148,5 @@ impl<'a> UnitOfWork<'a> {
         .map_err(StoreError::Audit)?;
         self.append_audit_event(&event, command.now_ms)?;
         Ok(())
-    }
-}
-
-fn finish_savepoint<T>(
-    uow: &mut UnitOfWork<'_>,
-    name: &str,
-    outcome: Result<T, StoreError>,
-) -> Result<T, StoreError> {
-    match outcome {
-        Ok(value) => {
-            uow.conn.execute_batch(&format!("RELEASE {name}"))?;
-            Ok(value)
-        }
-        Err(err) => {
-            let _ = uow
-                .conn
-                .execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
-            Err(err)
-        }
     }
 }

@@ -13,6 +13,70 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const CLI_USER: &str = "cli-actor";
 
+/// 测试里的写宿主：`tracking draft` / `tracking send` 的写路径只有宿主。
+///
+/// `channel register` 与 `tracking upload` 还直连库（切片 1 / 5.1 未覆盖），
+/// 而宿主在跑就握着写锁——所以这两步必须落在宿主起来之前、或宿主停掉之后。
+struct Host {
+    child: std::process::Child,
+    descriptor: PathBuf,
+    dir: PathBuf,
+}
+
+impl Host {
+    fn start(db: &Path) -> Self {
+        let dir = db.with_extension("host");
+        std::fs::create_dir_all(&dir).unwrap();
+        let descriptor = dir.join("host.endpoint.json");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bod"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--descriptor"])
+            .arg(&descriptor)
+            .arg("--db")
+            .arg(db)
+            .env("USERNAME", CLI_USER)
+            .env("USER", CLI_USER)
+            .env("LOGNAME", CLI_USER)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("应能启动 bod serve");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            if descriptor.exists() {
+                return Self {
+                    child,
+                    descriptor,
+                    dir,
+                };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("宿主未在 20 s 内写出描述文件");
+    }
+
+    fn descriptor(&self) -> &str {
+        self.descriptor.to_str().expect("描述文件路径是 UTF-8")
+    }
+
+    /// 停宿主并把写锁交回去（随后直连库的命令才能写）。
+    fn stop(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 struct Fixture {
     root: PathBuf,
     db: PathBuf,
@@ -72,11 +136,15 @@ impl Fixture {
             "--json",
         ]);
         assert_eq!(code, 0, "stderr: {stderr} stdout: {stdout}");
+
+        // 渠道登记是直连库的，已在上一步落库；现在起宿主，把两条写命令交给它。
+        let host = Host::start(&self.db);
+        let desc = host.descriptor();
         let (code, stdout, stderr) = self.run(&[
             "tracking",
             "draft",
-            "--db",
-            db,
+            "--descriptor",
+            desc,
             "--id",
             "dt-1",
             "--key",
@@ -99,8 +167,8 @@ impl Fixture {
         let (code, stdout, stderr) = self.run(&[
             "tracking",
             "send",
-            "--db",
-            db,
+            "--descriptor",
+            desc,
             "--id",
             "dt-1",
             "--draft",
@@ -117,6 +185,8 @@ impl Fixture {
         ]);
         assert_eq!(code, 0, "stderr: {stderr}");
         let sent: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        // `tracking upload` 还没宿主化：这里把写锁交回去，调用方就能直接写库。
+        host.stop();
         sent["send_intent_id"].as_str().unwrap().to_string()
     }
 }

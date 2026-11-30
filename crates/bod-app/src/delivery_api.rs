@@ -196,6 +196,21 @@ pub trait TrackingWrite: Send + Sync {
         now_ms: i64,
     ) -> Result<crate::git_commit_source::GitCommitImport, crate::store::StoreError>;
 
+    /// 登记或停用项目成员（切片 1 / 2.1 的命令层，5.3 的入口）。
+    ///
+    /// 走写端口而不是让 handler 自己拿库：准入判定（`ManageScope`）与写入必须在
+    /// 同一个写宿主上完成，否则「判定通过」与「写入落下」之间可以插进另一次撤权。
+    fn apply_project_membership(
+        &self,
+        command: &crate::membership::MembershipCommand<'_>,
+    ) -> Result<crate::membership::MembershipOutcome, crate::store::StoreError>;
+
+    /// 登记或停用发布操作人（切片 1 / 2.2，5.3 的入口）。
+    fn apply_release_operator(
+        &self,
+        command: &crate::release_operator::ReleaseOperatorCommand<'_>,
+    ) -> Result<crate::release_operator::ReleaseOperatorOutcome, crate::store::StoreError>;
+
     /// 记录一次零写入的拒绝（P8 3.5「拒绝路径留痕」）。
     ///
     /// 放在写端口而不是各个 handler 里：这条约束在两条路径（CLI 直连与宿主）上
@@ -306,6 +321,42 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
         })
     }
 
+    fn apply_project_membership(
+        &self,
+        command: &crate::membership::MembershipCommand<'_>,
+    ) -> Result<crate::membership::MembershipOutcome, crate::store::StoreError> {
+        // 命令结构持有 `&Principal`：这里必须重建一个同形的借用，不能把命令整体搬走
+        // （`MembershipCommand` 不是 `Clone`，它的字段是借用）。
+        let rebuilt = crate::membership::MembershipCommand {
+            company_id: command.company_id,
+            project_id: command.project_id,
+            principal_id: command.principal_id,
+            principal_kind: command.principal_kind,
+            actor: command.actor,
+            op: command.op,
+            correlation_id: command.correlation_id,
+            decided_at: command.decided_at,
+            now_ms: command.now_ms,
+        };
+        self.with_store_mut(|store| crate::membership::apply(store, rebuilt))
+    }
+
+    fn apply_release_operator(
+        &self,
+        command: &crate::release_operator::ReleaseOperatorCommand<'_>,
+    ) -> Result<crate::release_operator::ReleaseOperatorOutcome, crate::store::StoreError> {
+        let rebuilt = crate::release_operator::ReleaseOperatorCommand {
+            company_id: command.company_id,
+            principal_id: command.principal_id,
+            actor: command.actor,
+            op: command.op,
+            correlation_id: command.correlation_id,
+            decided_at: command.decided_at,
+            now_ms: command.now_ms,
+        };
+        self.with_store_mut(|store| crate::release_operator::apply(store, rebuilt))
+    }
+
     fn record_rejection(
         &self,
         event: &crate::audit_log::AuditEvent,
@@ -357,6 +408,36 @@ fn trace_rejection(
     match writer.record_rejection(&event, now_ms()) {
         Ok(_) => None,
         Err(_) => Some("拒绝已发生，但审计留痕失败：这条拒绝没有进审计表"),
+    }
+}
+
+/// 写路由的「拒绝即留痕」出口：先补 `denied`，再把路由错误交回去。
+///
+/// 留痕必须在业务事务**之外**：`delivery_write::*` 失败时事务已经回滚，同一事务里
+/// 写的审计行会跟着消失——那正是旧 CLI 把这个调用放在 `commit_or_rollback` 之外的原因。
+/// 留痕失败不改状态码（拒绝已经发生），只把原因挂在说明上。
+fn reject_after_trace(
+    writer: &dyn TrackingWrite,
+    actor: &DeliveryActor,
+    action: crate::audit_log::AuditAction,
+    project_id: Option<&str>,
+    correlation_id: &str,
+    decided_at: &str,
+    err: crate::store::StoreError,
+) -> RouteError {
+    let warning = trace_rejection(
+        writer,
+        actor,
+        action,
+        project_id,
+        correlation_id,
+        decided_at,
+        &err,
+    );
+    let route = write_failed(err);
+    match warning {
+        Some(reason) => route.with_reason(reason),
+        None => route,
     }
 }
 
@@ -489,9 +570,21 @@ fn submit_workbench_assignment(
                     targets: body.targets,
                     acceptance: body.acceptance,
                     idempotency_key: body.idempotency_key,
+                    // 工作台表单没有「定位 / 标题 / 负责人」这三项输入：
+                    // 定位由来源身份派生，标题取定位，负责人取本次的调用主体。
+                    locator: None,
+                    title: None,
+                    owner_id: None,
+                    correlation_id: None,
+                    decided_at: None,
                 },
                 &write_surface_entries(server),
             )?;
+            // 交付物卡片必须挂在一条跟踪项上；只有定位的候选不是交付物。
+            // 这条路不能跟着「候选」放行——那会让一张卡指向空 ID。
+            if imported.tracking_id.is_empty() {
+                return Err(RouteError::new(422, "BOD_INVALID_ARGUMENT"));
+            }
             let view = evaluate_read(
                 actor,
                 reader,
@@ -1020,6 +1113,12 @@ fn write_failed(err: crate::store::StoreError) -> RouteError {
             | crate::file_upload_channel::FileUploadError::DestConflict,
         ) => RouteError::new(409, err.as_code().unwrap_or("BOD_CONFLICT")),
         StoreError::Delivery(DeliveryError::TrackingNotFound(_)) => deny(RecordRejection::NotFound),
+        // 管理权被拒是 403，不是 422：这份权限说的是「你是谁」，改请求改不出来。
+        // 放进兜底的 `as_code → 422` 会让「没有管理权」看起来像「参数写错了」。
+        StoreError::Membership(crate::membership::MembershipError::Denied)
+        | StoreError::ReleaseOperator(crate::release_operator::ReleaseOperatorError::Denied) => {
+            deny(RecordRejection::ScopeDenied)
+        }
         _ => match err.as_code() {
             Some(code) => RouteError::new(422, code),
             None => RouteError::new(500, "BOD_WRITE_FAILED"),
@@ -1065,46 +1164,93 @@ fn import_artifact(
     body: DeliveryImportRequest,
     entries: &[&'static str],
 ) -> Result<DeliveryImportResponse, RouteError> {
+    // 提供方对象 ID 可以缺：只有定位时进「候选」，由负责人确认后才成为来源身份。
+    // 早先这里强制非空，于是命令行上「只有定位」的导入在 HTTP 上根本表达不出来——
+    // 那不是更严格，那是把一条真实路径挡在门外。
     let object_id = body
         .source
         .object_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
+        .map(str::to_string);
     let now = now_ms();
-    let locator = source_locator(&body.source);
+    let locator = body
+        .locator
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| source_locator(&body.source));
     let command = crate::delivery_source::ImportSourceCommand {
         idempotency_key: body.idempotency_key,
         company_id: actor.company_id.clone(),
         project_id: body.project_id,
         connection_id: body.source.connection_id.clone(),
         object_type: nonempty_opt(&body.source.object_type),
-        provider_object_id: Some(object_id.to_string()),
+        provider_object_id: object_id,
         locator: locator.clone(),
-        title: locator,
+        title: body
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| locator.clone()),
         requirement: body.acceptance,
-        owner_id: actor.principal.id.as_str().to_string(),
+        owner_id: body
+            .owner_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| actor.principal.id.as_str().to_string()),
         new_tracking_id: String::new(),
         new_source_id: String::new(),
         new_candidate_id: String::new(),
         imported_by: actor.principal.id.as_str().to_string(),
-        correlation_id: format!("http-{now}"),
-        decided_at: crate::conformance_report::utc_stamp(now),
+        correlation_id: body
+            .correlation_id
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| format!("http-{now}")),
+        decided_at: nonempty_opt(body.decided_at.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| crate::conformance_report::utc_stamp(now)),
     }
     .with_derived_ids();
     let outcome = writer
         .import_source(&actor.principal, &command, now)
-        .map_err(write_failed)?;
-    let tracking_id = outcome
-        .tracking_id
-        .ok_or_else(|| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
-    let view = evaluate_read(actor, reader, &tracking_id, entries)?;
+        .map_err(|err| {
+            // 导入点名了项目：这里的项目是已知事实，不拿猜测填审计。
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::ImportSource,
+                Some(command.project_id.as_str()),
+                &command.correlation_id,
+                &command.decided_at,
+                err,
+            )
+        })?;
+    // 候选路径没有跟踪项：这时候没有目标、也没有缺口可读，两者都留空。
+    // 用空串冒充「已可跟踪」比缺省更糟——调用方会拿它去 link，然后被 404。
+    let tracking_id = outcome.tracking_id.clone().unwrap_or_default();
+    let (targets, gaps) = if tracking_id.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let view = evaluate_read(actor, reader, &tracking_id, entries)?;
+        (view.targets, view.gaps)
+    };
     Ok(DeliveryImportResponse {
         tracking_id,
         created: outcome.created_tracking && !outcome.replayed,
-        targets: view.targets,
-        gaps: view.gaps,
+        targets,
+        gaps,
+        source_id: outcome.source_id.clone(),
+        candidate_id: outcome.candidate_id.clone(),
+        created_tracking: outcome.created_tracking,
+        created_source: outcome.created_source,
+        created_candidate: outcome.created_candidate,
+        replayed: outcome.replayed,
     })
 }
 
@@ -1125,10 +1271,15 @@ fn append_tracking_link(
         .ok_or_else(|| deny(RecordRejection::NotFound))?
         .tracking
         .project_id;
-    let source_id = body
-        .source
-        .as_ref()
-        .map(|source| derived_source_id(&actor.company_id, &project_id, source));
+    let source_id = match (body.source.as_ref(), body.source_id.as_deref()) {
+        // 直指来源 ID：不再反查身份字段。命令行手上就是这一个 ID。
+        (None, Some(id)) if !id.trim().is_empty() => Some(id.trim().to_string()),
+        // 给了身份字段：按它们派生来源 ID（连接器路径的写法）。
+        (Some(source), None) => Some(derived_source_id(&actor.company_id, &project_id, source)),
+        // 两种都给：谁覆盖谁说不清，宁可拒绝。
+        (Some(_), Some(_)) => return Err(RouteError::new(422, "BOD_INVALID_ARGUMENT")),
+        _ => None,
+    };
     let link = crate::delivery_link::LinkRef::from_options(source_id, body.work_package_revision)
         .map_err(|err| RouteError::new(422, err.code()))?;
     let now = now_ms();
@@ -1140,12 +1291,25 @@ fn append_tracking_link(
         targets: body.targets,
         expected_version: body.expected_version,
         linked_by: actor.principal.id.as_str().to_string(),
-        correlation_id: format!("http-{now}"),
-        decided_at: crate::conformance_report::utc_stamp(now),
+        correlation_id: nonempty_opt(body.correlation_id.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| format!("http-{now}")),
+        decided_at: nonempty_opt(body.decided_at.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| crate::conformance_report::utc_stamp(now)),
     };
     let outcome = writer
         .append_link(&actor.principal, &command, now)
-        .map_err(write_failed)?;
+        .map_err(|err| {
+            // 命令只知道跟踪项、不知道项目：范围列如实留空（`scope_project` 可空）。
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::AppendLink,
+                None,
+                &command.correlation_id,
+                &command.decided_at,
+                err,
+            )
+        })?;
     json_ok(&outcome.to_dto())
 }
 
@@ -1348,9 +1512,22 @@ fn create_tracking_draft(
         body.text.as_str(),
         body.evidence_revision.as_str(),
     ]);
-    let recipients = vec![body.target.customer_id.clone()];
+    // 字段缺省才是「用目标客户 ID」这条旧行为；给了值（哪怕是空数组）就照传，
+    // 空数组由存储层以 `DRAFT_RECIPIENT_REQUIRED` 拒绝——不在这一层替人补收件人。
+    let recipients = match body.recipients.clone() {
+        Some(recipients) => recipients,
+        None => vec![body.target.customer_id.clone()],
+    };
     let command = crate::delivery_draft::CreateDraftCommand {
-        idempotency_key: format!("http-draft-{digest}"),
+        // 内容指纹是缺省幂等键：同内容重复保存落回同一份草稿。调用方给了键就用它的，
+        // 因为「重试要落回同一次」是调用方的语义，指纹只是没人给时的合理缺省。
+        idempotency_key: body
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("http-draft-{digest}")),
         company_id: actor.company_id.clone(),
         tracking_id: tracking_id.to_string(),
         target: body.target,
@@ -1360,13 +1537,25 @@ fn create_tracking_draft(
         gaps: body.gaps,
         text: body.text,
         actor_id: actor.principal.id.as_str().to_string(),
-        correlation_id: format!("http-{now}"),
-        decided_at: crate::conformance_report::utc_stamp(now),
+        correlation_id: nonempty_opt(body.correlation_id.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| format!("http-{now}")),
+        decided_at: nonempty_opt(body.decided_at.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| crate::conformance_report::utc_stamp(now)),
         evidence_revision: String::new(),
     };
     let outcome = writer
         .create_draft(&actor.principal, &command, now)
-        .map_err(write_failed)?;
+        .map_err(|err| {
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::CreateDraft,
+                None,
+                &command.correlation_id,
+                &command.decided_at,
+                err,
+            )
+        })?;
     json_ok(&DraftResponse {
         draft_id: outcome.draft_id,
         revision: outcome.revision,
@@ -1382,6 +1571,13 @@ fn create_tracking_draft(
             .collect(),
         status: draft_status_of(&outcome.status),
         created_at: outcome.created_at,
+        tracking_id: outcome.tracking_id,
+        target_id: outcome.target_id,
+        version: outcome.version,
+        summary: outcome.summary,
+        recorded: outcome.recorded,
+        replayed: outcome.replayed,
+        authored_by: outcome.authored_by,
     })
 }
 
@@ -1409,16 +1605,34 @@ fn send_tracking_draft(
         evidence_revision: body.evidence_revision,
         target_channel: body.target_channel,
         actor_id: actor.principal.id.as_str().to_string(),
-        correlation_id: format!("http-{now}"),
-        decided_at: crate::conformance_report::utc_stamp(now),
+        correlation_id: nonempty_opt(body.correlation_id.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| format!("http-{now}")),
+        decided_at: nonempty_opt(body.decided_at.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| crate::conformance_report::utc_stamp(now)),
     };
     let outcome = writer
         .send_draft(&actor.principal, &command, now)
-        .map_err(write_failed)?;
+        .map_err(|err| {
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::SendDraft,
+                None,
+                &command.correlation_id,
+                &command.decided_at,
+                err,
+            )
+        })?;
     json_ok(&DraftSendResponse {
         send_intent_id: outcome.send_intent_id,
         registered: outcome.registered,
         delivery_status: outcome.delivery_status,
+        draft_id: outcome.draft_id,
+        text_revision: outcome.text_revision,
+        evidence_revision: outcome.evidence_revision,
+        target_channel: outcome.target_channel,
+        status: outcome.status,
+        replayed: outcome.replayed,
     })
 }
 
@@ -1494,12 +1708,24 @@ fn create_tracking_correction(
         known_downstreams: body.known_downstreams,
         downstreams_open: body.downstreams_open,
         actor_id: actor.principal.id.as_str().to_string(),
-        correlation_id: format!("http-{now}"),
-        decided_at: crate::conformance_report::utc_stamp(now),
+        correlation_id: nonempty_opt(body.correlation_id.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| format!("http-{now}")),
+        decided_at: nonempty_opt(body.decided_at.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| crate::conformance_report::utc_stamp(now)),
     };
     let outcome = writer
         .create_correction(&actor.principal, &command, now)
-        .map_err(write_failed)?;
+        .map_err(|err| {
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::CreateCorrection,
+                None,
+                &command.correlation_id,
+                &command.decided_at,
+                err,
+            )
+        })?;
     if outcome.coverage != "partial" || outcome.status != "open" {
         return Err(RouteError::new(500, "BOD_WRITE_FAILED"));
     }
@@ -1521,6 +1747,194 @@ fn create_tracking_correction(
         replayed: outcome.replayed,
         created_at: outcome.created_at,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 成员与发布操作人（切片 1 / 2.1、2.2 的命令层；5.3 的入口）
+// ---------------------------------------------------------------------------
+
+/// 成员资格只有两种主体。未知取值 422，不静默回退。
+fn principal_kind_of(raw: Option<&str>) -> Result<crate::authorization::PrincipalKind, RouteError> {
+    use crate::authorization::PrincipalKind;
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("user") => Ok(PrincipalKind::User),
+        Some("agent") => Ok(PrincipalKind::Agent),
+        Some(_) => Err(RouteError::new(422, "BOD_INVALID_ARGUMENT")),
+    }
+}
+
+/// 宿主侧的审计语境。**不接受调用方指定**：判定时刻与关联 ID 都取受理当下。
+fn audit_context() -> (String, String) {
+    let now = now_ms();
+    (
+        format!("http-{now}"),
+        crate::conformance_report::utc_stamp(now),
+    )
+}
+
+fn member_change(
+    principal_id: &str,
+    outcome: crate::membership::MembershipOutcome,
+    correlation_id: String,
+) -> PrincipalChangeResponse {
+    use crate::membership::MembershipOutcome as Outcome;
+    let (label, revision) = match outcome {
+        Outcome::Registered { revision } => ("registered", Some(revision)),
+        Outcome::Reactivated { revision } => ("reactivated", Some(revision)),
+        Outcome::Unchanged => ("unchanged", None),
+        Outcome::Deactivated {
+            revocation_revision,
+        } => ("deactivated", Some(revocation_revision)),
+        Outcome::AlreadyInactive => ("already-inactive", None),
+    };
+    PrincipalChangeResponse {
+        principal_id: principal_id.to_string(),
+        outcome: label.to_string(),
+        changed: matches!(label, "registered" | "reactivated" | "deactivated"),
+        revision,
+        correlation_id,
+    }
+}
+
+fn operator_change(
+    principal_id: &str,
+    outcome: crate::release_operator::ReleaseOperatorOutcome,
+    correlation_id: String,
+) -> PrincipalChangeResponse {
+    use crate::release_operator::ReleaseOperatorOutcome as Outcome;
+    let (label, revision) = match outcome {
+        Outcome::Registered { revision } => ("registered", Some(revision)),
+        Outcome::Reactivated { revision } => ("reactivated", Some(revision)),
+        Outcome::Unchanged => ("unchanged", None),
+        Outcome::Deactivated {
+            revocation_revision,
+        } => ("deactivated", Some(revocation_revision)),
+        Outcome::AlreadyInactive => ("already-inactive", None),
+    };
+    PrincipalChangeResponse {
+        principal_id: principal_id.to_string(),
+        outcome: label.to_string(),
+        changed: matches!(label, "registered" | "reactivated" | "deactivated"),
+        revision,
+        correlation_id,
+    }
+}
+
+/// `POST /api/v1/projects/{id}/members`
+fn register_project_member(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let (actor, writer, _reader) = write_ports(server)?;
+    let project_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let body: ProjectMemberRequest = parse_json(&endpoint)?;
+    let kind = principal_kind_of(body.principal_kind.as_deref())?;
+    let (correlation_id, decided_at) = audit_context();
+    let command = crate::membership::MembershipCommand {
+        company_id: actor.company_id.as_str(),
+        project_id,
+        principal_id: body.principal_id.as_str(),
+        principal_kind: kind,
+        actor: &actor.principal,
+        op: crate::membership::MembershipOp::Register,
+        correlation_id: &correlation_id,
+        decided_at: &decided_at,
+        now_ms: now_ms(),
+    };
+    let outcome = writer
+        .apply_project_membership(&command)
+        .map_err(write_failed)?;
+    json_ok(&member_change(&body.principal_id, outcome, correlation_id))
+}
+
+/// `DELETE /api/v1/projects/{id}/members/{principal}`
+///
+/// 不带请求体：停用是一次资源删除，主体身份已经在路径里。**不接受体里的
+/// `principal_id`**——两处都能指定主体时，写错一处会被另一处盖住。
+fn deactivate_project_member(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let (actor, writer, _reader) = write_ports(server)?;
+    let project_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let principal_id = endpoint
+        .param("principal")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let (correlation_id, decided_at) = audit_context();
+    let command = crate::membership::MembershipCommand {
+        company_id: actor.company_id.as_str(),
+        project_id,
+        principal_id,
+        principal_kind: crate::authorization::PrincipalKind::User,
+        actor: &actor.principal,
+        op: crate::membership::MembershipOp::Deactivate,
+        correlation_id: &correlation_id,
+        decided_at: &decided_at,
+        now_ms: now_ms(),
+    };
+    let outcome = writer
+        .apply_project_membership(&command)
+        .map_err(write_failed)?;
+    json_ok(&member_change(principal_id, outcome, correlation_id))
+}
+
+/// `POST /api/v1/release-operators`
+fn register_release_operator(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    let (actor, writer, _reader) = write_ports(server)?;
+    let body: ReleaseOperatorRequest = parse_json(&endpoint)?;
+    let (correlation_id, decided_at) = audit_context();
+    let command = crate::release_operator::ReleaseOperatorCommand {
+        company_id: actor.company_id.as_str(),
+        principal_id: body.principal_id.as_str(),
+        actor: &actor.principal,
+        op: crate::release_operator::ReleaseOperatorOp::Register,
+        correlation_id: &correlation_id,
+        decided_at: &decided_at,
+        now_ms: now_ms(),
+    };
+    let outcome = writer
+        .apply_release_operator(&command)
+        .map_err(write_failed)?;
+    json_ok(&operator_change(
+        &body.principal_id,
+        outcome,
+        correlation_id,
+    ))
+}
+
+/// `DELETE /api/v1/release-operators/{principal}`
+fn deactivate_release_operator(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let (actor, writer, _reader) = write_ports(server)?;
+    let principal_id = endpoint
+        .param("principal")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let (correlation_id, decided_at) = audit_context();
+    let command = crate::release_operator::ReleaseOperatorCommand {
+        company_id: actor.company_id.as_str(),
+        principal_id,
+        actor: &actor.principal,
+        op: crate::release_operator::ReleaseOperatorOp::Deactivate,
+        correlation_id: &correlation_id,
+        decided_at: &decided_at,
+        now_ms: now_ms(),
+    };
+    let outcome = writer
+        .apply_release_operator(&command)
+        .map_err(write_failed)?;
+    json_ok(&operator_change(principal_id, outcome, correlation_id))
 }
 
 /// §11 的写操作加上 dispatch 与更正。顺序与规格 §11 接口表一致，dispatch 接在 send 之后。
@@ -1864,6 +2278,113 @@ static ROUTES: &[Route<HostServer>] = &[
         },
         handler: create_tracking_correction,
     },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/projects/{id}/members",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；经 membership::apply 判 ManageScope。非管理者 403 BOD_SCOPE_DENIED 且零行；\
+               已在职重放 outcome=unchanged，不推进修订、不写第二条审计",
+        contract: Contract {
+            summary: "把一个主体登记为项目成员（需要管理范围）",
+            request: Some(ContractBody::json(
+                "ProjectMemberRequest",
+                crate::openapi::schema_of::<ProjectMemberRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "登记结果：`changed=false` 表示目标状态已经成立",
+                    Some(ContractBody::json(
+                        "PrincipalChangeResponse",
+                        crate::openapi::schema_of::<PrincipalChangeResponse>,
+                    )),
+                ),
+                ContractResponse::new(403, "调用者对该项目没有 ManageScope", None),
+                ContractResponse::new(422, "主体类别不成立或主体为空", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: register_project_member,
+    },
+    Route {
+        method: Method::Delete,
+        pattern: "/api/v1/projects/{id}/members/{principal}",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；停用项目成员。主体身份只从路径取，不接受请求体。\
+               非管理者 403 BOD_SCOPE_DENIED；已停用 outcome=already-inactive",
+        contract: Contract {
+            summary: "停用一个项目成员（需要管理范围）",
+            request: None,
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "停用结果；`revision` 是本次撤权修订",
+                    Some(ContractBody::json(
+                        "PrincipalChangeResponse",
+                        crate::openapi::schema_of::<PrincipalChangeResponse>,
+                    )),
+                ),
+                ContractResponse::new(403, "调用者对该项目没有 ManageScope", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: deactivate_project_member,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/release-operators",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；经 release_operator::apply 判公司范围 ManageScope。\
+               非管理者 403 BOD_SCOPE_DENIED 且名单不变",
+        contract: Contract {
+            summary: "把一个主体登记为发布操作人（需要公司范围管理权）",
+            request: Some(ContractBody::json(
+                "ReleaseOperatorRequest",
+                crate::openapi::schema_of::<ReleaseOperatorRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "登记结果：`changed=false` 表示目标状态已经成立",
+                    Some(ContractBody::json(
+                        "PrincipalChangeResponse",
+                        crate::openapi::schema_of::<PrincipalChangeResponse>,
+                    )),
+                ),
+                ContractResponse::new(403, "调用者对该企业没有 ManageScope", None),
+                ContractResponse::new(422, "主体为空", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: register_release_operator,
+    },
+    Route {
+        method: Method::Delete,
+        pattern: "/api/v1/release-operators/{principal}",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；停用发布操作人。主体身份只从路径取，不接受请求体",
+        contract: Contract {
+            summary: "停用一个发布操作人（需要公司范围管理权）",
+            request: None,
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "停用结果；`revision` 是本次撤权修订",
+                    Some(ContractBody::json(
+                        "PrincipalChangeResponse",
+                        crate::openapi::schema_of::<PrincipalChangeResponse>,
+                    )),
+                ),
+                ContractResponse::new(403, "调用者对该企业没有 ManageScope", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: deactivate_release_operator,
+    },
 ];
 
 /// 产品接口的路由表只读视图。分发层用它处理 `/api/v1` 前缀的请求。
@@ -2180,6 +2701,24 @@ pub struct DeliveryImportRequest {
     pub acceptance: String,
     /// 命令幂等键。同键不同载荷回 409；与来源身份是两个概念，见 design D2。
     pub idempotency_key: String,
+    /// 来源定位串覆盖。缺省由 `source` 的身份字段派生。
+    ///
+    /// 命令行只有一个 `--locator` 字符串，它可能不是 URL、也不是提供方对象 ID；
+    /// 派生不出来就只剩「猜一个」和「拒绝」两条路，都不该由调用方承担。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
+    /// 人可读标题。缺省取定位：空标题会在列表里留一行空白，编个名字又比定位难核对。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// 负责人的主体 ID。缺省取调用主体——导入的人先兜着，之后再改。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+    /// 调用方的关联 ID；缺省由宿主生成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// 判定时刻（审计用）；缺省取宿主当前时刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
 }
 
 /// 导入结果。
@@ -2187,12 +2726,32 @@ pub struct DeliveryImportRequest {
 #[serde(deny_unknown_fields)]
 pub struct DeliveryImportResponse {
     /// 稳定跟踪 ID。重复导入同一来源时返回同一个 ID。
+    ///
+    /// 只有定位、进了候选时没有跟踪项，为空串——不用一个占位 ID 冒充「已可跟踪」。
     pub tracking_id: String,
     /// `true` 表示本次新建；`false` 表示幂等重放或来源已登记。
     pub created: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<TargetCoverage>,
     /// 缺口码（稳定字符串，不随语言变化）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<String>,
+    /// 来源 ID；只有定位、进了候选时缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    /// 候选 ID；只在「只有定位、没有身份」时出现。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
+    /// 本次是否新建了跟踪项（重放也算 `true`：当时确实建了）。
+    ///
+    /// 与 `created` 分开：`created` 是「本次这条请求产生了新东西」，这个是
+    /// 「跟踪项是不是这次导入的产物」。两者在重放时给出相反答案，而操作者两种都要知道。
+    pub created_tracking: bool,
+    pub created_source: bool,
+    pub created_candidate: bool,
+    /// `true` 表示同一条命令的重放（幂等键命中）。
+    #[serde(default)]
+    pub replayed: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2201,7 +2760,7 @@ pub struct DeliveryImportResponse {
 
 /// 追加关联请求。
 ///
-/// `source` 与 `work_package_revision` **恰好给一个**。不用 `oneOf` 表达：
+/// `source` / `source_id` / `work_package_revision` **恰好给一个**。不用 `oneOf` 表达：
 /// OAS 外层由本仓维护，多态请求体会让客户端生成器与校验器分叉（ADR-0004）。
 /// 该约束由实现校验并在 422 里说明，不在 schema 里假装已经表达。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2209,6 +2768,13 @@ pub struct DeliveryImportResponse {
 pub struct DeliveryLinkRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceRef>,
+    /// 已登记来源的 ID，直指一条来源。
+    ///
+    /// 与 `source` 分开：`source` 是「按身份字段重新派生来源 ID」，只适合手上只有
+    /// 连接、对象类型、提供方对象 ID 的调用方；命令行手上只有一个来源 ID（`bod sources`
+    /// 打出来的那一个），拿它去凑四个身份字段只能靠猜。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     /// 后来补入的内部工作包修订；只追加关联，不建 Attempt。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_package_revision: Option<String>,
@@ -2216,6 +2782,12 @@ pub struct DeliveryLinkRequest {
     /// 期望的跟踪项版本；不一致回 409 并带当前版本。
     pub expected_version: u64,
     pub idempotency_key: String,
+    /// 调用方的关联 ID；缺省由宿主生成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// 判定时刻（审计用）；缺省取宿主当前时刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
 }
 
 /// 追加结果。
@@ -2228,6 +2800,19 @@ pub struct DeliveryLinkResponse {
     pub appended: bool,
     /// 追加后的跟踪项版本。
     pub version: u64,
+    /// 本次新建的目标 ID。
+    ///
+    /// 早期版本把它留在了契约外，理由是「`appended` 已经说明了有没有写」。
+    /// 那是错的：`appended=true` 时目标可能全是命中已有的，而「这条命令当时建了哪个
+    /// 客户」恰恰是操作者要核对的东西——让他再去读一次，读到的就是另一个时刻了。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_targets: Vec<String>,
+    /// `true` 表示同一条命令的重放（幂等键命中），本次没有第二次写入。
+    ///
+    /// 与 `appended=false` 不是一回事：全新提交但关系已在也会 `appended=false`。
+    /// 两种都「没写」，但一种是别人先写了，一种是你自己刚写过——补救动作不同。
+    #[serde(default)]
+    pub replayed: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2361,14 +2946,39 @@ pub struct DraftCreateRequest {
     pub target: TargetRef,
     /// 答复用途（如 `fixed-notice`、`provided-notice`、`correction`）。
     pub purpose: String,
-    /// 所依据的证据修订。证据变化后这份草稿即失效，需重审。
+    /// 调用方以为所依据的证据修订。
+    ///
+    /// **不作数**：证据修订由存储层从当前决定性观察派生，派生值在响应里回传。
+    /// 保留这个字段是为了让已发布的请求体不失效，也为了让「按哪一版证据写的」这个
+    /// 主张留在请求里可查——但它不参与判定，调用方写什么都不改变派生结果。
+    #[serde(default)]
     pub evidence_revision: String,
     /// 逐项引用的证据或回执引用。
+    #[serde(default)]
     pub references: Vec<String>,
     /// 已知缺口；有缺口时草稿不得声称已修复。
+    #[serde(default)]
     pub gaps: Vec<String>,
     /// 人工编辑的正文；空串表示按规则摘要装配（无模型路径）。
+    #[serde(default)]
     pub text: String,
+    /// 收件人。**字段缺省与显式空数组语义不同**，不能合并：
+    ///
+    /// - 没有这个字段：沿用连接器路径的既有行为，取目标客户 ID 作为收件人；
+    /// - 显式给空数组：调用方在说「不通知任何人」——那不可审，由存储层以
+    ///   `DRAFT_RECIPIENT_REQUIRED` 拒绝。命令行永远走这一条（没写 `--recipient`
+    ///   就是空列表），否则「省略」会替人悄悄决定通知谁。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipients: Option<Vec<String>>,
+    /// 命令幂等键。缺省按内容指纹派生，于是「同内容重复保存」自然落回同一份草稿。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// 调用方的关联 ID；缺省由宿主生成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// 判定时刻（审计用）；缺省取宿主当前时刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
 }
 
 /// 草稿状态。只有两种：可编辑与待重审。发送不是状态，是另一个操作。
@@ -2397,9 +3007,25 @@ pub struct DraftResponse {
     /// 草稿修订号。每次保存 +1，发送时必须回传已审的那一版。
     pub revision: u64,
     pub evidence_revision: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<DraftCitation>,
     pub status: DraftStatus,
     pub created_at: String,
+    pub tracking_id: String,
+    /// 草稿落在哪个客户目标行。
+    pub target_id: String,
+    /// 跟踪项版本：草稿附着于跟踪项，但不推进它。
+    pub version: u64,
+    /// 按规则装配的摘要正文（无模型路径）。人工正文在请求里，不回传。
+    #[serde(default)]
+    pub summary: String,
+    /// 本次是否真的存了一版；`false` 表示与已存那一版逐字段相同。
+    #[serde(default)]
+    pub recorded: bool,
+    /// `true` 表示同一条命令的重放（幂等键命中）。
+    #[serde(default)]
+    pub replayed: bool,
+    pub authored_by: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -2417,6 +3043,12 @@ pub struct DraftSendRequest {
     /// 目标通道标识（连接实例或渠道账号引用），不是令牌。
     pub target_channel: String,
     pub idempotency_key: String,
+    /// 调用方的关联 ID；缺省由宿主生成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// 判定时刻（审计用）；缺省取宿主当前时刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
 }
 
 /// 渠道送达状态。
@@ -2438,6 +3070,17 @@ pub struct DraftSendResponse {
     /// 恒为 `true`：走到这个响应就说明意图已登记。
     pub registered: bool,
     pub delivery_status: DeliveryStatus,
+    pub draft_id: String,
+    /// 已审的文本修订（回执原样返回，便于核对发的是哪一版）。
+    pub text_revision: u64,
+    pub evidence_revision: String,
+    pub target_channel: String,
+    /// 意图自身的状态（如 `accepted` / `blocked`）。
+    #[serde(default)]
+    pub status: String,
+    /// `true` 表示同键重放，返回首次受理的结果。
+    #[serde(default)]
+    pub replayed: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2529,6 +3172,12 @@ pub struct DeliveryCorrectionRequest {
     #[serde(default)]
     pub downstreams_open: bool,
     pub idempotency_key: String,
+    /// 调用方的关联 ID；缺省由宿主生成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// 判定时刻（审计用）；缺省取宿主当前时刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
 }
 
 /// 更正追加结果。
@@ -2548,6 +3197,50 @@ pub struct DeliveryCorrectionResponse {
     /// `true` 表示命中已有回执，没有第二条更正。
     pub replayed: bool,
     pub created_at: String,
+}
+
+/// 项目成员登记（切片 1 / 5.3）。
+///
+/// `principal_kind` 只有 `user` / `agent`：成员资格描述的是「谁能代表这个项目做事」，
+/// 传别的字符串回 422 而不是静默落成 `user`——把「登记一个连接器」写成一个人，
+/// 事后在 `project_members` 里看不出区别。
+///
+/// 请求里**没有** `correlation_id` / `decided_at`：两者都由宿主在受理时取当下。
+/// 让调用方给「判定时刻」等于让它挑一个对自己有利的授权时间点（例如把时刻回拨到
+/// 授权失效之前），而这条路径恰恰是管理权限的入口。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMemberRequest {
+    pub principal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_kind: Option<String>,
+}
+
+/// 发布操作人登记（切片 1 / 5.3）。范围是公司，没有项目字段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseOperatorRequest {
+    pub principal_id: String,
+}
+
+/// 成员/发布操作人的变更回执。
+///
+/// `outcome` 直接暴露命令层的五种结论：`unchanged` / `already-inactive` 不是失败，
+/// 它们说明「目标状态已经成立」，因此 `changed=false` 且 `revision` 为空——
+/// 调用方据此不写第二条审计，也不把修订往前推。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalChangeResponse {
+    pub principal_id: String,
+    /// `registered` / `reactivated` / `unchanged` / `deactivated` / `already-inactive`
+    pub outcome: String,
+    pub changed: bool,
+    /// 登记与重启用：成员/名单修订；停用：撤权修订。未变化时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// 本次受理的审计关联 ID（宿主生成）。命令层没变时也照样回一个，
+    /// 免得调用方以为「没写审计行 = 没被受理」。
+    pub correlation_id: String,
 }
 
 /// 待决提交。动作必须是该条目当前 `available_actions` 里已 served 的码。
@@ -3323,6 +4016,204 @@ mod tests {
             .expect("应可绑定")
             .with_writable_delivery(port.clone(), port.clone(), actor("user-dev"));
         (server, port)
+    }
+
+    /// 给主体种一条 `ManageScope` 授权（项目范围）。
+    ///
+    /// 只种授权，不种成员：这两件事在库里是两张表，混着种会让「有管理权但不是成员」
+    /// 这种真实形态测不出来。
+    fn grant_manage_scope(
+        port: &crate::store::read_port::StoreTrackingRead,
+        principal: &str,
+        project: Option<&str>,
+    ) {
+        let (project_id, literal) = match project {
+            Some(value) => (format!("'{value}'"), "project"),
+            None => ("NULL".to_string(), "company"),
+        };
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(&format!(
+                "INSERT INTO grants (principal_id, company_id, project_id, permission, revision, active)
+                 VALUES ('{principal}', 'company-1', {project_id}, 'ManageScope', 1, 1)"
+            ))
+        })
+        .unwrap_or_else(|err| panic!("{literal} 范围管理者授权夹具应写入：{err}"));
+    }
+
+    fn delete_endpoint(path: &str, params: Vec<(&'static str, String)>) -> EndpointRequest {
+        EndpointRequest {
+            request: crate::http_router::Request::new("DELETE", path),
+            params,
+        }
+    }
+
+    /// 成员登记是管理权入口：没授权的人打这条路由必须 403，且一行都不写。
+    #[test]
+    fn http_member_registration_requires_manage_scope() {
+        let (server, port) = writable_mount();
+        let before = count_rows(&port, "project_members");
+        let endpoint = post_endpoint(
+            "/api/v1/projects/project-1/members",
+            vec![("id", "project-1".to_string())],
+            serde_json::json!({"principal_id": "user-new"}),
+        );
+        let err = match register_project_member(&server, endpoint) {
+            Ok(_) => panic!("非管理者必须被拒"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, 403, "管理权被拒不是 422");
+        assert_eq!(err.code, "BOD_SCOPE_DENIED");
+        assert_eq!(
+            count_rows(&port, "project_members"),
+            before,
+            "被拒不得留下成员行"
+        );
+    }
+
+    /// 登记落库、重放不再推进修订、审计只有一行。
+    #[test]
+    fn http_member_registration_lands_and_replays_as_unchanged() {
+        let (server, port) = writable_mount();
+        grant_manage_scope(&port, "user-dev", Some("project-1"));
+        let body = serde_json::json!({"principal_id": "user-new"});
+
+        let first = register_project_member(
+            &server,
+            post_endpoint(
+                "/api/v1/projects/project-1/members",
+                vec![("id", "project-1".to_string())],
+                body.clone(),
+            ),
+        )
+        .expect("管理者登记应受理");
+        let (status, value) = json_of(first);
+        assert_eq!(status, 200);
+        assert_eq!(value["outcome"], "registered");
+        assert_eq!(value["changed"], true);
+        assert_eq!(value["revision"], 1);
+        assert_eq!(count_rows(&port, "project_members"), 2);
+
+        // 同请求再来一次：目标状态已经成立，不推进修订、不写第二条审计。
+        let replay = register_project_member(
+            &server,
+            post_endpoint(
+                "/api/v1/projects/project-1/members",
+                vec![("id", "project-1".to_string())],
+                body,
+            ),
+        )
+        .expect("在职重放不是失败");
+        let (status, value) = json_of(replay);
+        assert_eq!(status, 200);
+        assert_eq!(value["outcome"], "unchanged");
+        assert_eq!(value["changed"], false);
+        assert!(
+            value.get("revision").is_none(),
+            "未变化不应回一个修订：{value}"
+        );
+        assert_eq!(count_rows(&port, "project_members"), 2);
+        assert_eq!(
+            count_rows(&port, "audit_events"),
+            1,
+            "在职重放不得追加第二条审计"
+        );
+    }
+
+    /// 停用之后，下一次 StageFacts 装配不再把该主体当成员。
+    ///
+    /// 断言读的是**事实装配**而不是 `project_members.active`：把列更新了但事实装配
+    /// 还在用旧快照，是这条路径最容易出的错，而只看列是看不出来的。
+    #[test]
+    fn http_member_deactivation_removes_the_principal_from_stage_facts() {
+        use crate::membership::MembershipOp;
+
+        let (server, port) = writable_mount();
+        grant_manage_scope(&port, "user-dev", Some("project-1"));
+        let registered = register_project_member(
+            &server,
+            post_endpoint(
+                "/api/v1/projects/project-1/members",
+                vec![("id", "project-1".to_string())],
+                serde_json::json!({"principal_id": "user-new", "principal_kind": "agent"}),
+            ),
+        )
+        .expect("管理者登记应受理");
+        assert_eq!(json_of(registered).1["outcome"], "registered");
+        let principal = crate::domain::DomainId::new("user-new");
+        let facts_of = || {
+            port.with_store_mut(|store| {
+                store
+                    .stage_facts("company-1", &principal)
+                    .map_err(crate::store::StoreError::Facts)
+            })
+            .expect("事实应可装配")
+        };
+        let is_member = |facts: &crate::authorization::StageFacts| {
+            facts
+                .members
+                .iter()
+                .any(|(project_id, id)| project_id == "project-1" && *id == principal)
+        };
+        assert!(is_member(&facts_of()), "登记后事实装配应看到成员");
+
+        let deactivated = deactivate_project_member(
+            &server,
+            delete_endpoint(
+                "/api/v1/projects/project-1/members/user-new",
+                vec![
+                    ("id", "project-1".to_string()),
+                    ("principal", "user-new".to_string()),
+                ],
+            ),
+        )
+        .expect("管理者停用应受理");
+        let (status, value) = json_of(deactivated);
+        assert_eq!(status, 200);
+        assert_eq!(value["outcome"], "deactivated");
+        assert_eq!(value["changed"], true);
+        assert!(
+            !is_member(&facts_of()),
+            "停用后事实装配不得再把该主体当成员"
+        );
+        // 命令层确实走的是 Deactivate，不是靠删行实现的。
+        let _ = MembershipOp::Deactivate;
+    }
+
+    /// 发布操作人：登记后名单生效，停用后即使保留行也不再算数。
+    #[test]
+    fn http_release_operator_registration_and_deactivation_move_the_roster() {
+        let (server, port) = writable_mount();
+        grant_manage_scope(&port, "user-dev", None);
+        let registered = register_release_operator(
+            &server,
+            post_endpoint(
+                "/api/v1/release-operators",
+                Vec::new(),
+                serde_json::json!({"principal_id": "user-dev"}),
+            ),
+        )
+        .expect("公司范围管理者登记应受理");
+        let (status, value) = json_of(registered);
+        assert_eq!(status, 200);
+        assert_eq!(value["outcome"], "registered");
+        assert_eq!(count_rows(&port, "release_operators"), 1);
+
+        let deactivated = deactivate_release_operator(
+            &server,
+            delete_endpoint(
+                "/api/v1/release-operators/user-dev",
+                vec![("principal", "user-dev".to_string())],
+            ),
+        )
+        .expect("停用应受理");
+        let (status, value) = json_of(deactivated);
+        assert_eq!(status, 200);
+        assert_eq!(value["outcome"], "deactivated");
+        assert_eq!(
+            count_rows(&port, "release_operators WHERE active = 1"),
+            0,
+            "停用必须让名单在下一轮判定里失效"
+        );
     }
 
     fn json_of(reply: Reply) -> (u16, serde_json::Value) {

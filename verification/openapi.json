@@ -318,6 +318,20 @@
             },
             "type": "array"
           },
+          "correlation_id": {
+            "description": "调用方的关联 ID；缺省由宿主生成。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "description": "判定时刻（审计用）；缺省取宿主当前时刻。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "downstreams_open": {
             "default": false,
             "description": "还有列不出来的下游。同样不参与覆盖判定。",
@@ -429,9 +443,37 @@
             "description": "验收条件（规则修订或人可读条款）。空串表示尚未提供，覆盖结论必然停在待核实。",
             "type": "string"
           },
+          "correlation_id": {
+            "description": "调用方的关联 ID；缺省由宿主生成。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "description": "判定时刻（审计用）；缺省取宿主当前时刻。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "idempotency_key": {
             "description": "命令幂等键。同键不同载荷回 409；与来源身份是两个概念，见 design D2。",
             "type": "string"
+          },
+          "locator": {
+            "description": "来源定位串覆盖。缺省由 `source` 的身份字段派生。\n\n命令行只有一个 `--locator` 字符串，它可能不是 URL、也不是提供方对象 ID；\n派生不出来就只剩「猜一个」和「拒绝」两条路，都不该由调用方承担。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_id": {
+            "description": "负责人的主体 ID。缺省取调用主体——导入的人先兜着，之后再改。",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "project_id": {
             "type": "string"
@@ -445,6 +487,13 @@
               "$ref": "#/components/schemas/TargetRef"
             },
             "type": "array"
+          },
+          "title": {
+            "description": "人可读标题。缺省取定位：空标题会在列表里留一行空白，编个名字又比定位难核对。",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -461,8 +510,25 @@
         "additionalProperties": false,
         "description": "导入结果。",
         "properties": {
+          "candidate_id": {
+            "description": "候选 ID；只在「只有定位、没有身份」时出现。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "created": {
             "description": "`true` 表示本次新建；`false` 表示幂等重放或来源已登记。",
+            "type": "boolean"
+          },
+          "created_candidate": {
+            "type": "boolean"
+          },
+          "created_source": {
+            "type": "boolean"
+          },
+          "created_tracking": {
+            "description": "本次是否新建了跟踪项（重放也算 `true`：当时确实建了）。\n\n与 `created` 分开：`created` 是「本次这条请求产生了新东西」，这个是\n「跟踪项是不是这次导入的产物」。两者在重放时给出相反答案，而操作者两种都要知道。",
             "type": "boolean"
           },
           "gaps": {
@@ -472,6 +538,18 @@
             },
             "type": "array"
           },
+          "replayed": {
+            "default": false,
+            "description": "`true` 表示同一条命令的重放（幂等键命中）。",
+            "type": "boolean"
+          },
+          "source_id": {
+            "description": "来源 ID；只有定位、进了候选时缺省。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "targets": {
             "items": {
               "$ref": "#/components/schemas/TargetCoverage"
@@ -479,23 +557,38 @@
             "type": "array"
           },
           "tracking_id": {
-            "description": "稳定跟踪 ID。重复导入同一来源时返回同一个 ID。",
+            "description": "稳定跟踪 ID。重复导入同一来源时返回同一个 ID。\n\n只有定位、进了候选时没有跟踪项，为空串——不用一个占位 ID 冒充「已可跟踪」。",
             "type": "string"
           }
         },
         "required": [
           "tracking_id",
           "created",
-          "targets",
-          "gaps"
+          "created_tracking",
+          "created_source",
+          "created_candidate"
         ],
         "title": "DeliveryImportResponse",
         "type": "object"
       },
       "DeliveryLinkRequest": {
         "additionalProperties": false,
-        "description": "追加关联请求。\n\n`source` 与 `work_package_revision` **恰好给一个**。不用 `oneOf` 表达：\nOAS 外层由本仓维护，多态请求体会让客户端生成器与校验器分叉（ADR-0004）。\n该约束由实现校验并在 422 里说明，不在 schema 里假装已经表达。",
+        "description": "追加关联请求。\n\n`source` / `source_id` / `work_package_revision` **恰好给一个**。不用 `oneOf` 表达：\nOAS 外层由本仓维护，多态请求体会让客户端生成器与校验器分叉（ADR-0004）。\n该约束由实现校验并在 422 里说明，不在 schema 里假装已经表达。",
         "properties": {
+          "correlation_id": {
+            "description": "调用方的关联 ID；缺省由宿主生成。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "description": "判定时刻（审计用）；缺省取宿主当前时刻。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "expected_version": {
             "description": "期望的跟踪项版本；不一致回 409 并带当前版本。",
             "format": "uint64",
@@ -513,6 +606,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "source_id": {
+            "description": "已登记来源的 ID，直指一条来源。\n\n与 `source` 分开：`source` 是「按身份字段重新派生来源 ID」，只适合手上只有\n连接、对象类型、提供方对象 ID 的调用方；命令行手上只有一个来源 ID（`bod sources`\n打出来的那一个），拿它去凑四个身份字段只能靠猜。",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "targets": {
@@ -545,8 +645,20 @@
             "description": "`false` 表示关系已存在（重复提交），本次没有新增。",
             "type": "boolean"
           },
+          "created_targets": {
+            "description": "本次新建的目标 ID。\n\n早期版本把它留在了契约外，理由是「`appended` 已经说明了有没有写」。\n那是错的：`appended=true` 时目标可能全是命中已有的，而「这条命令当时建了哪个\n客户」恰恰是操作者要核对的东西——让他再去读一次，读到的就是另一个时刻了。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "link_id": {
             "type": "string"
+          },
+          "replayed": {
+            "default": false,
+            "description": "`true` 表示同一条命令的重放（幂等键命中），本次没有第二次写入。\n\n与 `appended=false` 不是一回事：全新提交但关系已在也会 `appended=false`。\n两种都「没写」，但一种是别人先写了，一种是你自己刚写过——补救动作不同。",
+            "type": "boolean"
           },
           "tracking_id": {
             "type": "string"
@@ -905,22 +1017,56 @@
         "additionalProperties": false,
         "description": "草稿装配请求。保存**不产生任何出站副作用**。",
         "properties": {
+          "correlation_id": {
+            "description": "调用方的关联 ID；缺省由宿主生成。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "description": "判定时刻（审计用）；缺省取宿主当前时刻。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "evidence_revision": {
-            "description": "所依据的证据修订。证据变化后这份草稿即失效，需重审。",
+            "default": "",
+            "description": "调用方以为所依据的证据修订。\n\n**不作数**：证据修订由存储层从当前决定性观察派生，派生值在响应里回传。\n保留这个字段是为了让已发布的请求体不失效，也为了让「按哪一版证据写的」这个\n主张留在请求里可查——但它不参与判定，调用方写什么都不改变派生结果。",
             "type": "string"
           },
           "gaps": {
+            "default": [],
             "description": "已知缺口；有缺口时草稿不得声称已修复。",
             "items": {
               "type": "string"
             },
             "type": "array"
           },
+          "idempotency_key": {
+            "description": "命令幂等键。缺省按内容指纹派生，于是「同内容重复保存」自然落回同一份草稿。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "purpose": {
             "description": "答复用途（如 `fixed-notice`、`provided-notice`、`correction`）。",
             "type": "string"
           },
+          "recipients": {
+            "description": "收件人。**字段缺省与显式空数组语义不同**，不能合并：\n\n- 没有这个字段：沿用连接器路径的既有行为，取目标客户 ID 作为收件人；\n- 显式给空数组：调用方在说「不通知任何人」——那不可审，由存储层以\n  `DRAFT_RECIPIENT_REQUIRED` 拒绝。命令行永远走这一条（没写 `--recipient`\n  就是空列表），否则「省略」会替人悄悄决定通知谁。",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "references": {
+            "default": [],
             "description": "逐项引用的证据或回执引用。",
             "items": {
               "type": "string"
@@ -931,17 +1077,14 @@
             "$ref": "#/components/schemas/TargetRef"
           },
           "text": {
+            "default": "",
             "description": "人工编辑的正文；空串表示按规则摘要装配（无模型路径）。",
             "type": "string"
           }
         },
         "required": [
           "target",
-          "purpose",
-          "evidence_revision",
-          "references",
-          "gaps",
-          "text"
+          "purpose"
         ],
         "title": "DraftCreateRequest",
         "type": "object"
@@ -950,6 +1093,9 @@
         "additionalProperties": false,
         "description": "草稿装配结果。",
         "properties": {
+          "authored_by": {
+            "type": "string"
+          },
           "citations": {
             "items": {
               "$ref": "#/components/schemas/DraftCitation"
@@ -965,6 +1111,16 @@
           "evidence_revision": {
             "type": "string"
           },
+          "recorded": {
+            "default": false,
+            "description": "本次是否真的存了一版；`false` 表示与已存那一版逐字段相同。",
+            "type": "boolean"
+          },
+          "replayed": {
+            "default": false,
+            "description": "`true` 表示同一条命令的重放（幂等键命中）。",
+            "type": "boolean"
+          },
           "revision": {
             "description": "草稿修订号。每次保存 +1，发送时必须回传已审的那一版。",
             "format": "uint64",
@@ -973,15 +1129,36 @@
           },
           "status": {
             "$ref": "#/components/schemas/DraftStatus"
+          },
+          "summary": {
+            "default": "",
+            "description": "按规则装配的摘要正文（无模型路径）。人工正文在请求里，不回传。",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "草稿落在哪个客户目标行。",
+            "type": "string"
+          },
+          "tracking_id": {
+            "type": "string"
+          },
+          "version": {
+            "description": "跟踪项版本：草稿附着于跟踪项，但不推进它。",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "draft_id",
           "revision",
           "evidence_revision",
-          "citations",
           "status",
-          "created_at"
+          "created_at",
+          "tracking_id",
+          "target_id",
+          "version",
+          "authored_by"
         ],
         "title": "DraftResponse",
         "type": "object"
@@ -990,6 +1167,20 @@
         "additionalProperties": false,
         "description": "发送意图请求。回传已审的文本修订与证据修订，两者任一过期即 409。",
         "properties": {
+          "correlation_id": {
+            "description": "调用方的关联 ID；缺省由宿主生成。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "description": "判定时刻（审计用）；缺省取宿主当前时刻。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "evidence_revision": {
             "description": "已审的证据修订；与当前证据不一致时不得发出。",
             "type": "string"
@@ -1024,19 +1215,48 @@
           "delivery_status": {
             "$ref": "#/components/schemas/DeliveryStatus"
           },
+          "draft_id": {
+            "type": "string"
+          },
+          "evidence_revision": {
+            "type": "string"
+          },
           "registered": {
             "description": "恒为 `true`：走到这个响应就说明意图已登记。",
+            "type": "boolean"
+          },
+          "replayed": {
+            "default": false,
+            "description": "`true` 表示同键重放，返回首次受理的结果。",
             "type": "boolean"
           },
           "send_intent_id": {
             "description": "发送意图 ID（`outbox_deliveries` 侧的稳定键）。用它去对账，不要重发。",
             "type": "string"
+          },
+          "status": {
+            "default": "",
+            "description": "意图自身的状态（如 `accepted` / `blocked`）。",
+            "type": "string"
+          },
+          "target_channel": {
+            "type": "string"
+          },
+          "text_revision": {
+            "description": "已审的文本修订（回执原样返回，便于核对发的是哪一版）。",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "send_intent_id",
           "registered",
-          "delivery_status"
+          "delivery_status",
+          "draft_id",
+          "text_revision",
+          "evidence_revision",
+          "target_channel"
         ],
         "title": "DraftSendResponse",
         "type": "object"
@@ -1165,6 +1385,77 @@
           "manual-evidence"
         ],
         "type": "string"
+      },
+      "PrincipalChangeResponse": {
+        "additionalProperties": false,
+        "description": "成员/发布操作人的变更回执。\n\n`outcome` 直接暴露命令层的五种结论：`unchanged` / `already-inactive` 不是失败，\n它们说明「目标状态已经成立」，因此 `changed=false` 且 `revision` 为空——\n调用方据此不写第二条审计，也不把修订往前推。",
+        "properties": {
+          "changed": {
+            "type": "boolean"
+          },
+          "correlation_id": {
+            "description": "本次受理的审计关联 ID（宿主生成）。命令层没变时也照样回一个，\n免得调用方以为「没写审计行 = 没被受理」。",
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`registered` / `reactivated` / `unchanged` / `deactivated` / `already-inactive`",
+            "type": "string"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "revision": {
+            "description": "登记与重启用：成员/名单修订；停用：撤权修订。未变化时为空。",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "principal_id",
+          "outcome",
+          "changed",
+          "correlation_id"
+        ],
+        "title": "PrincipalChangeResponse",
+        "type": "object"
+      },
+      "ProjectMemberRequest": {
+        "additionalProperties": false,
+        "description": "项目成员登记（切片 1 / 5.3）。\n\n`principal_kind` 只有 `user` / `agent`：成员资格描述的是「谁能代表这个项目做事」，\n传别的字符串回 422 而不是静默落成 `user`——把「登记一个连接器」写成一个人，\n事后在 `project_members` 里看不出区别。\n\n请求里**没有** `correlation_id` / `decided_at`：两者都由宿主在受理时取当下。\n让调用方给「判定时刻」等于让它挑一个对自己有利的授权时间点（例如把时刻回拨到\n授权失效之前），而这条路径恰恰是管理权限的入口。",
+        "properties": {
+          "principal_id": {
+            "type": "string"
+          },
+          "principal_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "principal_id"
+        ],
+        "title": "ProjectMemberRequest",
+        "type": "object"
+      },
+      "ReleaseOperatorRequest": {
+        "additionalProperties": false,
+        "description": "发布操作人登记（切片 1 / 5.3）。范围是公司，没有项目字段。",
+        "properties": {
+          "principal_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_id"
+        ],
+        "title": "ReleaseOperatorRequest",
+        "type": "object"
       },
       "ResumeGap": {
         "properties": {
@@ -2401,6 +2692,160 @@
         "x-bod-status": "served"
       }
     },
+    "/api/v1/projects/{id}/members": {
+      "post": {
+        "description": "会话密钥 + 会话主体；经 membership::apply 判 ManageScope。非管理者 403 BOD_SCOPE_DENIED 且零行；已在职重放 outcome=unchanged，不推进修订、不写第二条审计",
+        "operationId": "post_api_v1_projects_id_members",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectMemberRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrincipalChangeResponse"
+                }
+              }
+            },
+            "description": "登记结果：`changed=false` 表示目标状态已经成立"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "403": {
+            "description": "调用者对该项目没有 ManageScope"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "422": {
+            "description": "主体类别不成立或主体为空"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "把一个主体登记为项目成员（需要管理范围）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/projects/{id}/members/{principal}": {
+      "delete": {
+        "description": "会话密钥 + 会话主体；停用项目成员。主体身份只从路径取，不接受请求体。非管理者 403 BOD_SCOPE_DENIED；已停用 outcome=already-inactive",
+        "operationId": "delete_api_v1_projects_id_members_principal",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "principal",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrincipalChangeResponse"
+                }
+              }
+            },
+            "description": "停用结果；`revision` 是本次撤权修订"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "403": {
+            "description": "调用者对该项目没有 ManageScope"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "停用一个项目成员（需要管理范围）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
     "/api/v1/projects/{id}/resume": {
       "get": {
         "description": "只允许当前项目内部成员；客户绑定主体、未归属动作及其他项目动作不返回。授权与事实在同一只读快照中读取；撤权即时拒绝。",
@@ -2460,6 +2905,140 @@
           }
         ],
         "summary": "按当前授权读取项目接续视图",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/release-operators": {
+      "post": {
+        "description": "会话密钥 + 会话主体；经 release_operator::apply 判公司范围 ManageScope。非管理者 403 BOD_SCOPE_DENIED 且名单不变",
+        "operationId": "post_api_v1_release_operators",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReleaseOperatorRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrincipalChangeResponse"
+                }
+              }
+            },
+            "description": "登记结果：`changed=false` 表示目标状态已经成立"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "403": {
+            "description": "调用者对该企业没有 ManageScope"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "422": {
+            "description": "主体为空"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "把一个主体登记为发布操作人（需要公司范围管理权）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/release-operators/{principal}": {
+      "delete": {
+        "description": "会话密钥 + 会话主体；停用发布操作人。主体身份只从路径取，不接受请求体",
+        "operationId": "delete_api_v1_release_operators_principal",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "principal",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrincipalChangeResponse"
+                }
+              }
+            },
+            "description": "停用结果；`revision` 是本次撤权修订"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "403": {
+            "description": "调用者对该企业没有 ManageScope"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "停用一个发布操作人（需要公司范围管理权）",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }

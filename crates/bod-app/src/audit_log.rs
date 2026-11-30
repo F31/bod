@@ -157,6 +157,13 @@ pub enum AuditAction {
     RegisterReleaseOperator,
     /// 停用一名发布操作人：置 `active = 0` 并追加撤权修订。范围是一家公司。
     DeactivateReleaseOperator,
+    /// 冷启动把公司范围 `ManageScope` 授给本机账户（切片 1 / 5.3 前置）。
+    ///
+    /// 它改的是**管理权本身**，不是某张名单，所以单独一个动作词：
+    /// 事后要回答「这家公司的第一个管理者是谁、什么时候来的」，
+    /// 只能靠这一行。审计的 `actor` 就是被授权的主体——本机账户给自己授权，
+    /// 这不是自报，而是这条路径唯一诚实的写法。
+    BootstrapCompanyAdmin,
 }
 
 impl AuditAction {
@@ -213,6 +220,7 @@ impl AuditAction {
             Self::DeactivateProjectMember => "deactivate-project-member",
             Self::RegisterReleaseOperator => "register-release-operator",
             Self::DeactivateReleaseOperator => "deactivate-release-operator",
+            Self::BootstrapCompanyAdmin => "bootstrap-company-admin",
         }
     }
 
@@ -270,6 +278,7 @@ impl AuditAction {
             "deactivate-project-member" => Some(Self::DeactivateProjectMember),
             "register-release-operator" => Some(Self::RegisterReleaseOperator),
             "deactivate-release-operator" => Some(Self::DeactivateReleaseOperator),
+            "bootstrap-company-admin" => Some(Self::BootstrapCompanyAdmin),
             _ => None,
         }
     }
@@ -748,6 +757,7 @@ mod tests {
             AuditAction::DeactivateProjectMember,
             AuditAction::RegisterReleaseOperator,
             AuditAction::DeactivateReleaseOperator,
+            AuditAction::BootstrapCompanyAdmin,
         ] {
             assert_eq!(AuditAction::parse(action.as_str()), Some(action));
         }
@@ -787,6 +797,7 @@ mod tests {
             AuditAction::DeactivateProjectMember,
             AuditAction::RegisterReleaseOperator,
             AuditAction::DeactivateReleaseOperator,
+            AuditAction::BootstrapCompanyAdmin,
         ] {
             assert!(!action.is_stage(), "{} 不是阶段动作", action.as_str());
         }
@@ -805,6 +816,7 @@ mod tests {
             AuditAction::DeactivateProjectMember,
             AuditAction::RegisterReleaseOperator,
             AuditAction::DeactivateReleaseOperator,
+            AuditAction::BootstrapCompanyAdmin,
         ] {
             assert!(
                 StageAction::parse(action.as_str()).is_none(),

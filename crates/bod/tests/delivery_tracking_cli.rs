@@ -45,6 +45,17 @@ impl Host {
     fn descriptor(&self) -> &str {
         &self.descriptor
     }
+
+    /// 停掉宿主并将所有权交回调用方。
+    ///
+    /// 用例里有两类「直接写库造状态」的步骤（种成员、追加回滚观察、改验收行），
+    /// 它们与宿主互斥：宿主在跑就握着写锁。与其让这些步骤绕过写路径悄悄改库，
+    /// 不如显式停宿主 → 造状态 → 再起一个（`let host = start_host(&path);` 遮蔽即可）。
+    fn stop(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 impl Drop for Host {
@@ -87,6 +98,14 @@ fn start_host(path: &Path) -> Host {
     let _ = child.kill();
     let _ = child.wait();
     panic!("宿主未在 20 s 内写出描述文件");
+}
+
+/// 建一个空库（跑完迁移），等价于「这台机器上已经有业务库」。
+///
+/// 宿主不建库：它在既有库上取写租约。所以「第一条交付记录」得先有一个库——
+/// 这一步留在用例里，是为了让「谁建库」这件事在测试中也是显式的。
+fn create_empty_db(path: &Path) {
+    let _ = SqliteStore::open(path, &BodConfig::default()).expect("应可建库");
 }
 
 /// 一个已覆盖的目标：部署被观察、验证通过、开关同步、人群已知、制品摘要齐全。
@@ -353,6 +372,127 @@ fn observe_without_a_host_refuses_and_creates_nothing() {
     assert!(!path.exists(), "没有宿主时不得打开/创建数据库");
 }
 
+/// 五条写命令在**没有宿主**时也必须拒绝，且一个字节都不碰库。
+///
+/// 判据不是「退出码非 0」：真正的失败是「先建库、再抱怨没有宿主」——
+/// 那会把一台还没有业务库的机器变成「有一个空库」的机器，而空库会让人以为
+/// 交付跟踪已经初始化过了。
+#[test]
+fn write_commands_without_a_host_refuse_and_create_nothing() {
+    let path = db_path();
+    assert!(!path.exists(), "前置应为不存在的路径");
+    let descriptor = path.with_extension("host").join("host.endpoint.json");
+    assert!(!descriptor.exists());
+    let desc = descriptor.to_string_lossy().to_string();
+
+    // 每条都带齐必填参数：缺参数会在本地先被挡下，就测不到「没有宿主」这一层。
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "import",
+            vec![
+                "tracking",
+                "import",
+                "--key",
+                "k-1",
+                "--project",
+                "project-1",
+                "--locator",
+                "acme/web#318",
+            ],
+        ),
+        (
+            "link",
+            vec![
+                "tracking",
+                "link",
+                "--id",
+                "dt-1",
+                "--key",
+                "k-1",
+                "--expected-version",
+                "1",
+                "--work-package",
+                "wp-1",
+            ],
+        ),
+        (
+            "draft",
+            vec![
+                "tracking",
+                "draft",
+                "--id",
+                "dt-1",
+                "--key",
+                "k-1",
+                "--purpose",
+                "fixed-notice",
+                "--target",
+                "acme:prod:web",
+                "--recipient",
+                "ops@acme",
+            ],
+        ),
+        (
+            "send",
+            vec![
+                "tracking",
+                "send",
+                "--id",
+                "dt-1",
+                "--draft",
+                "dd-1",
+                "--key",
+                "k-1",
+                "--text-revision",
+                "1",
+                "--evidence-revision",
+                "rev-1",
+                "--target-channel",
+                "channel-acme",
+            ],
+        ),
+        (
+            "correct",
+            vec![
+                "tracking",
+                "correct",
+                "--id",
+                "dt-1",
+                "--key",
+                "k-1",
+                "--previous",
+                "si-1",
+                "--operation",
+                "withdraw",
+                "--reason",
+                "依据被撤回",
+                "--target",
+                "acme:prod:web",
+            ],
+        ),
+    ];
+
+    for (name, command) in cases {
+        // `--descriptor` 紧跟在子命令之后：位置不敏感，但放在最前面读起来最省事。
+        let mut args: Vec<&str> = command[..2].to_vec();
+        args.extend_from_slice(&["--descriptor", &desc]);
+        args.extend_from_slice(&command[2..]);
+        let (code, stdout, stderr) = run(&args);
+        assert_ne!(code, 0, "{name} 没有宿主必须失败，实际 stdout：{stdout}");
+        assert!(stdout.is_empty(), "{name} 失败不该写半份结果：{stdout}");
+        assert!(
+            stderr.contains("BOD_HOST_UNAVAILABLE"),
+            "{name} 要带稳定码：{stderr}"
+        );
+        assert!(
+            stderr.contains("bod serve"),
+            "{name} 的提示要给出下一步（起宿主）：{stderr}"
+        );
+        assert!(!path.exists(), "{name} 不得打开/创建数据库");
+        assert!(!descriptor.exists(), "{name} 不得写出描述文件");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 后补的内部工作包（P8 3.4）
 // ---------------------------------------------------------------------------
@@ -555,9 +695,11 @@ fn run_as(user: &str, args: &[&str]) -> (i32, String, String) {
 
 /// 造一条「本机主体是本项目成员」的事实。
 ///
-/// `project_members` 至今**没有生产写入者**（B3 之后才有入口），所以只能直接写 SQL。
-/// 用库层 API 假装有写入者会把那个缺口掩盖掉——而「允许动作判定读不到事实」
-/// 与「这个人没有权限」在界面上长得一样，正是最容易糊过去的地方。
+/// `project_members` 的生产入口是 `bod member add`（切片 1 / 5.3），用例仍直接写这一行，
+/// 因为入口自己要先有管理者授权：从空库走到「有一个成员」，得先种 `grants`、起宿主、
+/// 再跑 `member add`——那是 5.3 用例要证明的事，不是这些用例的前置。
+/// 反过来说，也不会用库层 `membership::apply` 假装写入：那样会把「判定读不到事实」
+/// 与「这个人没有权限」混成一样，而这两件事在界面上长得一模一样。
 fn seed_project_member(path: &Path, principal: &str, project: &str) {
     let conn = rusqlite::Connection::open(path).expect("应能打开库");
     conn.execute(
@@ -569,12 +711,12 @@ fn seed_project_member(path: &Path, principal: &str, project: &str) {
     .expect("成员资格应可写入");
 }
 
-fn import_args<'a>(db: &'a str, key: &'a str, locator: &'a str) -> Vec<&'a str> {
+fn import_args<'a>(host: &'a Host, key: &'a str, locator: &'a str) -> Vec<&'a str> {
     vec![
         "tracking",
         "import",
-        "--db",
-        db,
+        "--descriptor",
+        host.descriptor(),
         "--key",
         key,
         "--project",
@@ -597,9 +739,12 @@ fn import_args<'a>(db: &'a str, key: &'a str, locator: &'a str) -> Vec<&'a str> 
 #[test]
 fn import_creates_a_tracked_source_and_replays_on_retry() {
     let path = db_path();
+    // 宿主不建库：先在既有库上取租约。这条用例本来就没有预置状态，建一个空库即可。
+    create_empty_db(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     let db = path.to_string_lossy().to_string();
-
-    let (code, stdout, stderr) = run_as(CLI_USER, &import_args(&db, "k-1", "acme/web#318"));
+    let host = start_host(&path);
+    let (code, stdout, stderr) = run_as(CLI_USER, &import_args(&host, "k-1", "acme/web#318"));
     assert_eq!(code, 0, "stderr: {stderr}");
     let first: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
     assert_eq!(
@@ -619,7 +764,7 @@ fn import_creates_a_tracked_source_and_replays_on_retry() {
     );
 
     // 重试：同键同载荷 → 重放。`created_*` 保留首次执行的事实，`replayed` 说本次。
-    let (code, stdout, stderr) = run_as(CLI_USER, &import_args(&db, "k-1", "acme/web#318"));
+    let (code, stdout, stderr) = run_as(CLI_USER, &import_args(&host, "k-1", "acme/web#318"));
     assert_eq!(code, 0, "stderr: {stderr}");
     let replay: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
     assert_eq!(replay["replayed"], serde_json::json!(true), "{stdout}");
@@ -631,7 +776,7 @@ fn import_creates_a_tracked_source_and_replays_on_retry() {
     );
 
     // 换键导同一个对象（同一五元组）：命中已有来源与跟踪关系，不建第二项。
-    let (code, stdout, stderr) = run_as(CLI_USER, &import_args(&db, "k-2", "acme/web#318"));
+    let (code, stdout, stderr) = run_as(CLI_USER, &import_args(&host, "k-2", "acme/web#318"));
     assert_eq!(code, 0, "stderr: {stderr}");
     let second: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
     assert_eq!(
@@ -673,11 +818,14 @@ fn import_creates_a_tracked_source_and_replays_on_retry() {
 #[test]
 fn import_with_a_different_payload_under_the_same_key_is_refused() {
     let path = db_path();
+    create_empty_db(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     let db = path.to_string_lossy().to_string();
-    let (code, _, stderr) = run_as(CLI_USER, &import_args(&db, "k-1", "acme/web#318"));
+    let host = start_host(&path);
+    let (code, _, stderr) = run_as(CLI_USER, &import_args(&host, "k-1", "acme/web#318"));
     assert_eq!(code, 0, "stderr: {stderr}");
 
-    let (code, stdout, stderr) = run_as(CLI_USER, &import_args(&db, "k-1", "acme/web#319"));
+    let (code, stdout, stderr) = run_as(CLI_USER, &import_args(&host, "k-1", "acme/web#319"));
     assert_ne!(code, 0, "同键换载荷必须失败，实际 stdout：{stdout}");
     assert!(stdout.is_empty(), "失败不该往 stdout 写半份结果：{stdout}");
     assert!(
@@ -697,17 +845,17 @@ fn import_with_a_different_payload_under_the_same_key_is_refused() {
 }
 
 /// `--as` 被明确拒绝，而不是「不认识」——它看起来太合理了，静默忽略更危险。
+///
+/// 这里刻意**不**给 `--db`：`--db` 现在自己也会被拒，先撞上它就测不到 `--as` 了。
+/// 断言「不建库」仍然成立：参数解析阶段就失败，比连宿主更早。
 #[test]
 fn import_refuses_a_self_reported_subject() {
     let path = db_path();
-    let db = path.to_string_lossy().to_string();
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "import",
-            "--db",
-            &db,
             "--key",
             "k-1",
             "--project",
@@ -786,7 +934,7 @@ fn the_command_named_in_the_entry_table_actually_exists() {
 // 请求体可以携带。这一组用例钉住的是**入口的语义**，不是写原语（后者在 store 用例里）。
 
 fn link_args<'a>(
-    db: &'a str,
+    host: &'a Host,
     key: &'a str,
     flag: &'a str,
     value: &'a str,
@@ -795,8 +943,8 @@ fn link_args<'a>(
     vec![
         "tracking",
         "link",
-        "--db",
-        db,
+        "--descriptor",
+        host.descriptor(),
         "--id",
         "dt-1",
         "--key",
@@ -817,11 +965,13 @@ fn link_args<'a>(
 fn link_appends_a_work_package_and_bumps_the_version() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     let db = path.to_string_lossy().to_string();
 
+    let host = start_host(&path);
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &link_args(&db, "k-1", "--work-package", "wp-17", "1"),
+        &link_args(&host, "k-1", "--work-package", "wp-17", "1"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -856,18 +1006,20 @@ fn link_appends_a_work_package_and_bumps_the_version() {
 fn link_refuses_a_stale_expected_version_and_names_the_current_one() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     let db = path.to_string_lossy().to_string();
 
+    let host = start_host(&path);
     let (code, _, stderr) = run_as(
         CLI_USER,
-        &link_args(&db, "k-1", "--work-package", "wp-17", "1"),
+        &link_args(&host, "k-1", "--work-package", "wp-17", "1"),
     );
     assert_eq!(code, 0, "第一次追加应成功，stderr: {stderr}");
 
     // 拿旧版本再追加另一条：版本已经变成 2，这条命令是照着 v1 的状态做的决定。
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &link_args(&db, "k-2", "--work-package", "wp-99", "1"),
+        &link_args(&host, "k-2", "--work-package", "wp-99", "1"),
     );
     assert_ne!(code, 0, "过期版本必须拒绝，实际 stdout：{stdout}");
     assert!(stdout.is_empty(), "失败不该往 stdout 写半份结果：{stdout}");
@@ -896,23 +1048,24 @@ fn link_refuses_a_stale_expected_version_and_names_the_current_one() {
 fn link_replays_the_first_result_not_todays_version() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
 
     let (code, _, stderr) = run_as(
         CLI_USER,
-        &link_args(&db, "k-1", "--work-package", "wp-17", "1"),
+        &link_args(&host, "k-1", "--work-package", "wp-17", "1"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     // 再追加一条，把当前版本推到 3。
     let (code, _, stderr) = run_as(
         CLI_USER,
-        &link_args(&db, "k-2", "--work-package", "wp-18", "2"),
+        &link_args(&host, "k-2", "--work-package", "wp-18", "2"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &link_args(&db, "k-1", "--work-package", "wp-17", "1"),
+        &link_args(&host, "k-1", "--work-package", "wp-17", "1"),
     );
     assert_eq!(code, 0, "重放不是错误，stderr: {stderr}");
     let replay: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -934,15 +1087,14 @@ fn link_replays_the_first_result_not_todays_version() {
 fn link_requires_exactly_one_reference() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    seed_project_member(&path, CLI_USER, "project-1");
 
+    // 引用二选一在本地就判掉：这条用例不需要宿主，也不需要先连上谁。
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "link",
-            "--db",
-            &db,
             "--id",
             "dt-1",
             "--key",
@@ -962,8 +1114,6 @@ fn link_requires_exactly_one_reference() {
         &[
             "tracking",
             "link",
-            "--db",
-            &db,
             "--id",
             "dt-1",
             "--key",
@@ -988,15 +1138,14 @@ fn link_requires_exactly_one_reference() {
 fn link_refuses_to_guess_the_expected_version() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    seed_project_member(&path, CLI_USER, "project-1");
 
+    // 缺期望版本同样在本地判掉：拒的理由是「不许替调用方读」，与宿主无关。
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "link",
-            "--db",
-            &db,
             "--id",
             "dt-1",
             "--key",
@@ -1021,15 +1170,17 @@ fn link_refuses_to_guess_the_expected_version() {
 fn link_creates_missing_targets_by_identity() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     let db = path.to_string_lossy().to_string();
+    let host = start_host(&path);
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "link",
-            "--db",
-            &db,
+            "--descriptor",
+            host.descriptor(),
             "--id",
             "dt-1",
             "--key",
@@ -1424,12 +1575,12 @@ fn observe_replays_without_duplicating_the_timeline() {
 // 这一组用例钉的是「保存草稿」这件事的边界：证据修订由事实派生、结论不被起草改动、
 // 库里多一行草稿但没有任何出站意图。发送（7.5.3.5）是另一个命令，不在这里。
 
-fn draft_args<'a>(db: &'a str, key: &'a str, text: &'a str) -> Vec<&'a str> {
+fn draft_args<'a>(host: &'a Host, key: &'a str, text: &'a str) -> Vec<&'a str> {
     vec![
         "tracking",
         "draft",
-        "--db",
-        db,
+        "--descriptor",
+        host.descriptor(),
         "--id",
         "dt-1",
         "--key",
@@ -1497,8 +1648,10 @@ fn table_count(path: &Path, table: &str) -> i64 {
 fn draft_saves_without_outbound_and_uses_the_current_evidence_revision() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     let db = path.to_string_lossy().to_string();
 
+    let host = start_host(&path);
     let before = run_as(
         CLI_USER,
         &["tracking", "--db", &db, "--id", "dt-1", "--json"],
@@ -1507,7 +1660,7 @@ fn draft_saves_without_outbound_and_uses_the_current_evidence_revision() {
     let view: serde_json::Value = serde_json::from_str(&before.1).expect("应输出合法 JSON");
     let verdict_before = view["targets"][0]["verdict"].clone();
 
-    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&db, "k-draft-1", "人工正文"));
+    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&host, "k-draft-1", "人工正文"));
     assert_eq!(code, 0, "stderr: {stderr}");
     let draft: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
     assert!(
@@ -1544,9 +1697,10 @@ fn draft_saves_without_outbound_and_uses_the_current_evidence_revision() {
 fn draft_without_text_uses_the_rule_summary() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
 
-    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&db, "k-draft-2", ""));
+    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&host, "k-draft-2", ""));
     assert_eq!(code, 0, "stderr: {stderr}");
     let draft: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
     let summary = draft["summary"].as_str().expect("摘要应是字符串");
@@ -1560,9 +1714,10 @@ fn draft_without_text_uses_the_rule_summary() {
 fn draft_replays_and_dedups_by_content() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
 
-    let args = draft_args(&db, "k-draft-replay", "同一份正文");
+    let args = draft_args(&host, "k-draft-replay", "同一份正文");
     let (code, stdout, stderr) = run_as(CLI_USER, &args);
     assert_eq!(code, 0, "stderr: {stderr}");
     let first: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -1576,7 +1731,7 @@ fn draft_replays_and_dedups_by_content() {
         "重放返回当时结果"
     );
 
-    let other_key_args = draft_args(&db, "k-draft-other", "同一份正文");
+    let other_key_args = draft_args(&host, "k-draft-other", "同一份正文");
     let (code, stdout, stderr) = run_as(CLI_USER, &other_key_args);
     assert_eq!(code, 0, "stderr: {stderr}");
     let repeated: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -1589,9 +1744,10 @@ fn draft_replays_and_dedups_by_content() {
 fn draft_refuses_a_target_without_evidence_and_names_the_fix() {
     let path = db_path();
     seed_without_evidence(&path);
-    let db = path.to_string_lossy().to_string();
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
 
-    let (code, _stdout, stderr) = run_as(CLI_USER, &draft_args(&db, "k-draft-no-evidence", ""));
+    let (code, _stdout, stderr) = run_as(CLI_USER, &draft_args(&host, "k-draft-no-evidence", ""));
     assert_ne!(code, 0, "没有证据必须拒绝");
     assert!(stderr.contains("DRAFT_NO_EVIDENCE"), "stderr: {stderr}");
     assert!(
@@ -1606,8 +1762,9 @@ fn draft_refuses_a_target_without_evidence_and_names_the_fix() {
 fn draft_refuses_an_unlinked_target_and_names_the_fix() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
-    let mut args = draft_args(&db, "k-draft-unlinked", "");
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
+    let mut args = draft_args(&host, "k-draft-unlinked", "");
     let pos = args
         .iter()
         .position(|item| *item == "acme:prod:web")
@@ -1631,9 +1788,10 @@ fn draft_refuses_an_unlinked_target_and_names_the_fix() {
 fn draft_refuses_empty_recipients_self_reported_subject_and_multiple_targets() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
 
-    let mut no_recipient = draft_args(&db, "k-draft-no-recipient", "");
+    let mut no_recipient = draft_args(&host, "k-draft-no-recipient", "");
     let pos = no_recipient
         .iter()
         .position(|item| *item == "--recipient")
@@ -1646,13 +1804,13 @@ fn draft_refuses_empty_recipients_self_reported_subject_and_multiple_targets() {
         "stderr: {stderr}"
     );
 
-    let mut self_reported = draft_args(&db, "k-draft-self", "");
+    let mut self_reported = draft_args(&host, "k-draft-self", "");
     self_reported.extend_from_slice(&["--as", "someone-else"]);
     let (code, _stdout, stderr) = run_as(CLI_USER, &self_reported);
     assert_ne!(code, 0);
     assert!(stderr.contains("不接受 --as"), "stderr: {stderr}");
 
-    let mut two_targets = draft_args(&db, "k-draft-two", "");
+    let mut two_targets = draft_args(&host, "k-draft-two", "");
     two_targets.extend_from_slice(&["--target", "acme:prod:api"]);
     let (code, _stdout, stderr) = run_as(CLI_USER, &two_targets);
     assert_ne!(code, 0);
@@ -1664,13 +1822,14 @@ fn draft_refuses_empty_recipients_self_reported_subject_and_multiple_targets() {
 fn draft_edit_bumps_revision_on_the_same_draft_id() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
 
-    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&db, "k-draft-r1", "第一版"));
+    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&host, "k-draft-r1", "第一版"));
     assert_eq!(code, 0, "stderr: {stderr}");
     let first: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
 
-    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&db, "k-draft-r2", "第二版"));
+    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(&host, "k-draft-r2", "第二版"));
     assert_eq!(code, 0, "stderr: {stderr}");
     let edited: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
 
@@ -1697,8 +1856,8 @@ fn seed_release_operator(path: &Path) {
     .expect("发布操作人应可登记");
 }
 
-fn create_draft_via_cli(db: &str, key: &str, text: &str) -> (String, u64, String) {
-    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(db, key, text));
+fn create_draft_via_cli(host: &Host, key: &str, text: &str) -> (String, u64, String) {
+    let (code, stdout, stderr) = run_as(CLI_USER, &draft_args(host, key, text));
     assert_eq!(code, 0, "stderr: {stderr}");
     let draft: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
     (
@@ -1715,7 +1874,7 @@ fn create_draft_via_cli(db: &str, key: &str, text: &str) -> (String, u64, String
 }
 
 fn send_args<'a>(
-    db: &'a str,
+    host: &'a Host,
     key: &'a str,
     draft_id: &'a str,
     revision: u64,
@@ -1724,8 +1883,8 @@ fn send_args<'a>(
     vec![
         "tracking",
         "send",
-        "--db",
-        db,
+        "--descriptor",
+        host.descriptor(),
         "--id",
         "dt-1",
         "--draft",
@@ -1779,13 +1938,14 @@ fn append_rollback(path: &Path) {
 fn send_registers_an_intent_without_external_effect() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
-    let db = path.to_string_lossy().to_string();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-1", "人工正文");
+    let host = start_host(&path);
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-1", "人工正文");
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &send_args(&db, "k-send-1", &draft, revision, &evidence),
+        &send_args(&host, "k-send-1", &draft, revision, &evidence),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -1821,10 +1981,11 @@ fn send_registers_an_intent_without_external_effect() {
 fn send_replay_returns_the_first_intent() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
-    let db = path.to_string_lossy().to_string();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-2", "人工正文");
-    let args = send_args(&db, "k-send-replay", &draft, revision, &evidence);
+    let host = start_host(&path);
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-2", "人工正文");
+    let args = send_args(&host, "k-send-replay", &draft, revision, &evidence);
 
     let (code, stdout, stderr) = run_as(CLI_USER, &args);
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -1842,12 +2003,13 @@ fn send_replay_returns_the_first_intent() {
 fn send_requires_release_operator() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-3", "人工正文");
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-3", "人工正文");
 
     let (code, _stdout, stderr) = run_as(
         CLI_USER,
-        &send_args(&db, "k-send-no-release", &draft, revision, &evidence),
+        &send_args(&host, "k-send-no-release", &draft, revision, &evidence),
     );
     assert_ne!(code, 0, "没有发布授权必须拒绝");
     assert!(
@@ -1866,13 +2028,14 @@ fn send_requires_release_operator() {
 fn send_rejects_a_stale_text_revision() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
-    let db = path.to_string_lossy().to_string();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-4", "人工正文");
+    let host = start_host(&path);
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-4", "人工正文");
 
     let (code, _stdout, stderr) = run_as(
         CLI_USER,
-        &send_args(&db, "k-send-stale", &draft, revision + 1, &evidence),
+        &send_args(&host, "k-send-stale", &draft, revision + 1, &evidence),
     );
     assert_ne!(code, 0);
     assert!(
@@ -1887,12 +2050,14 @@ fn send_rejects_a_stale_text_revision() {
 fn send_check_blocks_after_a_post_enqueue_rollback() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
     let db = path.to_string_lossy().to_string();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-5", "人工正文");
+    let host = start_host(&path);
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-5", "人工正文");
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &send_args(&db, "k-send-check", &draft, revision, &evidence),
+        &send_args(&host, "k-send-check", &draft, revision, &evidence),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -1994,12 +2159,14 @@ fn a_refused_send_check_leaves_a_denial_audit_and_no_state_change() {
 fn send_check_ready_explicitly_says_nothing_was_sent() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
     let db = path.to_string_lossy().to_string();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-6", "人工正文");
+    let host = start_host(&path);
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-6", "人工正文");
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &send_args(&db, "k-send-check-ready", &draft, revision, &evidence),
+        &send_args(&host, "k-send-check-ready", &draft, revision, &evidence),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -2036,12 +2203,14 @@ fn send_check_ready_explicitly_says_nothing_was_sent() {
 fn send_reconcile_unknown_never_resends() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
     let db = path.to_string_lossy().to_string();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-7", "人工正文");
+    let host = start_host(&path);
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-7", "人工正文");
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &send_args(&db, "k-send-reconcile", &draft, revision, &evidence),
+        &send_args(&host, "k-send-reconcile", &draft, revision, &evidence),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -2081,12 +2250,14 @@ fn send_reconcile_unknown_never_resends() {
 fn send_reconcile_rejects_delivered_and_reviews_not_dispatched() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
     let db = path.to_string_lossy().to_string();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-8", "人工正文");
+    let host = start_host(&path);
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-8", "人工正文");
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &send_args(&db, "k-send-reconcile-2", &draft, revision, &evidence),
+        &send_args(&host, "k-send-reconcile-2", &draft, revision, &evidence),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -2189,14 +2360,15 @@ fn a_refused_reconcile_leaves_a_denial_audit() {
 fn send_blocks_before_acceptance_and_persists_the_review_state() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
-    let db = path.to_string_lossy().to_string();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-9", "人工正文");
+    let host = start_host(&path);
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-9", "人工正文");
     append_rollback(&path);
 
     let (code, _stdout, stderr) = run_as(
         CLI_USER,
-        &send_args(&db, "k-send-pre-block", &draft, revision, &evidence),
+        &send_args(&host, "k-send-pre-block", &draft, revision, &evidence),
     );
     assert_ne!(code, 0, "旧证据的草稿不能受理");
     assert!(stderr.contains("SEND_EVIDENCE_CHANGED"), "stderr: {stderr}");
@@ -2217,23 +2389,27 @@ fn send_blocks_before_acceptance_and_persists_the_review_state() {
 fn correct_appends_a_withdrawal_without_resending_the_answer() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
-    let db = path.to_string_lossy().to_string();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-correct-draft", "原答复正文");
+    let host = start_host(&path);
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "k-correct-draft", "原答复正文");
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &send_args(&db, "k-correct-send", &draft, revision, &evidence),
+        &send_args(&host, "k-correct-send", &draft, revision, &evidence),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
     let intent = sent["send_intent_id"].as_str().expect("应有意图 ID");
+    // 回滚观察是「直接写库造状态」：宿主在跑就握着写锁，先停它、写完再起回来。
+    host.stop();
     append_rollback(&path);
+    let host = start_host(&path);
 
     let args = vec![
         "tracking",
         "correct",
-        "--db",
-        db.as_str(),
+        "--descriptor",
+        host.descriptor(),
         "--id",
         "dt-1",
         "--key",
@@ -2586,7 +2762,7 @@ fn seed_two_customers(path: &Path) {
 }
 
 fn draft_for_args<'a>(
-    db: &'a str,
+    host: &'a Host,
     key: &'a str,
     target: &'a str,
     purpose: &'a str,
@@ -2595,8 +2771,8 @@ fn draft_for_args<'a>(
     vec![
         "tracking",
         "draft",
-        "--db",
-        db,
+        "--descriptor",
+        host.descriptor(),
         "--id",
         "dt-1",
         "--key",
@@ -2613,15 +2789,22 @@ fn draft_for_args<'a>(
     ]
 }
 
-/// 场景 1：零 Agent 导入同一 PR，两名负责人各带幂等键提交。
-/// 对应 spec：`零 Agent 导入已合并的 PR` / `两人并发导入同一来源` / `仅有 PR 时仍待补证`。
+/// 场景 1：零 Agent 导入同一 PR，两个幂等键各提交一次，落回同一条跟踪项。
+///
+/// 切片 1 之后主体由**宿主**决定（同一台机器 = 同一个本机账户），所以「两名负责人」
+/// 在命令行上不再可表达：这里钉住的是「同一来源、两个键、一条跟踪关系」，不是两个身份。
+/// 两个主体要两个宿主（各自的库）或未来的远程入口——这条限制写在 tasks.md 的 5.1 进展里。
 #[test]
 fn acceptance_sb01_zero_agent_import_and_two_owners_one_source() {
     let path = db_path();
+    create_empty_db(&path);
+    // 导入写的是调用方**点名**的项目：本机账户得先在这个项目里，否则是缺权拒绝。
+    seed_project_member(&path, CLI_USER, "project-1");
     let db = path.to_string_lossy().to_string();
     let mut tracking_id = String::new();
-    for (user, key) in [("alice", "sb01-a"), ("bob", "sb01-b")] {
-        let (code, stdout, stderr) = run_as(user, &import_args(&db, key, "acme/web#318"));
+    let host = start_host(&path);
+    for key in ["sb01-a", "sb01-b"] {
+        let (code, stdout, stderr) = run_as(CLI_USER, &import_args(&host, key, "acme/web#318"));
         assert_eq!(code, 0, "stderr: {stderr}");
         let value: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
         if key == "sb01-a" {
@@ -2687,10 +2870,12 @@ fn acceptance_sb01_zero_agent_import_and_two_owners_one_source() {
 fn acceptance_sb02_work_package_added_after_import_is_unique_and_readable() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     let db = path.to_string_lossy().to_string();
+    let host = start_host(&path);
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &link_args(&db, "sb02", "--work-package", "wp-318", "1"),
+        &link_args(&host, "sb02", "--work-package", "wp-318", "1"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let first: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -2698,7 +2883,7 @@ fn acceptance_sb02_work_package_added_after_import_is_unique_and_readable() {
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &link_args(&db, "sb02", "--work-package", "wp-318", "1"),
+        &link_args(&host, "sb02", "--work-package", "wp-318", "1"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let replay: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -2734,8 +2919,10 @@ fn acceptance_sb02_work_package_added_after_import_is_unique_and_readable() {
 fn acceptance_sb03_covered_a_and_offline_b_get_distinct_answers() {
     let path = db_path();
     seed_two_customers(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     let db = path.to_string_lossy().to_string();
 
+    let host = start_host(&path);
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &["tracking", "--db", &db, "--id", "dt-1", "--json"],
@@ -2756,7 +2943,7 @@ fn acceptance_sb03_covered_a_and_offline_b_get_distinct_answers() {
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &draft_for_args(&db, "sb03-a", "acme:prod:web", "fixed-notice", ""),
+        &draft_for_args(&host, "sb03-a", "acme:prod:web", "fixed-notice", ""),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let a: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -2764,7 +2951,7 @@ fn acceptance_sb03_covered_a_and_offline_b_get_distinct_answers() {
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &draft_for_args(&db, "sb03-b", "beta:prod:web", "provided-notice", ""),
+        &draft_for_args(&host, "sb03-b", "beta:prod:web", "provided-notice", ""),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(
@@ -2780,12 +2967,15 @@ fn acceptance_sb03_covered_a_and_offline_b_get_distinct_answers() {
 fn acceptance_sb04_same_evidence_same_verdict_with_and_without_internal_anchor() {
     let external_db = db_path();
     seed(&external_db);
+    seed_project_member(&external_db, CLI_USER, "project-1");
     let internal_db = db_path();
     seed(&internal_db);
-    let internal = internal_db.to_string_lossy().to_string();
+    seed_project_member(&internal_db, CLI_USER, "project-1");
+    // 两个库两个宿主：`--descriptor` 一次只指向一个宿主，主体与写锁都按宿主算。
+    let internal_host = start_host(&internal_db);
     let (code, _, stderr) = run_as(
         CLI_USER,
-        &link_args(&internal, "sb04", "--work-package", "wp-318", "1"),
+        &link_args(&internal_host, "sb04", "--work-package", "wp-318", "1"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
 
@@ -2823,12 +3013,13 @@ fn acceptance_sb05_rollback_blocks_both_points_and_corrects_only_a() {
     // 生效点一：受理前失效 → 拒绝，且不留任何待发意图或 outbox 行。
     let before_path = db_path();
     seed_two_customers(&before_path);
+    seed_project_member(&before_path, CLI_USER, "project-1");
     seed_release_operator(&before_path);
-    let before_db = before_path.to_string_lossy().to_string();
+    let host = start_host(&before_path);
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &draft_for_args(
-            &before_db,
+            &host,
             "sb05-before-draft",
             "acme:prod:web",
             "fixed-notice",
@@ -2837,11 +3028,14 @@ fn acceptance_sb05_rollback_blocks_both_points_and_corrects_only_a() {
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let before_draft: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    // 回滚观察是「直接写库造状态」：宿主在跑就握着写锁，先停它、写完再起回来。
+    host.stop();
     append_rollback(&before_path);
+    let host = start_host(&before_path);
     let (code, _, stderr) = run_as(
         CLI_USER,
         &send_args(
-            &before_db,
+            &host,
             "sb05-before-send",
             before_draft["draft_id"].as_str().expect("应有 ID"),
             before_draft["revision"].as_u64().expect("应有修订"),
@@ -2858,12 +3052,15 @@ fn acceptance_sb05_rollback_blocks_both_points_and_corrects_only_a() {
     // 生效点二：入队后、出站前失效 → 阻断并转待重审，outbox 行保留可查。
     let path = db_path();
     seed_two_customers(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
     let db = path.to_string_lossy().to_string();
+    // 这个库要有自己的宿主：`--descriptor` 指向哪个宿主，写就落在它的库上。
+    let host = start_host(&path);
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &draft_for_args(
-            &db,
+            &host,
             "sb05-queued-draft",
             "acme:prod:web",
             "fixed-notice",
@@ -2875,7 +3072,7 @@ fn acceptance_sb05_rollback_blocks_both_points_and_corrects_only_a() {
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &send_args(
-            &db,
+            &host,
             "sb05-queued-send",
             queued_draft["draft_id"].as_str().expect("应有 ID"),
             queued_draft["revision"].as_u64().expect("应有修订"),
@@ -2889,6 +3086,8 @@ fn acceptance_sb05_rollback_blocks_both_points_and_corrects_only_a() {
     let intent = queued["send_intent_id"].as_str().expect("应有意图 ID");
     assert_eq!(table_count(&path, "outbox_deliveries"), 1);
 
+    // 入队之后要把库改回「证据已失效」：同样得先停宿主。
+    host.stop();
     append_rollback(&path);
     let (code, _, stderr) = run_as(
         CLI_USER,
@@ -2913,11 +3112,13 @@ fn acceptance_sb05_rollback_blocks_both_points_and_corrects_only_a() {
         "pending-review"
     );
 
+    // 更正也走宿主：send-check 那条直连命令用完再起回来。
+    let host = start_host(&path);
     let correct = vec![
         "tracking",
         "correct",
-        "--db",
-        db.as_str(),
+        "--descriptor",
+        host.descriptor(),
         "--id",
         "dt-1",
         "--key",
@@ -2968,12 +3169,14 @@ fn acceptance_sb05_rollback_blocks_both_points_and_corrects_only_a() {
 fn acceptance_sb06_lost_receipt_then_revocation_never_resends() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
     let db = path.to_string_lossy().to_string();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "sb06-draft", "人工正文");
+    let host = start_host(&path);
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "sb06-draft", "人工正文");
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &send_args(&db, "sb06-send", &draft, revision, &evidence),
+        &send_args(&host, "sb06-send", &draft, revision, &evidence),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -3048,16 +3251,18 @@ fn acceptance_sb06_lost_receipt_then_revocation_never_resends() {
 fn acceptance_sb07_rule_summary_without_model_and_legacy_links_stay_readable() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     let db = path.to_string_lossy().to_string();
+    let host = start_host(&path);
     let (code, _, stderr) = run_as(
         CLI_USER,
-        &link_args(&db, "sb07", "--work-package", "wp-legacy", "1"),
+        &link_args(&host, "sb07", "--work-package", "wp-legacy", "1"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &draft_for_args(&db, "sb07-draft", "acme:prod:web", "fixed-notice", ""),
+        &draft_for_args(&host, "sb07-draft", "acme:prod:web", "fixed-notice", ""),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let draft: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -3108,12 +3313,13 @@ fn audit_count(path: &Path, predicate: &str) -> i64 {
 fn a_rejected_link_still_leaves_a_denial_audit() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
 
     // 版本 99 一定过期：seed 的跟踪项停在 1。
     let (code, _, stderr) = run_as(
         CLI_USER,
-        &link_args(&db, "rej-link", "--work-package", "wp-rejected", "99"),
+        &link_args(&host, "rej-link", "--work-package", "wp-rejected", "99"),
     );
     assert_ne!(code, 0, "过期版本必须被拒");
     assert!(
@@ -3163,7 +3369,7 @@ fn a_rejected_link_still_leaves_a_denial_audit() {
     // 同一条命令换正确版本仍能成功：留痕没有在连接上留下悬空事务。
     let (code, _, stderr) = run_as(
         CLI_USER,
-        &link_args(&db, "rej-link-ok", "--work-package", "wp-rejected", "1"),
+        &link_args(&host, "rej-link-ok", "--work-package", "wp-rejected", "1"),
     );
     assert_eq!(code, 0, "拒绝留痕之后仍应能正常写入：{stderr}");
     assert_eq!(
@@ -3191,10 +3397,10 @@ fn a_rollback_after_an_unknown_dispatch_reports_the_appended_correction() {
     let host = start_host(&path);
     let db = path.to_string_lossy().to_string();
     let desc = host.descriptor();
-    let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-rb", "原答复正文");
+    let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-rb", "原答复正文");
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &send_args(&db, "k-send-rollback", &draft, revision, &evidence),
+        &send_args(&host, "k-send-rollback", &draft, revision, &evidence),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let sent: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");

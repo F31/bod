@@ -103,6 +103,69 @@ fn half_tracking_row() -> TrackingRow {
 
 fn seed_database(db: &Path) {
     drop(SqliteStore::open(db, &BodConfig::default()).expect("建库应成功"));
+    // 导入写的是调用方**点名**的项目：先把这个本机账户登记成成员。
+    // 这条用例要验的是崩溃恢复，不是权限——缺这一行会先撞上 `BOD_SCOPE_DENIED`。
+    rusqlite::Connection::open(db)
+        .expect("应能打开库")
+        .execute_batch(&format!(
+            "INSERT INTO project_members(company_id,project_id,principal_id,kind,revision,active,updated_at_ms) \
+             VALUES('company-default','project-1','{CLI_USER}','user',1,1,1);"
+        ))
+        .expect("成员资格应可写入");
+}
+
+/// 崩溃恢复之后给 CLI 用的写宿主：`tracking import` 不再直连库。
+struct WriteHost {
+    child: Child,
+    descriptor: PathBuf,
+    dir: PathBuf,
+}
+
+impl WriteHost {
+    fn start(db: &Path) -> Self {
+        let dir = db.with_extension("host");
+        std::fs::create_dir_all(&dir).expect("建宿主目录");
+        let descriptor = dir.join("host.endpoint.json");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bod"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--descriptor"])
+            .arg(&descriptor)
+            .arg("--db")
+            .arg(db)
+            .env("USERNAME", CLI_USER)
+            .env("USER", CLI_USER)
+            .env("LOGNAME", CLI_USER)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("应能启动 bod serve");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if descriptor.exists() {
+                return Self {
+                    child,
+                    descriptor,
+                    dir,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("宿主未在 20 s 内写出描述文件");
+    }
+
+    fn descriptor(&self) -> &str {
+        self.descriptor.to_str().expect("描述文件路径是 UTF-8")
+    }
+}
+
+impl Drop for WriteHost {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 fn table_count(path: &Path, table: &str) -> i64 {
@@ -192,14 +255,13 @@ fn kill_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn cli_import(db: &Path) -> (i32, serde_json::Value, String) {
-    let db_s = db.to_string_lossy().to_string();
+fn cli_import(host: &WriteHost) -> (i32, serde_json::Value, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_bod"))
         .args([
             "tracking",
             "import",
-            "--db",
-            &db_s,
+            "--descriptor",
+            host.descriptor(),
             "--key",
             IDEMPOTENCY_KEY,
             "--project",
@@ -272,7 +334,8 @@ fn killed_before_commit_leaves_no_half_tracking_and_same_key_is_first_run() {
         "半截跟踪项不得在恢复后出现"
     );
 
-    let (code, outcome, stderr) = cli_import(&db);
+    let host = WriteHost::start(&db);
+    let (code, outcome, stderr) = cli_import(&host);
     assert_eq!(code, 0, "同键重放必须可执行：{stderr}");
     assert_eq!(
         outcome["replayed"],
@@ -297,7 +360,7 @@ fn killed_before_commit_leaves_no_half_tracking_and_same_key_is_first_run() {
         "半截跟踪项不得在提交后出现"
     );
 
-    let (code, replay, stderr) = cli_import(&db);
+    let (code, replay, stderr) = cli_import(&host);
     assert_eq!(code, 0, "提交后的同键重放必须成功：{stderr}");
     assert_eq!(
         replay["replayed"],
@@ -336,7 +399,8 @@ fn killed_after_commit_replays_the_first_result() {
         })
         .expect("应有一行跟踪项");
 
-    let (code, outcome, stderr) = cli_import(&db);
+    let host = WriteHost::start(&db);
+    let (code, outcome, stderr) = cli_import(&host);
     assert_eq!(code, 0, "同键重放必须成功：{stderr}");
     assert_eq!(
         outcome["replayed"],

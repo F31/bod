@@ -10,6 +10,7 @@
 
 pub mod artifact;
 pub mod audit;
+pub mod bootstrap;
 pub mod budget;
 pub mod candidate_binding;
 /// 协调运行记录的读写（追加式，无 update/delete）。
@@ -383,6 +384,11 @@ pub enum StoreError {
     /// 与 `Membership` 分开：那一档是登记/停用成员命令本身，这里是已经用成员
     /// 资格去挡导入/关联/观察/草稿。合成一档会把「谁能改名单」读成「谁能写交付」。
     Access(crate::authorization::RecordRejection),
+    /// 冷启动授权被拒（切片 1 / 5.3 前置）：公司已有生效管理者、主体为空。
+    ///
+    /// 与 `Membership` 分开：那一档改的是成员名单，这一档改的是**管理权本身**。
+    /// 合成一档会让「第一个管理者怎么来」再次失去自己的错误码。
+    Bootstrap(crate::bootstrap::BootstrapError),
 }
 
 impl StoreError {
@@ -414,6 +420,7 @@ impl StoreError {
             Self::Membership(err) => Some(err.as_code()),
             Self::ReleaseOperator(err) => Some(err.as_code()),
             Self::Access(err) => Some(err.as_code()),
+            Self::Bootstrap(err) => Some(err.as_code()),
             Self::Io(_)
             | Self::Sql(_)
             | Self::Pragma(_)
@@ -455,6 +462,7 @@ impl StoreError {
             Self::Membership(err) => Some(err.explain().to_string()),
             Self::ReleaseOperator(err) => Some(err.explain().to_string()),
             Self::Access(err) => Some(err.message().to_string()),
+            Self::Bootstrap(err) => Some(err.explain()),
             Self::Io(_)
             | Self::Sql(_)
             | Self::Pragma(_)
@@ -501,6 +509,7 @@ impl fmt::Display for StoreError {
             Self::Membership(err) => write!(f, "项目成员写入被拒: {}", err.explain()),
             Self::ReleaseOperator(err) => write!(f, "发布操作人写入被拒: {}", err.explain()),
             Self::Access(err) => write!(f, "交付写入被拒: {}", err.message()),
+            Self::Bootstrap(err) => write!(f, "冷启动授权被拒: {}", err.explain()),
             Self::CoordinationFacts(err) => write!(f, "研判事实装配失败: {}", err.explain()),
             Self::CoordinationRun(err) => write!(f, "协调运行记录被拒: {}", err.explain()),
             Self::MissingDatabase(path) => write!(
@@ -628,6 +637,12 @@ impl From<crate::release_operator::ReleaseOperatorError> for StoreError {
     }
 }
 
+impl From<crate::bootstrap::BootstrapError> for StoreError {
+    fn from(value: crate::bootstrap::BootstrapError) -> Self {
+        Self::Bootstrap(value)
+    }
+}
+
 impl From<crate::authorization::RecordRejection> for StoreError {
     fn from(value: crate::authorization::RecordRejection) -> Self {
         Self::Access(value)
@@ -652,6 +667,34 @@ impl Drop for UnitOfWork<'_> {
     fn drop(&mut self) {
         if !self.finished {
             let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+/// 结束一个 SAVEPOINT：成功就释放，失败就回到保存点再释放。
+///
+/// 为什么要有它：同一事务里可能还有别的写入（审计、撤权修订），
+/// 一处失败只该退掉**这一段**，而不是把整个 `UnitOfWork` 拉倒——
+/// 但退得不干净会让后续 `execute` 落在半截状态下。两种收尾都必须
+/// 连 `RELEASE` 一起做，否则保存点会留在连接上。
+///
+/// `ROLLBACK TO` 失败被忽略是有意的：它跟在这个错误之后，报出来只会盖掉
+/// 真正的第一个错误。
+pub(crate) fn finish_savepoint<T>(
+    uow: &mut UnitOfWork<'_>,
+    name: &str,
+    outcome: Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    match outcome {
+        Ok(value) => {
+            uow.conn.execute_batch(&format!("RELEASE {name}"))?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = uow
+                .conn
+                .execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
+            Err(err)
         }
     }
 }

@@ -22,15 +22,23 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod channel_commands;
+mod member_commands;
 mod repository_commands;
 mod smoke;
+mod tracking_writes;
 
-const USAGE: &str = "\
+pub(crate) const USAGE: &str = "\
 用法:
   bod repository register --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> [--json]
   bod repository revoke --db <库> --company <公司> --project <项目> --repository-id <ID> [--json]
   bod channel register --db <库> --company <公司> --project <项目> --channel-id <ID> --path <目的地目录> [--json]
   bod channel revoke --db <库> --company <公司> --project <项目> --channel-id <ID> [--json]
+  bod member add --project <项目> --principal <主体> [--kind user|agent] [--json]   经宿主登记项目成员
+  bod member remove --project <项目> --principal <主体> [--json]   经宿主停用项目成员
+  bod operator add --principal <主体> [--json]   经宿主登记发布操作人（公司范围）
+  bod operator remove --principal <主体> [--json]   经宿主停用发布操作人
+      以上四条不接受 --db：写库的只有本机宿主（先 `bod serve --db <库>`），
+      --descriptor 可指定宿主描述文件（默认 $BOD_HOME/host.endpoint.json）
   bod repository enqueue --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --target-ref <ref> --candidate <commit> --base-target <commit> --claims <JSON文件> [--json]
   bod repository record-plan --db <库> --company <公司> --project <项目> --repository-id <ID> --file <JSON文件> [--json]
   bod repository enqueue-plan --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --target-ref <ref> --base-target <commit> --plan <修订> --package <工作包> --candidate-revision <修订> [--json]
@@ -137,24 +145,25 @@ const USAGE: &str = "\
   bod tracking versions --db <path> --id <跟踪项> --target <目标>
      看该目标验收过哪版 / 分发过哪版 / 生效哪版；各带不可得原因。只读，不算覆盖结论。
      分发指制品分发意图，不是发送草稿。
-  bod tracking import --db <path> --key <幂等键> --project <项目> --locator <定位>
-      登记一个外部来源并挂到跟踪项上（写命令：会建库、跑迁移）
+  bod tracking import --key <幂等键> --project <项目> --locator <定位> [--descriptor <描述文件>]
+      登记一个外部来源并挂到跟踪项上（写命令：经本机宿主落库，不自己打开数据库）
       --connection <id> / --object-type <类型> / --provider-object-id <稳定 ID>  连接器来源的身份
+      只给定位不给稳定 ID 时进「候选」，等负责人确认后才成为来源身份
       --title <标题> / --requirement <用户要求> / --owner <负责人>   缺省：标题取定位、负责人取导入者
-      --correlation <id> / --decided-at <RFC3339>   审计用；缺省取本进程与当前时刻
+      --correlation <id> / --decided-at <RFC3339>   审计用；缺省取宿主受理时刻
       --json   机器可读；与重复执行时的重放结果同形
   bod tracking import-git --db <path> --key <幂等键> --project <项目> --connection <已登记仓库> --path <仓库> --ref <引用>
       从已登记的本地 Git 仓库导入一次真实提交（写命令）。引用是定位，身份是读到的完整对象 ID。
       不接受 --commit / --digest / --object-type / --provider-object-id：那些必须由 Git 读出。
       导入前与入库事务内复核项目成员、连接撤销和目录身份。不外发。
       --title / --requirement / --owner / --correlation / --decided-at / --json  同 import
-  bod tracking link --db <path> --id <跟踪项> --key <幂等键> --expected-version <版本>
-      追加一条关联（写命令）：--source <来源 ID> 或 --work-package <工作包修订>，二选一
+  bod tracking link --id <跟踪项> --key <幂等键> --expected-version <版本> [--descriptor <描述文件>]
+      追加一条关联（写命令，经本机宿主）：--source <来源 ID> 或 --work-package <工作包修订>，二选一
       --expected-version 取自 `bod tracking --id <跟踪项> --json` 的 version；
-      版本不一致会拒绝（带当前版本），重读后带上新版本重试即可
+      版本不一致会拒绝（并读出当前版本），重读后带上新版本重试即可
       --target <客户>:<环境>[:<部署单元>]   可重复；已有目标按身份命中，缺的才新建
       --correlation <id> / --decided-at <RFC3339>   审计用
-      --json   机器可读（含 link_id、appended、version、created_targets）
+      --json   机器可读（含 link_id、appended、version、created_targets、replayed）
   bod tracking observe --id <跟踪项> --key <幂等键> [--descriptor <描述文件>]
       登记一条观察（写命令）：经本机宿主落库，不再自己打开数据库；
       没有宿主时回 BOD_HOST_UNAVAILABLE，不会退化成直连
@@ -169,14 +178,14 @@ const USAGE: &str = "\
       本命令不写 authorized：授权范围由 §34.12 判定，未实现前一律 0
       --correlation <id> / --decided-at <RFC3339>   审计用
       --json   机器可读
-  bod tracking draft --db <path> --id <跟踪项> --key <幂等键> --purpose <用途>
-      装配草稿（写命令）：--target <客户>:<环境>[:<部署单元>] 恰好一个
-      --recipient <收件人>   至少一个，可重复；--reference / --gap 可重复
+  bod tracking draft --id <跟踪项> --key <幂等键> --purpose <用途> [--descriptor <描述文件>]
+      装配草稿（写命令，经本机宿主）：--target <客户>:<环境>[:<部署单元>] 恰好一个
+      --recipient <收件人>   可重复；缺省取目标客户 ID；--reference / --gap 可重复
       --text <正文>   缺省用规则摘要装配（无模型路径）；不外发——发送是 send 的事
       证据修订与缺口由当前事实派生，不接受命令行自报
       --correlation <id> / --decided-at <RFC3339>   审计用
       --json   机器可读（draft_id、evidence_revision、summary 等）
-  bod tracking send --db <path> --id <跟踪项> --draft <草稿 ID> --key <幂等键>
+  bod tracking send --id <跟踪项> --draft <草稿 ID> --key <幂等键> [--descriptor <描述文件>]
       提交发送意图：--text-revision <已审修订> --evidence-revision <已审证据修订>
       --target-channel <渠道标识>   只登记意图，不调用渠道；送达状态恒为 unknown
       需要发布操作人授权（Release），项目成员身份不够
@@ -209,8 +218,8 @@ const USAGE: &str = "\
       目标与目的地由原动作决定，不接受调用方另填；原动作结果未知则拒并要求先对账
       --correlation <id> / --decided-at <RFC3339>   审计用
       --json   机器可读（correction_id、replayed、original_dispatch_id）
-  bod tracking correct --db <path> --id <跟踪项> --key <幂等键>
-      追加更正对象：--previous <发送意图> --operation withdraw|supersede --reason <原因>
+  bod tracking correct --id <跟踪项> --key <幂等键> [--descriptor <描述文件>]
+      追加更正对象（写命令，经本机宿主）：--previous <发送意图> --operation withdraw|supersede --reason <原因>
       --target <客户>:<环境>[:<部署单元>]   至少一个受影响目标，可重复
       --replacement <草稿 ID>   supersede 必填、withdraw 不接受
       --downstream <坐标>   已知下游，可重复；只生成待通知行，不宣称已投递
@@ -238,6 +247,7 @@ const USAGE: &str = "\
   bod serve --db <path>            可写挂载既有业务库并取写锁；同一库第二份写 serve 被拒
   bod serve --db <path> --readonly 只读挂载既有库：不取写锁、不改 epoch，可与写宿主并存；产品写入被拒
   bod serve --company <id>         产品接口使用的公司（默认 company-default）
+  bod serve --bootstrap-admin      把公司范围 ManageScope 授给本机账户（只成功一次；不接受主体参数）
   bod serve --json                 就绪后输出机器可读的一行（不含任何令牌）
   bod --help                       显示本帮助
 ";
@@ -463,6 +473,8 @@ fn run(args: &[String]) -> Result<String, String> {
         [cmd, rest @ ..] if cmd == "tracking" => tracking(rest),
         [cmd, rest @ ..] if cmd == "repository" => repository_commands::run(rest),
         [cmd, rest @ ..] if cmd == "channel" => channel_commands::run(rest),
+        [cmd, rest @ ..] if cmd == "member" => member_commands::member(rest),
+        [cmd, rest @ ..] if cmd == "operator" => member_commands::operator(rest),
         [cmd, rest @ ..] if cmd == "sources" => sources(rest),
         [cmd, sub] if cmd == "adapter" && sub == "describe" => {
             let adapter = adapter_or_err()?;
@@ -1262,23 +1274,24 @@ fn snapshot_json(snapshot: &bod_app::observability::ObservationSnapshot) -> serd
 /// 现在开放就是把不该给的客户给出去。命令行是同一台机器上的操作者视图，
 /// 不涉及跨主体过滤，也没有把未实现的判定说成已实现。
 fn tracking(flags: &[String]) -> Result<String, String> {
-    // `tracking import` / `tracking link` 是另**一些**命令：它们写库，而 `tracking` 只读。
-    // 分派放在这里而不是 main 的 `match`，是因为它们共用 `tracking` 这个词根，
-    // 拆成多个 `match` 分支会让「读/写」的差别看起来像几个无关的命令。
+    // `tracking import` / `link` / `observe` / `draft` / `send` / `correct` 是另**一些**
+    // 命令：它们写库，而 `tracking` 只读。写的那六条都走本机宿主（`tracking_writes`），
+    // 自己不打开可写库；分派放在这里而不是 main 的 `match`，是因为它们共用 `tracking`
+    // 这个词根，拆成多个分支会让「读/写」的差别看起来像几个无关的命令。
     match flags.first().map(String::as_str) {
-        Some("import") => return tracking_import(&flags[1..]),
+        Some("import") => return tracking_writes::import(&flags[1..]),
         Some("import-git") => return tracking_import_git(&flags[1..]),
-        Some("link") => return tracking_link(&flags[1..]),
-        Some("observe") => return tracking_observe(&flags[1..]),
-        Some("draft") => return tracking_draft(&flags[1..]),
-        Some("send") => return tracking_send(&flags[1..]),
+        Some("link") => return tracking_writes::link(&flags[1..]),
+        Some("observe") => return tracking_writes::observe(&flags[1..]),
+        Some("draft") => return tracking_writes::draft(&flags[1..]),
+        Some("send") => return tracking_writes::send(&flags[1..]),
         Some("send-check") => return tracking_send_check(&flags[1..]),
         Some("upload") => return tracking_upload(&flags[1..]),
         Some("send-reconcile") => return tracking_send_reconcile(&flags[1..]),
         Some("dispatch") => return tracking_dispatch(&flags[1..]),
         Some("dispatch-check") => return tracking_dispatch_check(&flags[1..]),
         Some("deploy-correct") => return tracking_deploy_correct(&flags[1..]),
-        Some("correct") => return tracking_correct(&flags[1..]),
+        Some("correct") => return tracking_writes::correct(&flags[1..]),
         Some("delegate") => return tracking_delegate(&flags[1..]),
         Some("delegate-revoke") => return tracking_delegate_revoke(&flags[1..]),
         Some("evidence") => return tracking_evidence(&flags[1..]),
@@ -1543,7 +1556,7 @@ fn cli_allowed_actions(
 
 /// 取 `--flag` 后面那个值。`tracking import` 的参数多，逐个写 `get(index + 1)` 会把
 /// 「缺值」的报错文案散成十几份。
-fn flag_arg(flags: &[String], index: usize, name: &str) -> Result<String, String> {
+pub(crate) fn flag_arg(flags: &[String], index: usize, name: &str) -> Result<String, String> {
     flags
         .get(index + 1)
         .cloned()
@@ -1656,241 +1669,6 @@ fn commit_or_rollback<T>(
             Err(err)
         }
     }
-}
-
-/// `bod tracking import`：登记一个外部来源并挂到跟踪项上（P8 7.5.3 第一条）。
-///
-/// **谁在什么时候跑它**：本机操作者（项目成员）在收到一个外部交付信号之后跑——
-/// 例如客户报了一个缺陷、某个 PR 合进了客户分支——把「这件事发生在哪」变成可跟踪的来源。
-/// HTTP 的五条 `POST` 已 `served`（切片 1 / 3.1）；生产 `serve` 写端口装配在 3.2。
-/// 本命令仍直连业务库，5.x 改为打宿主。
-///
-/// 为什么这是**写**命令，与前三个读命令相反：它调 `SqliteStore::open`，会建库、会跑迁移。
-/// 读命令缺库当场失败（`open_readonly_for`），这里缺库就该建——不然一台新机器上
-/// 第一条交付记录永远写不进去。
-///
-/// 判定边界（**已知缺口，写在这里比藏起来好**）：本命令**不判项目成员资格**。
-/// `allowed_actions` 会在读取时按成员资格决定要不要推荐 `link-source`，
-/// 但写入侧没有对应的闸门——因为 `project_members` 至今没有生产写入者，
-/// 加上闸门会让所有人都导不进来（包括该导的人）。这条与「CLI 是同一台机器上的操作者视图」
-/// 是同一立场，等 `project_members` 有入口（7.5.3 后续与 B3）再收紧。
-fn tracking_import(flags: &[String]) -> Result<String, String> {
-    let mut db: Option<std::path::PathBuf> = None;
-    let mut company = "company-default".to_string();
-    let mut key: Option<String> = None;
-    let mut project: Option<String> = None;
-    let mut locator: Option<String> = None;
-    let mut connection_id = String::new();
-    let mut object_type: Option<String> = None;
-    let mut provider_object_id: Option<String> = None;
-    let mut title: Option<String> = None;
-    let mut requirement = String::new();
-    let mut owner: Option<String> = None;
-    let mut correlation: Option<String> = None;
-    let mut decided_at: Option<String> = None;
-    let mut json = false;
-    let mut index = 0;
-    while index < flags.len() {
-        match flags[index].as_str() {
-            "--db" => {
-                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
-                index += 2;
-            }
-            "--company" => {
-                company = flag_arg(flags, index, "--company")?;
-                index += 2;
-            }
-            "--key" => {
-                key = Some(flag_arg(flags, index, "--key")?);
-                index += 2;
-            }
-            "--project" => {
-                project = Some(flag_arg(flags, index, "--project")?);
-                index += 2;
-            }
-            "--locator" => {
-                locator = Some(flag_arg(flags, index, "--locator")?);
-                index += 2;
-            }
-            "--connection" => {
-                connection_id = flag_arg(flags, index, "--connection")?;
-                index += 2;
-            }
-            "--object-type" => {
-                object_type = Some(flag_arg(flags, index, "--object-type")?);
-                index += 2;
-            }
-            "--provider-object-id" => {
-                provider_object_id = Some(flag_arg(flags, index, "--provider-object-id")?);
-                index += 2;
-            }
-            "--title" => {
-                title = Some(flag_arg(flags, index, "--title")?);
-                index += 2;
-            }
-            "--requirement" => {
-                requirement = flag_arg(flags, index, "--requirement")?;
-                index += 2;
-            }
-            "--owner" => {
-                owner = Some(flag_arg(flags, index, "--owner")?);
-                index += 2;
-            }
-            "--correlation" => {
-                correlation = Some(flag_arg(flags, index, "--correlation")?);
-                index += 2;
-            }
-            "--decided-at" => {
-                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
-                index += 2;
-            }
-            "--json" => {
-                json = true;
-                index += 1;
-            }
-            // `--as` 明确拒绝而不是「不认识」：这个参数看起来太合理了，
-            // 静默忽略会让调用方以为归属被改了。
-            "--as" => {
-                return Err(
-                    "tracking import 不接受 --as：主体由本机账户确定，命令行上不得自报".to_string(),
-                );
-            }
-            other => return Err(format!("tracking import 不支持参数 {other}\n\n{USAGE}")),
-        }
-    }
-
-    let db = db.ok_or_else(|| format!("tracking import 需要 --db <数据库路径>\n\n{USAGE}"))?;
-    let key = key.ok_or_else(|| {
-        format!("tracking import 需要 --key <幂等键>（重试要落回同一次导入）\n\n{USAGE}")
-    })?;
-    let project =
-        project.ok_or_else(|| format!("tracking import 需要 --project <项目>\n\n{USAGE}"))?;
-    let locator =
-        locator.ok_or_else(|| format!("tracking import 需要 --locator <定位>\n\n{USAGE}"))?;
-    // 主体先取：取不到就根本不该碰库。`imported_by` 与审计归属都来自它。
-    let principal = cli_principal()?;
-    let imported_by = principal.id.as_str().to_string();
-
-    let command = bod_app::delivery_source::ImportSourceCommand {
-        idempotency_key: key,
-        company_id: company.clone(),
-        project_id: project,
-        connection_id,
-        object_type,
-        provider_object_id,
-        // 标题缺省取定位：空标题会让列表里出现一行空白，编一个名字又比定位更难核对。
-        title: title.unwrap_or_else(|| locator.clone()),
-        requirement,
-        // 负责人缺省是导入者本身：导入的人先兜着，之后由 `--owner` 指定或另行指派。
-        owner_id: owner.unwrap_or_else(|| imported_by.clone()),
-        // 三个 ID 由来源身份派生（`with_derived_ids`）：它们进载荷指纹，
-        // 每次随机生成会让「同键重试」变成「同键异载荷」。
-        new_tracking_id: String::new(),
-        new_source_id: String::new(),
-        new_candidate_id: String::new(),
-        imported_by,
-        correlation_id: correlation
-            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now_ms())),
-        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now_ms())),
-        locator,
-    }
-    .with_derived_ids();
-
-    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
-        .map_err(|err| format!("tracking import 打开数据库失败：{err}"))?;
-    // 写入走事务而不是直连：`import_delivery_source` 内部用 SAVEPOINT 保证
-    // 「业务写入 + 回执 + 审计」同生共死，但外层事务仍要由调用方开——回执与审计
-    // 的可见性以提交为准，半途失败不许留下「命令已生效」的印象。
-    //
-    // 拒绝则相反：事务回滚会把审计一起带走，所以拒绝留痕在事务**之外**补写。
-    // 这两句合起来才是 3.5 的全部：成功同生共死，失败另起一段。
-    let trace = RejectionTrace {
-        company_id: command.company_id.as_str(),
-        actor_id: command.imported_by.as_str(),
-        correlation_id: command.correlation_id.as_str(),
-        decided_at: command.decided_at.as_str(),
-        // 导入命令必须给 `--project`，所以这里的项目是已知事实，不是猜的。
-        project_id: Some(command.project_id.as_str()),
-    };
-    let outcome = match commit_or_rollback(&mut store, |uow| {
-        uow.import_delivery_source(&command, now_ms())
-    }) {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            let mut message = write_failure(&err, String::new());
-            if let Some(note) = trace_write_rejection(
-                &store,
-                bod_app::audit_log::AuditAction::ImportSource,
-                &trace,
-                &err,
-            ) {
-                message.push_str(&note);
-            }
-            return Err(message);
-        }
-    };
-
-    if json {
-        let mut value =
-            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
-        if let Some(object) = value.as_object_mut() {
-            object.insert(
-                "company_id".to_string(),
-                serde_json::Value::String(company.clone()),
-            );
-        }
-        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
-        return Ok(format!("{rendered}\n"));
-    }
-
-    let mut out = String::new();
-    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
-    match (&outcome.tracking_id, &outcome.candidate_id) {
-        (Some(tracking_id), _) => {
-            let _ = writeln!(
-                out,
-                "跟踪项 {tracking_id}（{}）",
-                if outcome.created_tracking {
-                    "新建"
-                } else {
-                    "已有，未新建"
-                }
-            );
-            let _ = writeln!(
-                out,
-                "来源 {}（{}）",
-                outcome.source_id.as_deref().unwrap_or("—"),
-                if outcome.created_source {
-                    "新建"
-                } else {
-                    "已有，未新建"
-                }
-            );
-        }
-        (None, Some(candidate_id)) => {
-            // 只有定位时进候选：它不是身份，也就撑不起结论。这一支必须说清楚，
-            // 否则调用方会以为「命令成功 = 已经能跟踪了」。
-            let _ = writeln!(
-                out,
-                "候选 {candidate_id}（{}）：只有定位，还不是来源身份，需负责人确认",
-                if outcome.created_candidate {
-                    "新建"
-                } else {
-                    "已有"
-                }
-            );
-        }
-        (None, None) => {
-            let _ = writeln!(out, "导入完成，但既没有跟踪项也没有候选——这不该发生");
-        }
-    }
-    if outcome.replayed {
-        let _ = writeln!(
-            out,
-            "本次是重放：同一幂等键的载荷已经执行过，没有再次写入。"
-        );
-    }
-    Ok(out)
 }
 
 /// `bod tracking import-git`：从已登记仓库读一次真实提交并登记来源身份。
@@ -2079,1080 +1857,6 @@ fn tracking_import_git(flags: &[String]) -> Result<String, String> {
             out,
             "本次是重放：同一幂等键的载荷已经执行过，没有再次写入。"
         );
-    }
-    Ok(out)
-}
-
-/// `bod tracking link`：给跟踪项补挂一个来源身份或内部工作包（P8 7.5.3 第二条）。
-///
-/// **谁在什么时候跑它**：操作者在「这条交付对应哪个工作包 / 哪个外部 PR」确定之后补挂。
-/// 导入只回答「这件事发生在哪」，`link` 回答「它对应我们哪一段工作」——
-/// 两者分开是因为它们常常不是同时知道的：缺陷先到，归属后定。
-///
-/// **`--expected-version` 必填，不从库里自动读**。这一条看着不友好，但它就是 3.4 的全部：
-/// 命令行的「读一次再写」没有原子性，若让本命令自己读当前版本，读和写之间那段窗口里
-/// 别人的写入会被静默吞进本次决定——闸门 100% 不会触发，等于把期望版本删了。
-/// 所以操作流程是两步：先 `bod tracking --id <跟踪项> --json` 读 `version`，再带上来写。
-/// 版本过期是**正常结果**，不是 bug：它的含义是「你按旧状态下的决定在写」。
-/// 冲突时错误信息带当前版本，重读一次再提交即可。
-///
-/// 与前两条命令一样：主体取本机账户（`--as` 明确拒绝），写库走
-/// `transaction → append_delivery_link → commit`（`SAVEPOINT` 在里层）。
-fn tracking_link(flags: &[String]) -> Result<String, String> {
-    let mut db: Option<std::path::PathBuf> = None;
-    let mut company = "company-default".to_string();
-    let mut tracking_id: Option<String> = None;
-    let mut key: Option<String> = None;
-    let mut source: Option<String> = None;
-    let mut work_package: Option<String> = None;
-    let mut expected_version: Option<u64> = None;
-    let mut targets: Vec<bod_app::delivery_api::TargetRef> = Vec::new();
-    let mut correlation: Option<String> = None;
-    let mut decided_at: Option<String> = None;
-    let mut json = false;
-    let mut index = 0;
-    while index < flags.len() {
-        match flags[index].as_str() {
-            "--db" => {
-                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
-                index += 2;
-            }
-            "--company" => {
-                company = flag_arg(flags, index, "--company")?;
-                index += 2;
-            }
-            "--id" => {
-                tracking_id = Some(flag_arg(flags, index, "--id")?);
-                index += 2;
-            }
-            "--key" => {
-                key = Some(flag_arg(flags, index, "--key")?);
-                index += 2;
-            }
-            "--source" => {
-                source = Some(flag_arg(flags, index, "--source")?);
-                index += 2;
-            }
-            "--work-package" => {
-                work_package = Some(flag_arg(flags, index, "--work-package")?);
-                index += 2;
-            }
-            "--expected-version" => {
-                let raw = flag_arg(flags, index, "--expected-version")?;
-                // 自增版本号从 1 开始：收到 0 说明调用方在拿「没读过」当默认值。
-                let parsed = raw.parse::<u64>().map_err(|_| {
-                    format!("--expected-version 需要正整数（当前跟踪项版本），收到 {raw}")
-                })?;
-                expected_version = Some(parsed);
-                index += 2;
-            }
-            "--target" => {
-                targets.push(parse_target(&flag_arg(flags, index, "--target")?)?);
-                index += 2;
-            }
-            "--correlation" => {
-                correlation = Some(flag_arg(flags, index, "--correlation")?);
-                index += 2;
-            }
-            "--decided-at" => {
-                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
-                index += 2;
-            }
-            "--json" => {
-                json = true;
-                index += 1;
-            }
-            // 同 `import`：`--as` 看起来合理，静默忽略会让调用方以为归属改了。
-            "--as" => {
-                return Err(
-                    "tracking link 不接受 --as：主体由本机账户确定，命令行上不得自报".to_string(),
-                );
-            }
-            other => return Err(format!("tracking link 不支持参数 {other}\n\n{USAGE}")),
-        }
-    }
-
-    let db = db.ok_or_else(|| format!("tracking link 需要 --db <数据库路径>\n\n{USAGE}"))?;
-    let tracking_id =
-        tracking_id.ok_or_else(|| format!("tracking link 需要 --id <跟踪项>\n\n{USAGE}"))?;
-    let key = key.ok_or_else(|| {
-        format!("tracking link 需要 --key <幂等键>（重试要落回同一次追加）\n\n{USAGE}")
-    })?;
-    let expected_version = expected_version.ok_or_else(|| {
-        format!(
-            "tracking link 需要 --expected-version <当前版本>：\
-             先跑 `bod tracking --id <跟踪项> --json` 读 version。\
-             本命令不会替你读——那样读与写之间的写入会被静默吞掉\n\n{USAGE}"
-        )
-    })?;
-    // 二选一交给 `LinkRef::from_options`：它已经区分「都没给」与「都给了」，
-    // 在这里重写一遍判断，就等于多一处会与它漂移的规则。
-    let link = bod_app::delivery_link::LinkRef::from_options(source, work_package)
-        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
-
-    let principal = cli_principal()?;
-    let linked_by = principal.id.as_str().to_string();
-    let now = now_ms();
-
-    let command = bod_app::delivery_link::AppendLinkCommand {
-        idempotency_key: key,
-        company_id: company.clone(),
-        tracking_id: tracking_id.clone(),
-        link,
-        targets,
-        expected_version,
-        linked_by,
-        correlation_id: correlation
-            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now)),
-        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now)),
-    };
-
-    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
-        .map_err(|err| format!("tracking link 打开数据库失败：{err}"))?;
-    // 项目留空：本命令只知道跟踪项 ID，项目是事务里才解析出来的。
-    // 版本冲突这类拒绝恰恰可能发生在「这条跟踪项不存在」时——为凑一个项目 ID
-    // 去读一行刚被判定不能操作的数据，就是拿猜测填审计。
-    let trace = RejectionTrace {
-        company_id: command.company_id.as_str(),
-        actor_id: command.linked_by.as_str(),
-        correlation_id: command.correlation_id.as_str(),
-        decided_at: command.decided_at.as_str(),
-        project_id: None,
-    };
-    let outcome =
-        match commit_or_rollback(&mut store, |uow| uow.append_delivery_link(&command, now)) {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                // 版本冲突是这条命令**预期会**给出的答案，不是「系统坏了」：
-                // 把下一步动作写进提示里，否则它会被当成 bug 报上来。
-                let hint = match &err {
-                    bod_app::store::StoreError::Link(
-                        bod_app::delivery_link::LinkError::VersionConflict { current, .. },
-                    ) => format!(
-                        "\n当前版本是 {current}。下一步：重跑 `bod tracking --db {} --id {}` \
-                     确认状态仍是你以为的那样，再带 --expected-version {current} 重试。",
-                        db.display(),
-                        tracking_id
-                    ),
-                    _ => String::new(),
-                };
-                let mut message = write_failure(&err, hint);
-                if let Some(note) = trace_write_rejection(
-                    &store,
-                    bod_app::audit_log::AuditAction::AppendLink,
-                    &trace,
-                    &err,
-                ) {
-                    message.push_str(&note);
-                }
-                return Err(message);
-            }
-        };
-
-    if json {
-        let mut value =
-            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
-        if let Some(object) = value.as_object_mut() {
-            object.insert(
-                "company_id".to_string(),
-                serde_json::Value::String(company.clone()),
-            );
-        }
-        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
-        return Ok(format!("{rendered}\n"));
-    }
-
-    let mut out = String::new();
-    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
-    let _ = writeln!(
-        out,
-        "跟踪项 {tracking_id}  关联 {}（{}）",
-        outcome.link_id,
-        if outcome.appended {
-            "已追加"
-        } else {
-            "已存在，未重复写"
-        }
-    );
-    if !outcome.created_targets.is_empty() {
-        let _ = writeln!(
-            out,
-            "新建目标 {} 个：{}",
-            outcome.created_targets.len(),
-            outcome.created_targets.join(", ")
-        );
-    }
-    let _ = writeln!(out, "版本：{}", outcome.version);
-    if outcome.replayed {
-        let _ = writeln!(
-            out,
-            "本次是重放：同一幂等键的命令已经执行过，没有再次写入。\
-             版本是当时的版本（{0}），不是现在读到的版本。",
-            outcome.version
-        );
-    } else if !outcome.appended {
-        // 纯重复不推进版本（3.4 第 1 条）：说清楚，否则「版本没变」看起来像没生效。
-        let _ = writeln!(
-            out,
-            "关系与目标本来就在，版本没有推进——这不是失败，重复上报不该让别人的期望版本过期。"
-        );
-    }
-    Ok(out)
-}
-
-/// `bod tracking observe`：给某个客户目标登记一条观察（P8 7.5.3.3 第三条写入口）。
-///
-/// **谁在什么时候跑它**：操作者在「客户那边确实发生了什么」确定之后跑——连接器报了
-/// 一次部署、现场把版本回滚了、离线安装的回执今天才拿到。它把「发生了什么」记到
-/// 时间轴上，与 `import`（这件事在哪）和 `link`（对应我们哪段工作）三件事分开：
-/// 三者常常不是同时知道的，合进一个命令就得逼操作者在一个还不知道的时刻填另一个。
-///
-/// 与 `bod observe` 的区别：那条读的是**宿主自身**的观测读数（队列、预算、交付计数），
-/// 只读；这条往**某条交付**的证据时间轴上追加一行。
-///
-/// **写库的只有宿主**（切片 1 / 5.1）：本命令读描述文件、换会话密钥、把请求交给本机
-/// `bod serve`，自己不 `SqliteStore::open`。没有宿主就是 `BOD_HOST_UNAVAILABLE`，
-/// 不会退化成直连——「第二把写连接不存在」才叫唯一写者，靠约定禁止不算。
-/// 因此 `--db` 与 `--company` 在这里被明确拒绝：库由宿主决定，公司由宿主的本机主体解析。
-///
-/// 三个判断写在这里，因为它们在命令行上会直接被使用者撞到：
-///
-/// 1. **`--observed-at` 必填**。业务时间是来源时间，不是入库时间。默认「现在」会让
-///    晚到的补录把一周前的部署记成今天，于是「回滚是否晚于部署」翻结论，而且不报错。
-/// 2. **没有 `--expected-version`**，也不推进版本。追加事实不是「照着某个状态做的决定」：
-///    两个人同时各记一条，两条都该留下。`link` 要版本是因为它改关系集合，这里不改。
-/// 3. **没有 `--authorized`**。授权范围是 §34.12 的判定结果；写入口给这个开关，
-///    「授权」就变成被审者自己打的勾。未授权的人工补证不会让覆盖变成「已覆盖」，
-///    这是安全的一侧——输出里明写，免得操作者以为补证生效了。
-fn tracking_observe(flags: &[String]) -> Result<String, String> {
-    use bod_app::delivery_api::{
-        ArtifactRef, DeliveryObservationRequest, DeliveryObservationResponse,
-        ObservationKind as ApiObservationKind, SourceRef, TargetRef,
-    };
-    use bod_app::delivery_tracking::ObservationKind;
-    use bod_app::host_client::HostClient;
-
-    let mut descriptor: Option<std::path::PathBuf> = None;
-    let mut tracking_id: Option<String> = None;
-    let mut key: Option<String> = None;
-    let mut targets: Vec<TargetRef> = Vec::new();
-    let mut kind: Option<ObservationKind> = None;
-    let mut observed_at_raw: Option<String> = None;
-    let mut source_kind: Option<&'static str> = None;
-    let mut source_ref = String::new();
-    let mut source_revision: Option<String> = None;
-    let mut artifact_revision: Option<String> = None;
-    let mut digest = String::new();
-    let mut revision = String::new();
-    let mut note = String::new();
-    let mut delegation_id: Option<String> = None;
-    let mut correlation: Option<String> = None;
-    let mut decided_at: Option<String> = None;
-    let mut json = false;
-    let mut index = 0;
-    while index < flags.len() {
-        match flags[index].as_str() {
-            "--descriptor" => {
-                descriptor = Some(std::path::PathBuf::from(flag_arg(
-                    flags,
-                    index,
-                    "--descriptor",
-                )?));
-                index += 2;
-            }
-            "--id" => {
-                tracking_id = Some(flag_arg(flags, index, "--id")?);
-                index += 2;
-            }
-            "--key" => {
-                key = Some(flag_arg(flags, index, "--key")?);
-                index += 2;
-            }
-            "--target" => {
-                targets.push(parse_target(&flag_arg(flags, index, "--target")?)?);
-                index += 2;
-            }
-            "--delegation" => {
-                delegation_id = Some(flag_arg(flags, index, "--delegation")?);
-                index += 2;
-            }
-            "--kind" => {
-                let raw = flag_arg(flags, index, "--kind")?;
-                kind = Some(
-                    ObservationKind::parse(&raw)
-                        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?,
-                );
-                index += 2;
-            }
-            "--observed-at" => {
-                observed_at_raw = Some(flag_arg(flags, index, "--observed-at")?);
-                index += 2;
-            }
-            "--source-kind" => {
-                let raw = flag_arg(flags, index, "--source-kind")?;
-                source_kind = Some(
-                    bod_app::delivery_tracking::parse_source_kind(&raw)
-                        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?,
-                );
-                index += 2;
-            }
-            "--source-ref" => {
-                source_ref = flag_arg(flags, index, "--source-ref")?;
-                index += 2;
-            }
-            "--source-revision" => {
-                source_revision = Some(flag_arg(flags, index, "--source-revision")?);
-                index += 2;
-            }
-            "--artifact-revision" => {
-                artifact_revision = Some(flag_arg(flags, index, "--artifact-revision")?);
-                index += 2;
-            }
-            "--digest" => {
-                digest = flag_arg(flags, index, "--digest")?;
-                index += 2;
-            }
-            "--revision" => {
-                revision = flag_arg(flags, index, "--revision")?;
-                index += 2;
-            }
-            "--note" => {
-                note = flag_arg(flags, index, "--note")?;
-                index += 2;
-            }
-            "--correlation" => {
-                correlation = Some(flag_arg(flags, index, "--correlation")?);
-                index += 2;
-            }
-            "--decided-at" => {
-                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
-                index += 2;
-            }
-            "--json" => {
-                json = true;
-                index += 1;
-            }
-            // 下面三条不是「不支持」，而是「不再由本命令决定」。只说「不支持」会让人
-            // 以为换个写法还能用，所以每条都给出替代动作。
-            "--db" => {
-                return Err(
-                    "tracking observe 不再直接打开数据库：写库的只有本机宿主。\n\
-                     先运行 `bod serve --db <库>`，再重跑本命令。宿主描述文件默认 \
-                     $BOD_HOME/host.endpoint.json，也可以用 --descriptor 指定。"
-                        .to_string(),
-                );
-            }
-            "--company" => {
-                return Err(
-                    "tracking observe 不接受 --company：公司归属由宿主的本机主体解析，\
-                     命令行上不得自报（请求体里也没有这个字段）"
-                        .to_string(),
-                );
-            }
-            "--as" => {
-                return Err(
-                    "tracking observe 不接受 --as：主体由宿主所在机器的账户确定，\
-                     命令行上不得自报"
-                        .to_string(),
-                );
-            }
-            other => return Err(format!("tracking observe 不支持参数 {other}\n\n{USAGE}")),
-        }
-    }
-
-    // 先在本地把「命令本身写错了」判掉：缺业务时间、坏时间、多目标都不需要宿主参与，
-    // 先拒掉就不会让「宿主没起」盖住「命令写错了」——那是最难查的一类误导。
-    let tracking_id = tracking_id.ok_or_else(|| {
-        format!("tracking observe 需要 --id <跟踪项>（跟踪项由宿主所在库决定）\n\n{USAGE}")
-    })?;
-    let key = key.ok_or_else(|| {
-        format!("tracking observe 需要 --key <幂等键>（重试要落回同一条观察）\n\n{USAGE}")
-    })?;
-    let kind = kind.ok_or_else(|| {
-        format!(
-            "tracking observe 需要 --kind deployment|rollback|manual-evidence：\
-             部署与回滚是两件不同的事实，没有可以顶替的缺省\n\n{USAGE}"
-        )
-    })?;
-    let observed_at_raw = observed_at_raw.ok_or_else(|| {
-        format!(
-            "tracking observe 需要 --observed-at <RFC3339>：这条事实是**什么时候**发生的。\
-             不默认取现在——晚到的补录不能记成今天\n\n{USAGE}"
-        )
-    })?;
-    if targets.len() != 1 {
-        return Err(format!(
-            "tracking observe 需要恰好一个 --target（收到 {} 个）：一条事实落在多个客户目标上时，\
-             请分多条命令各自登记——按目标各有一份证据才能各自判定\n\n{USAGE}",
-            targets.len()
-        ));
-    }
-    let target = targets.remove(0);
-    // 本地只做格式校验（不落库、不判定）：坏时间要在连宿主之前被指出来，
-    // 而且错误码必须与宿主那边一致，否则同一份输入在两条路径上给两个码。
-    bod_app::delivery_observation::parse_observed_at(&observed_at_raw)
-        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
-
-    let request = DeliveryObservationRequest {
-        tracking_id: Some(tracking_id.clone()),
-        // 直指跟踪项时该字段不参与反查，留空即可：项目归属由宿主按跟踪项取。
-        project_id: String::new(),
-        targets: vec![target.clone()],
-        artifact: if artifact_revision.is_some() || !digest.trim().is_empty() {
-            Some(ArtifactRef {
-                artifact_revision: artifact_revision.clone(),
-                digest: (!digest.trim().is_empty()).then(|| digest.clone()),
-            })
-        } else {
-            None
-        },
-        source: SourceRef {
-            // 命令行的 `--source-ref` 是「来源引用」文本，不是连接实例 ID；
-            // 真正参与落库的是下面显式的 `source_ref`，这里只是让结构不缺字段。
-            connection_id: source_ref.clone(),
-            // 命令行不声明来源对象类型，也不该猜一个上游对象类（PR / commit / build）。
-            // `tracking_id` 直指跟踪项时它不参与身份派生；写 `manual` 表示这条观察由人工录入。
-            object_type: "manual".to_string(),
-            object_id: None,
-            url: None,
-            digest: None,
-            observed_at: observed_at_raw.clone(),
-        },
-        // 命令行没有「来源内序号」这个概念：乱序重排是连接器路径的事。
-        source_sequence: 1,
-        kind: match kind {
-            ObservationKind::Deployment => ApiObservationKind::Deployment,
-            ObservationKind::Rollback => ApiObservationKind::Rollback,
-            ObservationKind::ManualEvidence => ApiObservationKind::ManualEvidence,
-        },
-        source_kind: source_kind.map(str::to_string),
-        revision: revision.clone(),
-        source_ref: (!source_ref.trim().is_empty()).then(|| source_ref.clone()),
-        source_revision: source_revision.clone(),
-        delegation_id: delegation_id.clone(),
-        correlation_id: correlation.clone(),
-        decided_at: decided_at.clone(),
-        note: note.clone(),
-        idempotency_key: key.clone(),
-    };
-
-    let descriptor = descriptor.unwrap_or_else(bod_app::host_handshake::default_descriptor_path);
-    // 连不上宿主就是「没有可写的一方」，不是「库里有问题」：一个码、一句下一步。
-    let client = HostClient::attach(&descriptor, HostClient::DEFAULT_TIMEOUT)
-        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
-    let payload = serde_json::to_string(&request).map_err(|err| format!("序列化失败：{err}"))?;
-    let (status, body) = client
-        .post_json("/api/v1/delivery-observations", &payload)
-        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
-    if status != 200 {
-        return Err(observation_rejection(&body, &tracking_id, &target));
-    }
-    let outcome: DeliveryObservationResponse = serde_json::from_str(&body)
-        .map_err(|err| format!("宿主回执不是合法 JSON：{err}（{body}）"))?;
-
-    if json {
-        let mut value =
-            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
-        if let Some(object) = value.as_object_mut() {
-            // 回执里的 `target_id` 是库里那一行；这里补上操作者刚给的目标身份，
-            // 免得读输出的人还得再去查一次 `target_id` 对应哪个客户。
-            object.insert(
-                "target".to_string(),
-                serde_json::json!({
-                    "customer_id": target.customer_id,
-                    "environment": target.environment,
-                    "deployment_unit": target.deployment_unit,
-                }),
-            );
-        }
-        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
-        return Ok(format!("{rendered}\n"));
-    }
-
-    let source_kind_label =
-        source_kind.unwrap_or_else(|| bod_app::delivery_observation::default_source_kind(kind));
-    let unit_label = target
-        .deployment_unit
-        .as_deref()
-        .filter(|unit| !unit.is_empty())
-        .unwrap_or("整个环境");
-    let mut out = String::new();
-    let _ = writeln!(out, "宿主 {}（{}）", client.instance_id(), client.address());
-    let _ = writeln!(
-        out,
-        "跟踪项 {tracking_id}  目标 {}（{} / {} / {}）",
-        outcome.target_id, target.customer_id, target.environment, unit_label
-    );
-    let _ = writeln!(
-        out,
-        "观察 {}（{}，来源 {}）业务时间 {}",
-        outcome.observation_id,
-        kind.as_str(),
-        source_kind_label,
-        observed_at_raw
-    );
-    if outcome.recorded {
-        let _ = writeln!(out, "已写入时间轴。");
-    } else {
-        let _ = writeln!(
-            out,
-            "同一事实已在库里（同一条观察 ID），本次没有重复写入——\
-             重复上报不该让时间线多出一行。"
-        );
-    }
-    if outcome.replayed {
-        let _ = writeln!(
-            out,
-            "本次是重放：同一幂等键的命令已经执行过，返回的是当时的结果。"
-        );
-    }
-    if let Some(correction) = &outcome.correction_id {
-        let _ = writeln!(
-            out,
-            "已追加更正 {correction}：原答复标为失效（覆盖范围 partial，已知下游只到「待通知」）。\
-             原答复正文、原证据引用与原时点确认逐字未改。"
-        );
-    }
-    let _ = writeln!(
-        out,
-        "版本：{}（未推进——追加事实不需要乐观并发闸门，所以也没有 --expected-version）",
-        outcome.version
-    );
-    if kind == ObservationKind::ManualEvidence {
-        let _ = writeln!(
-            out,
-            "授权：authorized={}。授权范围由 §34.12 的主体与目标判定给出，当前未实现；\
-             这条补证只会留下 install-receipt-unauthorized，不会让覆盖变成「已覆盖」。",
-            outcome.authorized
-        );
-    }
-    Ok(out)
-}
-
-/// 宿主拒绝之后能照抄的下一步。
-///
-/// 业务判定留在宿主（它才知道库里有什么、委任还活不活）；这里只把**稳定码**翻成
-/// 命令行的下一个动作。不在客户端重判一遍：两份判定迟早各自演化，而界面上看起来一样。
-fn observation_rejection(
-    body: &str,
-    tracking_id: &str,
-    target: &bod_app::delivery_api::TargetRef,
-) -> String {
-    let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
-    let code = parsed["error"].as_str().unwrap_or("BOD_HOST_UNEXPECTED");
-    let reason = parsed["reason"].as_str().unwrap_or("");
-    let target_label = match target.deployment_unit.as_deref() {
-        Some(unit) if !unit.is_empty() => {
-            format!("{}:{}:{unit}", target.customer_id, target.environment)
-        }
-        _ => format!("{}:{}", target.customer_id, target.environment),
-    };
-    let hint = match code {
-        "DELIVERY_TARGET_NOT_IN_TRACKING" => format!(
-            "\n下一步：先把这个目标挂到跟踪项上——`bod tracking link --id {tracking_id} \
-             --key <新键> --expected-version <版本> --target {target_label}`。\
-             本命令不会替你建目标：凭一条观察建客户记录，会把笔误变成承诺。"
-        ),
-        "OBSERVATION_CONNECTOR_WITHOUT_SOURCE" => {
-            "\n下一步：要么给 --source-revision <来源修订>（先 `bod sources --db <库>` 找到它），\
-             要么用 --source-kind manual 声明这是人工观察。"
-                .to_string()
-        }
-        "DELIVERY_MANUAL_EVIDENCE_WITHOUT_NOTE" => {
-            "\n下一步：人工补证要写清授权范围与复验依据，用 --note 给出。\
-             空备注的补证不构成证据。"
-                .to_string()
-        }
-        "DELEGATION_NOT_FOUND" => format!(
-            "\n下一步：先登记委任——`bod tracking delegate --id {tracking_id} ...`。\
-             没有委任就没有持续观察，但一次性补证不需要委任。"
-        ),
-        "DELEGATION_NOT_ACTIVE" => "\n下一步：这条委任已到期/耗尽/中断。历史观察仍可查；\
-             要继续持续观察请用新的 `--key` 登记一条新委任。"
-            .to_string(),
-        "DELEGATION_PRINCIPAL_REVOKED" => "\n下一步：委任主体已被撤权。先重新授权并登记新委任；\
-             不要把一次补证当成恢复持续观察。"
-            .to_string(),
-        "DELEGATION_TARGET_MISMATCH" => "\n下一步：这条委任不覆盖该目标；为这个目标单独登记委任，\
-             不要拿别的客户的授权来记这条观察。"
-            .to_string(),
-        "BOD_NOT_FOUND" => "\n下一步：这个跟踪项在该宿主的库里不存在（或当前主体看不到）。\
-             先 `bod tracking --db <库>` 看有哪些跟踪项。"
-            .to_string(),
-        "BOD_API_DENIED" => "\n下一步：宿主没有可用的主体或写端口。用本机账户重新启动 \
-             `bod serve --db <库>`（主体在装配时读取，不接受请求自报）。"
-            .to_string(),
-        _ => String::new(),
-    };
-    let suffix = if reason.is_empty() {
-        String::new()
-    } else {
-        format!("；{reason}")
-    };
-    format!("宿主拒绝写入（{code}{suffix}）{hint}")
-}
-
-/// `bod tracking draft`：装配一份草稿，**不外发**（P8 7.5.3.4）。
-///
-/// 与 `observe` 一样，它不是「推进状态」，而是往时间轴上加一个可审的对象；
-/// 与 `link` 不同，它**没有 `--expected-version`**：草稿不推进跟踪项版本，
-/// 两个人同时起草不会互相吞掉决定（版本是给「改关系集合」用的闸门）。
-///
-/// 证据修订与缺口都不由命令行给出：前者从当前决定性观察派生，后者是事实缺口与
-/// 人工补充的并集。让他们自己填，等于让被审者自己写「我依据哪一版」。
-///
-/// 命令**不判项目成员资格**，与 import/link/observe 同一条已知缺口——
-/// `project_members` 没有生产写入者，加了闸门会让所有人（包括该起草的人）都失败。
-/// 但 `allowed_actions` 已经把 `draft` 列为成员可见动作：那就是「推荐可做」，
-/// 不是「写入侧已放行」，两者不能混为一谈。
-fn tracking_draft(flags: &[String]) -> Result<String, String> {
-    use bod_app::delivery_draft::{CreateDraftCommand, DraftError};
-    use bod_app::delivery_tracking::DeliveryError;
-
-    let mut db: Option<std::path::PathBuf> = None;
-    let mut company = "company-default".to_string();
-    let mut tracking_id: Option<String> = None;
-    let mut key: Option<String> = None;
-    let mut targets: Vec<bod_app::delivery_api::TargetRef> = Vec::new();
-    let mut purpose: Option<String> = None;
-    let mut recipients: Vec<String> = Vec::new();
-    let mut references: Vec<String> = Vec::new();
-    let mut gaps: Vec<String> = Vec::new();
-    let mut text = String::new();
-    let mut correlation: Option<String> = None;
-    let mut decided_at: Option<String> = None;
-    let mut json = false;
-    let mut index = 0;
-    while index < flags.len() {
-        match flags[index].as_str() {
-            "--db" => {
-                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
-                index += 2;
-            }
-            "--company" => {
-                company = flag_arg(flags, index, "--company")?;
-                index += 2;
-            }
-            "--id" => {
-                tracking_id = Some(flag_arg(flags, index, "--id")?);
-                index += 2;
-            }
-            "--key" => {
-                key = Some(flag_arg(flags, index, "--key")?);
-                index += 2;
-            }
-            "--target" => {
-                targets.push(parse_target(&flag_arg(flags, index, "--target")?)?);
-                index += 2;
-            }
-            "--purpose" => {
-                purpose = Some(flag_arg(flags, index, "--purpose")?);
-                index += 2;
-            }
-            "--recipient" => {
-                recipients.push(flag_arg(flags, index, "--recipient")?);
-                index += 2;
-            }
-            "--reference" => {
-                references.push(flag_arg(flags, index, "--reference")?);
-                index += 2;
-            }
-            "--gap" => {
-                gaps.push(flag_arg(flags, index, "--gap")?);
-                index += 2;
-            }
-            "--text" => {
-                text = flag_arg(flags, index, "--text")?;
-                index += 2;
-            }
-            "--correlation" => {
-                correlation = Some(flag_arg(flags, index, "--correlation")?);
-                index += 2;
-            }
-            "--decided-at" => {
-                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
-                index += 2;
-            }
-            "--json" => {
-                json = true;
-                index += 1;
-            }
-            // 与其余写命令同源：主体由本机账户确定，命令行不得自报。
-            "--as" => {
-                return Err(
-                    "draft 不接受 --as：主体由本机账户确定，自报会让审计归属可被调用方改写。\
-                     用运行本命令的 OS 账户区分起草人。"
-                        .to_string(),
-                );
-            }
-            other => return Err(format!("tracking draft 不支持参数 {other}\n\n{USAGE}")),
-        }
-    }
-
-    let db = db.ok_or_else(|| format!("tracking draft 需要 --db <数据库路径>\n\n{USAGE}"))?;
-    let tracking_id =
-        tracking_id.ok_or_else(|| format!("tracking draft 需要 --id <跟踪项>\n\n{USAGE}"))?;
-    let key = key.ok_or_else(|| format!("tracking draft 需要 --key <幂等键>\n\n{USAGE}"))?;
-    let purpose = purpose.ok_or_else(|| {
-        format!("tracking draft 需要 --purpose <用途>，例如 fixed-notice\n\n{USAGE}")
-    })?;
-    // 恰好一个目标：一条答复对应一个客户目标；写多个会让判定按目标收窄时出错。
-    if targets.len() != 1 {
-        return Err(format!(
-            "tracking draft 的 --target 必须恰好一个，收到 {} 个。\
-             一条事实落在多个目标上时请分条装配，否则打错的目标会被同一份答复顺带覆盖。",
-            targets.len()
-        ));
-    }
-    let target = targets.remove(0);
-
-    let principal = cli_principal()?;
-    let actor_id = principal.id.as_str().to_string();
-    let now = now_ms();
-    let command = CreateDraftCommand {
-        idempotency_key: key,
-        company_id: company.clone(),
-        tracking_id: tracking_id.clone(),
-        target: target.clone(),
-        purpose,
-        recipients,
-        references,
-        gaps,
-        text,
-        actor_id,
-        correlation_id: correlation
-            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now)),
-        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now)),
-        // 由存储层从当前决定性观察派生；命令行不接受这个字段。
-        evidence_revision: String::new(),
-    };
-
-    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
-        .map_err(|err| format!("tracking draft 打开数据库失败：{err}"))?;
-    let trace = RejectionTrace {
-        company_id: command.company_id.as_str(),
-        actor_id: command.actor_id.as_str(),
-        correlation_id: command.correlation_id.as_str(),
-        decided_at: command.decided_at.as_str(),
-        project_id: None,
-    };
-    let outcome =
-        match commit_or_rollback(&mut store, |uow| uow.create_delivery_draft(&command, now)) {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                let hint = match &err {
-                    bod_app::store::StoreError::Delivery(DeliveryError::TargetNotInTracking {
-                        target_id,
-                        tracking_id,
-                    }) => format!(
-                        "\n目标 {target_id} 不在跟踪项 {tracking_id} 里。\
-                     下一步：先挂上它——`bod tracking link --db {} --id {} \
-                     --key <新键> --expected-version <版本> --target {}:{}`；\
-                     本命令不会凭一份草稿替你建客户记录。",
-                        db.display(),
-                        tracking_id,
-                        target.customer_id,
-                        target.environment,
-                    ),
-                    bod_app::store::StoreError::Draft(DraftError::NoEvidence) => format!(
-                        "\n下一步：先给这个目标登记一条观察，例如 `bod tracking observe \
-                     --id {} --key <新键> --target {}:{} --kind deployment \
-                     --observed-at <RFC3339>`（observe 走宿主，不再接受 --db；\
-                     没有宿主时先起 `bod serve --db {}`）；没有证据修订就无法在发送时重验。",
-                        tracking_id,
-                        target.customer_id,
-                        target.environment,
-                        db.display(),
-                    ),
-                    bod_app::store::StoreError::Draft(DraftError::RecipientRequired) => {
-                        "\n下一步：至少给一个 --recipient <收件人>；没有收件人的草稿不可审。"
-                            .to_string()
-                    }
-                    _ => String::new(),
-                };
-                let mut message = write_failure(&err, hint);
-                if let Some(note) = trace_write_rejection(
-                    &store,
-                    bod_app::audit_log::AuditAction::CreateDraft,
-                    &trace,
-                    &err,
-                ) {
-                    message.push_str(&note);
-                }
-                return Err(message);
-            }
-        };
-
-    if json {
-        let mut value =
-            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
-        if let Some(object) = value.as_object_mut() {
-            object.insert(
-                "company_id".to_string(),
-                serde_json::Value::String(company.clone()),
-            );
-            object.insert(
-                "target".to_string(),
-                serde_json::json!({
-                    "customer_id": target.customer_id,
-                    "environment": target.environment,
-                    "deployment_unit": target.deployment_unit,
-                }),
-            );
-        }
-        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
-        return Ok(format!("{rendered}\n"));
-    }
-
-    let mut out = String::new();
-    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
-    let _ = writeln!(
-        out,
-        "草稿 {}  跟踪项 {}  目标 {}  版本 {}",
-        outcome.draft_id, outcome.tracking_id, outcome.target_id, outcome.version
-    );
-    let _ = writeln!(
-        out,
-        "依据证据修订 {}  草稿修订 {}  状态 {}",
-        outcome.evidence_revision, outcome.revision, outcome.status
-    );
-    let _ = writeln!(out, "起草人 {}", outcome.authored_by);
-    let _ = writeln!(out, "规则摘要：\n{}", outcome.summary);
-    if outcome.recorded {
-        let _ = writeln!(
-            out,
-            "草稿已保存。**本次没有任何外发或渠道调用**；发送是 `bod tracking send` 的事。"
-        );
-    } else {
-        let _ = writeln!(out, "同 ID 草稿已在库里，本次没有写第二份。");
-    }
-    if outcome.replayed {
-        let _ = writeln!(
-            out,
-            "本次是重放：同一幂等键的命令已经执行过，返回当时的结果。"
-        );
-    }
-    Ok(out)
-}
-
-/// `bod tracking send`：受理发送意图（P8 7.5.3.5）。**只登记，不调用渠道。**
-///
-/// 回传已审的文本修订与证据修订，两者任一与库里/当前事实不一致就拒绝。
-/// 授权需求是发布操作人（Release），不是项目成员（Membership）：发送有对外后果。
-fn tracking_send(flags: &[String]) -> Result<String, String> {
-    use bod_app::delivery_send::SendDraftCommand;
-
-    let mut db: Option<std::path::PathBuf> = None;
-    let mut company = "company-default".to_string();
-    let mut tracking_id: Option<String> = None;
-    let mut draft_id: Option<String> = None;
-    let mut key: Option<String> = None;
-    let mut revision: Option<u64> = None;
-    let mut evidence: Option<String> = None;
-    let mut channel: Option<String> = None;
-    let mut correlation: Option<String> = None;
-    let mut decided_at: Option<String> = None;
-    let mut json = false;
-    let mut index = 0;
-    while index < flags.len() {
-        match flags[index].as_str() {
-            "--db" => {
-                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
-                index += 2;
-            }
-            "--company" => {
-                company = flag_arg(flags, index, "--company")?;
-                index += 2;
-            }
-            "--id" => {
-                tracking_id = Some(flag_arg(flags, index, "--id")?);
-                index += 2;
-            }
-            "--draft" => {
-                draft_id = Some(flag_arg(flags, index, "--draft")?);
-                index += 2;
-            }
-            "--key" => {
-                key = Some(flag_arg(flags, index, "--key")?);
-                index += 2;
-            }
-            "--text-revision" => {
-                let text = flag_arg(flags, index, "--text-revision")?;
-                revision =
-                    Some(text.parse::<u64>().map_err(|_| {
-                        format!("--text-revision 需要正整数，收到 {text}\n\n{USAGE}")
-                    })?);
-                index += 2;
-            }
-            "--evidence-revision" => {
-                evidence = Some(flag_arg(flags, index, "--evidence-revision")?);
-                index += 2;
-            }
-            "--target-channel" => {
-                channel = Some(flag_arg(flags, index, "--target-channel")?);
-                index += 2;
-            }
-            "--correlation" => {
-                correlation = Some(flag_arg(flags, index, "--correlation")?);
-                index += 2;
-            }
-            "--decided-at" => {
-                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
-                index += 2;
-            }
-            "--json" => {
-                json = true;
-                index += 1;
-            }
-            "--as" => {
-                return Err(
-                    "send 不接受 --as：主体由本机账户确定，自报会让对外动作归属可改写。"
-                        .to_string(),
-                );
-            }
-            other => return Err(format!("tracking send 不支持参数 {other}\n\n{USAGE}")),
-        }
-    }
-    let db = db.ok_or_else(|| format!("tracking send 需要 --db <数据库路径>\n\n{USAGE}"))?;
-    let tracking_id =
-        tracking_id.ok_or_else(|| format!("tracking send 需要 --id <跟踪项>\n\n{USAGE}"))?;
-    let draft_id =
-        draft_id.ok_or_else(|| format!("tracking send 需要 --draft <草稿 ID>\n\n{USAGE}"))?;
-    let key = key.ok_or_else(|| format!("tracking send 需要 --key <幂等键>\n\n{USAGE}"))?;
-    let revision = revision
-        .ok_or_else(|| format!("tracking send 需要 --text-revision <已审修订>\n\n{USAGE}"))?;
-    let evidence = evidence.ok_or_else(|| {
-        format!("tracking send 需要 --evidence-revision <已审证据修订>\n\n{USAGE}")
-    })?;
-    let channel = channel
-        .ok_or_else(|| format!("tracking send 需要 --target-channel <渠道标识>\n\n{USAGE}"))?;
-    // 对账结果不在这里提供：发送永不写送达结论。
-
-    let principal = cli_principal()?;
-    let actor_id = principal.id.as_str().to_string();
-    let now = now_ms();
-    let command = SendDraftCommand {
-        idempotency_key: key,
-        company_id: company.clone(),
-        tracking_id: tracking_id.clone(),
-        draft_id: draft_id.clone(),
-        text_revision: revision,
-        evidence_revision: evidence.clone(),
-        target_channel: channel.clone(),
-        actor_id: actor_id.clone(),
-        correlation_id: correlation
-            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now)),
-        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now)),
-    };
-    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
-        .map_err(|err| format!("tracking send 打开数据库失败：{err}"))?;
-    let facts = store.stage_facts(&company, &principal.id).map_err(|err| {
-        format!(
-            "授权事实装配失败（{}）：{}\n\n下一步：发送需要发布操作人授权；\\
-             名单无生产写入者，先在 release_operators 里登记本机主体。",
-            err.as_code(),
-            err.explain()
-        )
-    })?;
-    // 项目留空：发送只带跟踪项 ID。意图登记成功时项目由事务解析，拒绝时也未必解析成功。
-    let trace = RejectionTrace {
-        company_id: command.company_id.as_str(),
-        actor_id: command.actor_id.as_str(),
-        correlation_id: command.correlation_id.as_str(),
-        decided_at: command.decided_at.as_str(),
-        project_id: None,
-    };
-    let attempted = {
-        let uow = store
-            .transaction()
-            .map_err(|err| format!("开启事务失败：{err}"))?;
-        // 注意顺序：受理前证据失效时，存储层已经把草稿转待重审并记了审计。
-        // 必须先提交这份状态变更，再把拒绝呈现给调用方——在 `map_err` 里提前返回
-        // 会让 UnitOfWork 走析构回滚，把「已转待重审」变成「什么都没发生」。
-        //
-        // 提交之后再补拒绝审计，于是「证据失效」会留两行：`block-send`（allowed，
-        // 记状态变更发生了）与 `send-draft`（denied，记这次请求被拒）。两件事不合并——
-        // 把拒绝写成 allowed，拒绝率统计就再也读不出来了。
-        let attempted = uow.send_delivery_draft(&command, &facts, now);
-        uow.commit().map_err(|err| format!("提交失败：{err}"))?;
-        attempted
-    };
-    let outcome = match attempted {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            use bod_app::delivery_send::SendError;
-            let hint = match &err {
-                bod_app::store::StoreError::Send(SendError::NotReleaseOperator) => {
-                    format!(
-                        "\n下一步：本机主体 {actor_id} 不在 {company} 的发布操作人名单里；\
-                     写入侧按 Release 判定，项目成员身份不够。"
-                    )
-                }
-                bod_app::store::StoreError::Send(SendError::EvidenceChanged { .. }) => {
-                    "\n下一步：证据已变，旧草稿已转待重审。重新登记观察并重新装配、审签草稿。"
-                        .to_string()
-                }
-                bod_app::store::StoreError::Send(SendError::DraftNotFound(_)) => {
-                    "\n下一步：用 `bod tracking --db <path> --id <跟踪项> --json` 查草稿；\
-                     草稿 ID 由 draft 命令返回。"
-                        .to_string()
-                }
-                bod_app::store::StoreError::Send(SendError::RevisionMismatch { .. })
-                | bod_app::store::StoreError::Send(SendError::EvidenceMismatch { .. }) => {
-                    "\n下一步：回传草稿里实际存的 text_revision 与 evidence_revision；\
-                     发送命令不能替你改这两项。"
-                        .to_string()
-                }
-                _ => String::new(),
-            };
-            let mut message = write_failure(&err, hint);
-            if let Some(note) = trace_write_rejection(
-                &store,
-                bod_app::audit_log::AuditAction::SendDraft,
-                &trace,
-                &err,
-            ) {
-                message.push_str(&note);
-            }
-            return Err(message);
-        }
-    };
-    let _ = db;
-
-    if json {
-        let mut value =
-            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
-        if let Some(object) = value.as_object_mut() {
-            object.insert(
-                "company_id".to_string(),
-                serde_json::Value::String(company.clone()),
-            );
-            object.insert(
-                "tracking_id".to_string(),
-                serde_json::Value::String(tracking_id.clone()),
-            );
-        }
-        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
-        return Ok(format!("{rendered}\n"));
-    }
-    let mut out = String::new();
-    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
-    let _ = writeln!(
-        out,
-        "发送意图 {}  草稿 {}  文本修订 {}",
-        outcome.send_intent_id, outcome.draft_id, outcome.text_revision
-    );
-    let _ = writeln!(
-        out,
-        "依据证据修订 {}  渠道 {}  状态 {}",
-        outcome.evidence_revision, outcome.target_channel, outcome.status
-    );
-    let _ = writeln!(
-        out,
-        "送达状态 unknown：本次只登记意图，**没有渠道调用、没有外发**；渠道结果要另查。"
-    );
-    if outcome.replayed {
-        let _ = writeln!(out, "本次是重放：返回首次受理的结果，没有第二个意图。");
     }
     Ok(out)
 }
@@ -4114,211 +2818,6 @@ fn tracking_send_reconcile(flags: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
-/// `bod tracking correct`：追加更正对象（P8 7.2.1）。
-///
-/// **谁在什么时候跑它**：原先那版答复的依据被撤回、或需要用新答复替代旧答复时，
-/// 本机操作者用它留下一条独立更正记录。它不是「重发」，也不是「改草稿」：
-/// 原答复、原证据引用、原时点确认全部保留。
-///
-/// 刻意不提供 `--coverage`：覆盖范围由系统判定。仓里没有渠道登记表，
-/// 一份下游列表不能证明穷举，所以当前恒 `partial`——调用方说「已全部通知」无效。
-/// 也不提供投递动作：没有渠道适配器时写「已送达」就是造数据。
-fn tracking_correct(flags: &[String]) -> Result<String, String> {
-    use bod_app::delivery_correction::{
-        CorrectionError, CorrectionOperation, CreateCorrectionCommand,
-    };
-
-    let mut db: Option<std::path::PathBuf> = None;
-    let mut company = "company-default".to_string();
-    let mut tracking_id: Option<String> = None;
-    let mut key: Option<String> = None;
-    let mut previous: Option<String> = None;
-    let mut operation: Option<CorrectionOperation> = None;
-    let mut reason: Option<String> = None;
-    let mut replacement = String::new();
-    let mut targets: Vec<bod_app::delivery_api::TargetRef> = Vec::new();
-    let mut downstreams: Vec<String> = Vec::new();
-    let mut downstream_open = false;
-    let mut correlation: Option<String> = None;
-    let mut decided_at: Option<String> = None;
-    let mut json = false;
-    let mut index = 0;
-    while index < flags.len() {
-        match flags[index].as_str() {
-            "--db" => {
-                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
-                index += 2;
-            }
-            "--company" => {
-                company = flag_arg(flags, index, "--company")?;
-                index += 2;
-            }
-            "--id" => {
-                tracking_id = Some(flag_arg(flags, index, "--id")?);
-                index += 2;
-            }
-            "--key" => {
-                key = Some(flag_arg(flags, index, "--key")?);
-                index += 2;
-            }
-            "--previous" => {
-                previous = Some(flag_arg(flags, index, "--previous")?);
-                index += 2;
-            }
-            "--operation" => {
-                let text = flag_arg(flags, index, "--operation")?;
-                operation = Some(CorrectionOperation::parse(&text).ok_or_else(|| {
-                    format!("--operation 只接受 withdraw 或 supersede，收到 {text}")
-                })?);
-                index += 2;
-            }
-            "--reason" => {
-                reason = Some(flag_arg(flags, index, "--reason")?);
-                index += 2;
-            }
-            "--replacement" => {
-                replacement = flag_arg(flags, index, "--replacement")?;
-                index += 2;
-            }
-            "--target" => {
-                targets.push(parse_target(&flag_arg(flags, index, "--target")?)?);
-                index += 2;
-            }
-            "--downstream" => {
-                downstreams.push(flag_arg(flags, index, "--downstream")?);
-                index += 2;
-            }
-            "--downstream-open" => {
-                downstream_open = true;
-                index += 1;
-            }
-            "--correlation" => {
-                correlation = Some(flag_arg(flags, index, "--correlation")?);
-                index += 2;
-            }
-            "--decided-at" => {
-                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
-                index += 2;
-            }
-            "--json" => {
-                json = true;
-                index += 1;
-            }
-            "--as" => {
-                return Err(
-                    "correct 不接受 --as：主体由本机账户确定，自报会让更正归属可改写。".to_string(),
-                );
-            }
-            other => return Err(format!("tracking correct 不支持参数 {other}\n\n{USAGE}")),
-        }
-    }
-    let db = db.ok_or_else(|| format!("tracking correct 需要 --db <数据库路径>\n\n{USAGE}"))?;
-    let tracking_id =
-        tracking_id.ok_or_else(|| format!("tracking correct 需要 --id <跟踪项>\n\n{USAGE}"))?;
-    let key = key.ok_or_else(|| format!("tracking correct 需要 --key <幂等键>\n\n{USAGE}"))?;
-    let previous = previous
-        .ok_or_else(|| format!("tracking correct 需要 --previous <发送意图>\n\n{USAGE}"))?;
-    let operation =
-        operation.ok_or_else(|| format!("tracking correct 需要 --operation\n\n{USAGE}"))?;
-    let reason =
-        reason.ok_or_else(|| format!("tracking correct 需要 --reason <原因>\n\n{USAGE}"))?;
-
-    let principal = cli_principal()?;
-    let actor_id = principal.id.as_str().to_string();
-    let now = now_ms();
-    let command = CreateCorrectionCommand {
-        idempotency_key: key,
-        company_id: company.clone(),
-        tracking_id: tracking_id.clone(),
-        previous_send_intent_id: previous,
-        operation,
-        reason,
-        affected: targets,
-        replacement_draft_id: replacement,
-        known_downstreams: downstreams,
-        downstreams_open: downstream_open,
-        actor_id,
-        correlation_id: correlation
-            .unwrap_or_else(|| format!("cli-{}-{}", std::process::id(), now)),
-        decided_at: decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now)),
-    };
-
-    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
-        .map_err(|err| format!("tracking correct 打开数据库失败：{err}"))?;
-    let trace = RejectionTrace {
-        company_id: command.company_id.as_str(),
-        actor_id: command.actor_id.as_str(),
-        correlation_id: command.correlation_id.as_str(),
-        decided_at: command.decided_at.as_str(),
-        project_id: None,
-    };
-    let attempted = {
-        let uow = store
-            .transaction()
-            .map_err(|err| format!("开启事务失败：{err}"))?;
-        let attempted = uow.create_delivery_correction(&command, now);
-        uow.commit().map_err(|err| format!("提交失败：{err}"))?;
-        attempted
-    };
-    let outcome = match attempted {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            let hint = match &err {
-                bod_app::store::StoreError::Correction(
-                    CorrectionError::PreviousNotFound(_),
-                ) => "\n下一步：--previous 必须是 `bod tracking send` 返回的 send_intent_id，且属于这条跟踪项。".to_string(),
-                bod_app::store::StoreError::Correction(
-                    CorrectionError::ReplacementNotFound(_),
-                ) => "\n下一步：supersede 的 --replacement 必须是同一跟踪项下 `bod tracking draft` 产出的草稿 ID。".to_string(),
-                bod_app::store::StoreError::Correction(
-                    CorrectionError::TargetNotFound(_),
-                ) => "\n下一步：先用 `bod tracking link` 把该客户目标挂到这条跟踪项；更正不会凭空建客户记录。".to_string(),
-                bod_app::store::StoreError::Correction(
-                    CorrectionError::SupersedeNeedsReplacement,
-                ) => "\n下一步：supersede 必须给 --replacement；只要撤回请用 --operation withdraw。".to_string(),
-                _ => String::new(),
-            };
-            let mut message = write_failure(&err, hint);
-            if let Some(note) = trace_write_rejection(
-                &store,
-                bod_app::audit_log::AuditAction::CreateCorrection,
-                &trace,
-                &err,
-            ) {
-                message.push_str(&note);
-            }
-            return Err(message);
-        }
-    };
-
-    if json {
-        let rendered =
-            serde_json::to_string(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
-        return Ok(format!("{rendered}\n"));
-    }
-    let mut out = String::new();
-    let _ = writeln!(out, "公司 {company}  库 {}", db.display());
-    let _ = writeln!(
-        out,
-        "更正 {}  跟踪项 {}  操作 {}",
-        outcome.correction_id, outcome.tracking_id, outcome.operation
-    );
-    let _ = writeln!(
-        out,
-        "被更正意图 {}  覆盖 {}  状态 {}",
-        outcome.previous_send_intent_id, outcome.coverage, outcome.status
-    );
-    let _ = writeln!(
-        out,
-        "受影响目标 {}  已知下游 {}（均为待通知，未尝试投递）",
-        outcome.affected_count, outcome.downstream_count
-    );
-    if outcome.replayed {
-        let _ = writeln!(out, "幂等重放：返回首次执行结果，未新增记录。");
-    }
-    Ok(out)
-}
-
 /// 登记一条持续观察委任（P8 7.3.1）。
 ///
 /// 六要素缺一不可：目标、期限、频率、预算、允许动作、停止条件。缺委任时
@@ -4665,7 +3164,7 @@ fn tracking_delegate_revoke(flags: &[String]) -> Result<String, String> {
 /// 分隔符选 `:` 而不是空白：目标身份三段里没有一段允许空格（`environment` 空白即拒绝），
 /// 而 shell 里 `--target acme:prod` 不用引号。第三段缺省与空串都表示「整个环境」，
 /// 与存储层只有一种写法这件事对齐（`NormalizedTarget` 的注释）。
-fn parse_target(raw: &str) -> Result<bod_app::delivery_api::TargetRef, String> {
+pub(crate) fn parse_target(raw: &str) -> Result<bod_app::delivery_api::TargetRef, String> {
     let mut parts = raw.splitn(3, ':');
     let customer_id = parts.next().unwrap_or_default().to_string();
     let environment = parts.next().ok_or_else(|| {
@@ -4951,6 +3450,66 @@ fn mount_for_serve(
     }
 }
 
+/// `bod serve --bootstrap-admin`：把公司范围 `ManageScope` 授给本机账户。
+///
+/// 为什么不是 HTTP 路由：这条路径改的是**管理权本身**。放在 HTTP 上，任何能连到
+/// 宿主的调用者都能给自己授权，而宿主默认只监听回环并不能挡住同机的其他进程。
+/// 放在启动参数上，前提是「已经持有这个库文件与写锁」——那本来就是最高权限。
+///
+/// 主体只取本机账户，不接受参数；已经有生效的公司级管理者时拒绝（不重复授权，
+/// 也不把 `--bootstrap-admin` 变成一个「默默无效」的开关）。
+fn bootstrap_company_admin(
+    store: &mut Option<bod_app::store::SqliteStore>,
+    company: &str,
+) -> Result<String, String> {
+    use bod_app::authorization::PrincipalKind;
+    use bod_app::bootstrap::{BootstrapCommand, BootstrapOutcome};
+
+    let store = store.as_mut().ok_or_else(|| {
+        "--bootstrap-admin 需要可写的业务库：传入 --db <库>（默认库不存在时不会创建）。\n\
+         先确认库路径，再重跑。"
+            .to_string()
+    })?;
+    let principal_id = bod_app::host_handshake::local_principal_id().ok_or_else(|| {
+        "无法确定本机主体（USERNAME / USER / LOGNAME 都为空）：不授权。\n\
+         不退化成占位主体——那会让审计归属变成一句假话。"
+            .to_string()
+    })?;
+    let now = now_ms();
+    let correlation_id = format!("bootstrap-{now}");
+    let decided_at = bod_app::conformance_report::utc_stamp(now);
+    let outcome = bod_app::bootstrap::apply(
+        store,
+        BootstrapCommand {
+            company_id: company,
+            principal_id: &principal_id,
+            principal_kind: PrincipalKind::User,
+            correlation_id: &correlation_id,
+            decided_at: &decided_at,
+            now_ms: now,
+        },
+    )
+    .map_err(|err| {
+        let code = err.as_code().unwrap_or("BOD_BOOTSTRAP_FAILED");
+        let next = match err.as_code() {
+            Some("BOD_BOOTSTRAP_ALREADY_INITIALIZED") => {
+                "\n下一步：去掉 --bootstrap-admin 再启动。要改管理权，用已有管理者运行 \
+                 `bod member add` / `bod operator add`；这条开关只负责冷启动那一次。"
+            }
+            _ => "",
+        };
+        format!("{code}：{err}{next}")
+    })?;
+    match outcome {
+        BootstrapOutcome::Granted { revision } => Ok(format!(
+            "冷启动授权：已把公司范围 ManageScope 授给本机主体 {principal_id}（公司 {company}，\
+             授权修订 {revision}，审计关联 {correlation_id}）\n\
+             下一步：`bod member add --project <项目> --principal <主体>` 登记项目成员；\
+             `bod operator add --principal <主体>` 登记发布操作人。",
+        )),
+    }
+}
+
 /// `bod serve`：起本地控制面，阻塞到收到带会话密钥的停止请求。
 ///
 /// 默认可写：本进程是该库的**唯一写宿主**（ADR-0011），先取写锁再打开可写连接，
@@ -4967,6 +3526,7 @@ fn serve(flags: &[String]) -> Result<String, String> {
     let mut company: Option<String> = None;
     let mut json = false;
     let mut readonly = false;
+    let mut bootstrap_admin = false;
     let mut index = 0;
     while index < flags.len() {
         match flags[index].as_str() {
@@ -5006,8 +3566,32 @@ fn serve(flags: &[String]) -> Result<String, String> {
                 readonly = true;
                 index += 1;
             }
+            "--bootstrap-admin" => {
+                // 刻意不吃值：授权对象只能是本机账户。允许写主体就等于把
+                // 「谁是管理者」交给启动者（ADR-0007 第 6 条）。
+                if let Some(next) = flags.get(index + 1)
+                    && !next.starts_with("--")
+                {
+                    return Err(format!(
+                        "--bootstrap-admin 不接受主体参数（收到 {next:?}）：\
+                         授权对象只能是宿主所在机器的账户，命令行上不得自报主体。\
+                         去掉这个值再试；要给别人管理权，先用它自己的账户运行宿主。\n\n{USAGE}"
+                    ));
+                }
+                bootstrap_admin = true;
+                index += 1;
+            }
             other => return Err(format!("serve 不支持参数 {other}\n\n{USAGE}")),
         }
+    }
+
+    // 只读副本不改授权：这条开关在只读上只有「看起来生效」一种结果，必须当场拒。
+    if bootstrap_admin && readonly {
+        return Err(
+            "--bootstrap-admin 不能与 --readonly 同用：只读副本不写库，也就不改授权。\n\
+             先去掉 --readonly 启动写宿主完成一次引导，之后可以再用只读副本挂载。"
+                .to_string(),
+        );
     }
 
     let config = BodConfig::default();
@@ -5031,8 +3615,15 @@ fn serve(flags: &[String]) -> Result<String, String> {
     let mount = mount_for_serve(database.as_deref(), &company, &config, readonly)?;
     let replica = mount.replica;
     let epoch = mount.epoch;
-    let opened_store = mount.store;
+    let mut opened_store = mount.store;
     let _write_lock = mount.lock;
+    // 冷启动授权排在写出描述文件之前：它失败时宿主还没对外声称「已就绪」，
+    // 也就没有人会连上来发现「管理权没授出去」。
+    let bootstrap_note = if bootstrap_admin {
+        Some(bootstrap_company_admin(&mut opened_store, &company)?)
+    } else {
+        None
+    };
     // 事件源就是 `GET /_bod/events` 的 SSE 基线订阅来源；宿主自己发布的事件也走同一条序列。
     let feed = std::sync::Arc::new(bod_app::event_stream::MemoryFeed::with_capacity(1024));
     let mut server = HostServer::bind_with_feed(&listen, &descriptor_path, now_ms(), feed.clone())
@@ -5085,6 +3676,14 @@ fn serve(flags: &[String]) -> Result<String, String> {
         .to_string(),
     );
     let summary = server.descriptor().public_summary();
+    // 冷启动授权的结果必须在就绪行之前说清楚：这是唯一一次「谁成了管理者」的播报。
+    if let Some(note) = bootstrap_note.as_deref() {
+        if json {
+            eprintln!("{note}");
+        } else {
+            println!("{note}");
+        }
+    }
     if json {
         let line = serde_json::json!({
             "ready": true,

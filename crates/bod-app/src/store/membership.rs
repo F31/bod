@@ -13,7 +13,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{StoreError, UnitOfWork};
+use super::{StoreError, UnitOfWork, finish_savepoint};
 use crate::audit_log::{AuditAction, AuditEvent};
 use crate::authorization::PrincipalKind;
 use crate::domain::{DomainId, Scope};
@@ -170,24 +170,5 @@ fn kind_sql(kind: PrincipalKind) -> &'static str {
     match kind {
         PrincipalKind::User => "user",
         PrincipalKind::Agent => "agent",
-    }
-}
-
-fn finish_savepoint<T>(
-    uow: &mut UnitOfWork<'_>,
-    name: &str,
-    outcome: Result<T, StoreError>,
-) -> Result<T, StoreError> {
-    match outcome {
-        Ok(value) => {
-            uow.conn.execute_batch(&format!("RELEASE {name}"))?;
-            Ok(value)
-        }
-        Err(err) => {
-            let _ = uow
-                .conn
-                .execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
-            Err(err)
-        }
     }
 }

@@ -441,12 +441,12 @@ fn mounted_host_idempotency_matches_cli() {
     let db = dir.join("bod.db");
     seed_database(&db);
     seed_member(&db, HOST_PRINCIPAL);
-    let db_s = db.to_string_lossy().to_string();
     const KEY: &str = "k-e2e-idemp-1";
     const OBJECT: &str = "PR_e2e_idemp";
 
+    // 宿主活到用例结束：CLI 的写命令不再直连库，重放必须落在同一个宿主的回执表上。
+    let host = start_host("idemp-host", Some(&db));
     let tracking_id = {
-        let host = start_host("idemp-host", Some(&db));
         let address = address_of(&host);
         let key = session_key(&host, &address);
         let body = import_payload(KEY, OBJECT);
@@ -538,13 +538,14 @@ fn mounted_host_idempotency_matches_cli() {
         tracking_id
     };
 
+    let descriptor = host.descriptor.to_string_lossy().to_string();
     let (code, stdout, stderr) = run_cli(
         HOST_PRINCIPAL,
         &[
             "tracking",
             "import",
-            "--db",
-            &db_s,
+            "--descriptor",
+            &descriptor,
             "--key",
             KEY,
             "--project",
