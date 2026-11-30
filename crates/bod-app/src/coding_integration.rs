@@ -8,8 +8,8 @@
 //! 本切片只做宿主侧绑定与门禁，不拉起 Agent、不写第二个业务库；工作台投影留 4.5。
 
 use crate::artifact_acceptance::{
-    AcceptOutcome, AcceptRequest, AcceptanceStoreError, accept, begin_verification,
-    complete_verification, current_acceptance, ensure_artifact, register_external_revision,
+    AcceptOutcome, AcceptRequest, AcceptanceStoreError, accept, advance_verification_in,
+    current_acceptance, ensure_artifact_in, register_external_revision_in,
 };
 use crate::domain::DomainId;
 use crate::domain::artifact::{
@@ -21,7 +21,6 @@ use crate::store::{SqliteStore, StoreError};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::process::Command;
 
 // ---------------------------------------------------------------------------
 // 错误
@@ -35,6 +34,9 @@ pub enum CodingIntegrationError {
     Acceptance(AcceptanceStoreError),
     Instruction(InstructionError),
     InvalidReport(&'static str),
+    RepositoryIdentityUnavailable,
+    CompanyScopeMismatch,
+    CandidateMismatch,
     NotFound(&'static str),
 }
 
@@ -47,6 +49,9 @@ impl fmt::Display for CodingIntegrationError {
             Self::Acceptance(err) => write!(f, "接受门禁失败：{err}"),
             Self::Instruction(err) => write!(f, "共享修订门禁失败：{err}"),
             Self::InvalidReport(reason) => write!(f, "验证报告不可用：{reason}"),
+            Self::RepositoryIdentityUnavailable => write!(f, "无法确定 Git 公共目录"),
+            Self::CompanyScopeMismatch => write!(f, "候选不属于请求中的公司"),
+            Self::CandidateMismatch => write!(f, "候选与登记的成果、修订或原始绑定不一致"),
             Self::NotFound(what) => write!(f, "未找到{what}"),
         }
     }
@@ -288,9 +293,7 @@ impl SharedInstructionLedger {
 // ---------------------------------------------------------------------------
 
 fn git_output(repo: &Path, args: &[&str]) -> Result<String, CodingIntegrationError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let output = crate::merge_queue::scoped_git(repo)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()?;
@@ -325,6 +328,10 @@ pub struct DeliveryBaseline {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryCandidate {
+    pub(crate) company_id: DomainId,
+    pub(crate) project_id: DomainId,
+    pub(crate) original_binding: AcceptanceBinding,
+    pub(crate) repository_common_dir: std::path::PathBuf,
     pub artifact_id: DomainId,
     pub revision_id: DomainId,
     pub commit: String,
@@ -345,6 +352,8 @@ pub struct LocalVerificationReport {
     pub observed_at_ms: i64,
     pub digest: Digest,
     pub evidence_refs: Vec<String>,
+    /// 仅当前进程的执行器可附加，不能从报告文本或 CAS 重建。
+    pub(crate) execution_receipt: Option<crate::delivery_verification::ExecutionReceipt>,
 }
 
 impl LocalVerificationReport {
@@ -388,6 +397,7 @@ impl LocalVerificationReport {
             observed_at_ms,
             digest: digest.clone(),
             evidence_refs: vec![format!("sha256:{}", digest.value)],
+            execution_receipt: None,
         })
     }
 
@@ -400,6 +410,27 @@ impl LocalVerificationReport {
         self.commit == candidate.commit
             && self.rules_revision == *rules
             && self.environment == *environment
+    }
+
+    /// 重新计算摘要，避免可变报告字段与原有证据引用脱节。
+    fn has_consistent_digest(&self) -> bool {
+        let Ok(rebuilt) = Self::new(
+            self.commit.clone(),
+            self.rules_revision.clone(),
+            self.environment.clone(),
+            self.actor.clone(),
+            self.checks.clone(),
+            self.passed,
+            self.observed_at_ms,
+        ) else {
+            return false;
+        };
+        rebuilt.digest == self.digest
+            && rebuilt.report_id == self.report_id
+            && self
+                .evidence_refs
+                .iter()
+                .any(|value| value == &format!("sha256:{}", self.digest.value))
     }
 }
 
@@ -434,6 +465,8 @@ pub fn register_git_candidate_in_project(
     produced_by: &DomainId,
     now_ms: i64,
 ) -> Result<DeliveryCandidate, CodingIntegrationError> {
+    let repository_common_dir = crate::merge_queue::git_common_directory(repo)
+        .ok_or(CodingIntegrationError::RepositoryIdentityUnavailable)?;
     let commit = resolve_head(repo)?;
     let artifact = Artifact {
         id: baseline.artifact_id.clone(),
@@ -445,14 +478,14 @@ pub fn register_git_candidate_in_project(
         visibility: ArtifactVisibility::Internal,
         accepted_revision: None,
     };
-    ensure_artifact(store, &artifact, now_ms)?;
-
     let revision_id = DomainId::new(format!("git-{commit}"));
     let digest = Digest::of_bytes(format!("git-commit:{commit}").as_bytes());
     let locator = format!("git:{}#{commit}", repo.display());
     let source_note = format!("sha256(git-commit:{commit})");
-    let revision = register_external_revision(
-        store,
+    let uow = store.transaction()?;
+    ensure_artifact_in(&uow, &artifact, now_ms)?;
+    let revision = register_external_revision_in(
+        &uow,
         company_id,
         &baseline.artifact_id,
         &revision_id,
@@ -475,7 +508,20 @@ pub fn register_git_candidate_in_project(
         environment: baseline.environment.clone(),
         observed_at_ms: now_ms,
     };
-    let uow = store.transaction()?;
+    let binding = AcceptanceBinding {
+        work_package_revision: baseline.work_package_revision.clone(),
+        input_baseline: baseline.spec_revision.clone(),
+        artifact_revision: revision.revision_id.clone(),
+        verification_rules: baseline.rules_revision.clone(),
+        target_environment: baseline.environment.clone(),
+        merge_combination: None,
+    };
+    uow.insert_candidate_binding(&crate::store::candidate_binding::CandidateBindingRow {
+        company_id: company_id.to_string(),
+        project_id: project_id.to_string(),
+        artifact_id: baseline.artifact_id.clone(),
+        binding: binding.clone(),
+    })?;
     uow.insert_verification_record(
         &format!("vr-{}-pending", revision_id.as_str()),
         company_id,
@@ -484,17 +530,14 @@ pub fn register_git_candidate_in_project(
     uow.commit()?;
 
     Ok(DeliveryCandidate {
+        company_id: DomainId::new(company_id),
+        project_id: DomainId::new(project_id),
+        repository_common_dir,
         artifact_id: baseline.artifact_id.clone(),
         revision_id,
         commit,
-        binding: AcceptanceBinding {
-            work_package_revision: baseline.work_package_revision.clone(),
-            input_baseline: baseline.spec_revision.clone(),
-            artifact_revision: revision.revision_id,
-            verification_rules: baseline.rules_revision.clone(),
-            target_environment: baseline.environment.clone(),
-            merge_combination: None,
-        },
+        binding: binding.clone(),
+        original_binding: binding,
         produced_by: produced_by.clone(),
         digest,
     })
@@ -508,21 +551,79 @@ pub enum VerificationOutcome {
     NeedsRevalidation(VerificationRecord),
 }
 
+/// 入口重新读取宿主成果和不可变修订；内存候选不能改变生产者或登记绑定。
+pub(crate) fn validate_candidate_record(
+    store: &mut SqliteStore,
+    company_id: &str,
+    candidate: &DeliveryCandidate,
+) -> Result<(), CodingIntegrationError> {
+    if candidate.company_id.as_str() != company_id {
+        return Err(CodingIntegrationError::CompanyScopeMismatch);
+    }
+    let uow = store.transaction()?;
+    let artifact = uow
+        .get_artifact(candidate.artifact_id.as_str())?
+        .ok_or(CodingIntegrationError::CandidateMismatch)?;
+    let revision = uow
+        .get_artifact_revision(candidate.revision_id.as_str())?
+        .ok_or(CodingIntegrationError::CandidateMismatch)?;
+    let persisted = uow
+        .candidate_binding(candidate.revision_id.as_str())?
+        .ok_or(CodingIntegrationError::CandidateMismatch)?;
+    if artifact.company_id != candidate.company_id
+        || artifact.project_id != candidate.project_id
+        || persisted.company_id != company_id
+        || persisted.project_id != candidate.project_id.as_str()
+        || persisted.artifact_id != candidate.artifact_id
+        || persisted.binding != candidate.binding
+        || revision.artifact_id != candidate.artifact_id
+        || revision.produced_by != candidate.produced_by
+        || revision.digest != candidate.digest
+        || candidate.binding != candidate.original_binding
+        || candidate.binding.artifact_revision != candidate.revision_id
+        || candidate.revision_id.as_str() != format!("git-{}", candidate.commit)
+        || candidate.digest
+            != Digest::of_bytes(format!("git-commit:{}", candidate.commit).as_bytes())
+        || !revision.storage.is_external()
+        || !revision
+            .storage
+            .as_str()
+            .ends_with(&format!("#{}", candidate.commit))
+    {
+        return Err(CodingIntegrationError::CandidateMismatch);
+    }
+    Ok(())
+}
+
 /// 写入本地验证结果。自报通过不算独立证据；报告不匹配不推进到 Verified。
 pub fn record_local_verification(
     store: &mut SqliteStore,
+    cas: &crate::cas::CasStore,
     company_id: &str,
     candidate: &DeliveryCandidate,
     report: Option<&LocalVerificationReport>,
     verifier: &DomainId,
     now_ms: i64,
 ) -> Result<VerificationOutcome, CodingIntegrationError> {
+    validate_candidate_record(store, company_id, candidate)?;
     let rules = &candidate.binding.verification_rules;
     let environment = &candidate.binding.target_environment;
     let (state, reason, evidence) = match report {
         Some(report)
             if report.matches(candidate, rules, environment)
                 && report.passed
+                && report.has_consistent_digest()
+                && report.execution_receipt.as_ref().is_some_and(|receipt| {
+                    receipt.matches_company(company_id)
+                        && receipt.matches_project(candidate.project_id.as_str())
+                        && receipt.matches_repository(&candidate.repository_common_dir)
+                        && receipt.matches_report(report)
+                })
+                && report.actor == *verifier
+                && crate::delivery_verification::validate_report_content(
+                    cas, candidate, report,
+                )
+                .is_ok()
                 && report.actor != candidate.produced_by =>
         {
             (
@@ -542,27 +643,39 @@ pub fn record_local_verification(
             Vec::new(),
         ),
     };
-    begin_verification(
-        store,
+    let finished_at = now_ms
+        .checked_add(1)
+        .ok_or(CodingIntegrationError::InvalidReport("验证时间溢出"))?;
+    let uow = store.transaction()?;
+    advance_verification_in(
+        &uow,
         company_id,
-        &candidate.revision_id,
-        verifier,
-        rules,
-        environment,
-        now_ms,
+        &crate::domain::artifact::VerificationDraft {
+            next: VerificationState::Verifying,
+            actor: verifier,
+            reason: "开始验证",
+            revision: &candidate.revision_id,
+            rules,
+            environment,
+            evidence_refs: Vec::new(),
+            observed_at_ms: now_ms,
+        },
     )?;
-    let record = complete_verification(
-        store,
+    let record = advance_verification_in(
+        &uow,
         company_id,
-        &candidate.revision_id,
-        state,
-        verifier,
-        &reason,
-        rules,
-        environment,
-        evidence,
-        now_ms + 1,
+        &crate::domain::artifact::VerificationDraft {
+            next: state,
+            actor: verifier,
+            reason: &reason,
+            revision: &candidate.revision_id,
+            rules,
+            environment,
+            evidence_refs: evidence,
+            observed_at_ms: finished_at,
+        },
     )?;
+    uow.commit()?;
     Ok(if record.state == VerificationState::Verified {
         VerificationOutcome::Verified(record)
     } else {
@@ -583,6 +696,7 @@ pub enum DeliveryAcceptance {
 #[allow(clippy::too_many_arguments)]
 pub fn accept_delivery(
     store: &mut SqliteStore,
+    cas: &crate::cas::CasStore,
     company_id: &str,
     candidate: &DeliveryCandidate,
     report: Option<&LocalVerificationReport>,
@@ -591,6 +705,7 @@ pub fn accept_delivery(
     acceptance_id: &DomainId,
     now_ms: i64,
 ) -> Result<DeliveryAcceptance, CodingIntegrationError> {
+    validate_candidate_record(store, company_id, candidate)?;
     let Some(report) = report else {
         return Ok(DeliveryAcceptance::Blocked("没有本地验证报告"));
     };
@@ -605,11 +720,32 @@ pub fn accept_delivery(
     }
     let verification = {
         let uow = store.transaction()?;
-        uow.latest_verification(candidate.revision_id.as_str())?
+        uow.latest_verification_for_company(company_id, candidate.revision_id.as_str())?
             .ok_or(CodingIntegrationError::NotFound("验证记录"))?
     };
     if verification.state != VerificationState::Verified {
         return Ok(DeliveryAcceptance::Blocked("验证未通过或已失效"));
+    }
+    if !report.passed
+        || !report.has_consistent_digest()
+        || report.actor == candidate.produced_by
+        || verification.actor != report.actor
+        || verification.verification_rules != report.rules_revision
+        || verification.environment != report.environment
+        || !verification
+            .evidence_refs
+            .iter()
+            .any(|value| value == &format!("sha256:{}", report.digest.value))
+        || report
+            .evidence_refs
+            .iter()
+            .any(|value| !verification.evidence_refs.contains(value))
+    {
+        return Ok(DeliveryAcceptance::Blocked("报告与当前验证记录不一致"));
+    }
+    if crate::delivery_verification::verify_report_evidence(store, cas, candidate, report).is_err()
+    {
+        return Ok(DeliveryAcceptance::Blocked("验证报告正文缺失或不匹配"));
     }
     let request = AcceptRequest {
         acceptance_id: acceptance_id.clone(),
@@ -681,7 +817,9 @@ mod tests {
     use crate::domain::model::PrincipalKind;
     use std::fs;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     const NOW: i64 = 1_763_600_000_000;
 
@@ -694,10 +832,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let seq = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|value| value.as_nanos())
-                .unwrap_or(0);
+            let seq = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let root =
                 std::env::temp_dir().join(format!("bod-coding-{}-{seq}", std::process::id()));
             let repo = root.join("repo");
@@ -730,6 +865,31 @@ mod tests {
 
         fn store(&self) -> SqliteStore {
             SqliteStore::open(&self.db, &BodConfig::default()).unwrap()
+        }
+
+        fn cas(&self) -> crate::cas::CasStore {
+            crate::cas::CasStore::open(self._root.join("cas")).unwrap()
+        }
+
+        fn executed_report(&self, now: i64) -> LocalVerificationReport {
+            let baseline = Self::baseline();
+            crate::delivery_verification::execute_verification(
+                &self.repo,
+                "company-default",
+                "project-local",
+                &[crate::delivery_verification::VerificationCheckSpec {
+                    label: "git-head".into(),
+                    argv: vec!["git".into(), "rev-parse".into(), "HEAD".into()],
+                }],
+                &baseline.rules_revision,
+                &baseline.environment,
+                &DomainId::new("verifier-1"),
+                10_000,
+                now,
+                &self.cas(),
+            )
+            .unwrap()
+            .report
         }
 
         fn second_commit(&self) -> String {
@@ -956,6 +1116,7 @@ mod tests {
         .unwrap();
         let blocked = accept_delivery(
             &mut store,
+            &fixture.cas(),
             "company-default",
             &candidate,
             None,
@@ -974,6 +1135,7 @@ mod tests {
 
         let outcome = record_local_verification(
             &mut store,
+            &fixture.cas(),
             "company-default",
             &candidate,
             None,
@@ -987,6 +1149,7 @@ mod tests {
         let later_report = report(&candidate.commit, "verifier-1", &["cargo test"], true);
         let blocked = accept_delivery(
             &mut store,
+            &fixture.cas(),
             "company-default",
             &candidate,
             Some(&later_report),
@@ -1015,6 +1178,7 @@ mod tests {
         let self_report = report(&candidate.commit, "coder-1", &["cargo test"], true);
         let outcome = record_local_verification(
             &mut store,
+            &fixture.cas(),
             "company-default",
             &candidate,
             Some(&self_report),
@@ -1025,6 +1189,7 @@ mod tests {
         assert!(matches!(outcome, VerificationOutcome::NeedsRevalidation(_)));
         let blocked = accept_delivery(
             &mut store,
+            &fixture.cas(),
             "company-default",
             &candidate,
             Some(&self_report),
@@ -1054,6 +1219,7 @@ mod tests {
         let stale = report(&fixture.first_commit, "verifier-1", &["cargo test"], true);
         let blocked = accept_delivery(
             &mut store,
+            &fixture.cas(),
             "company-default",
             &candidate,
             Some(&stale),
@@ -1079,6 +1245,7 @@ mod tests {
         assert_eq!(
             accept_delivery(
                 &mut store,
+                &fixture.cas(),
                 "company-default",
                 &candidate,
                 Some(&mismatch),
@@ -1096,12 +1263,7 @@ mod tests {
     fn human_acceptance_binds_commit_spec_report_and_survives_restart() {
         let fixture = Fixture::new();
         let baseline = Fixture::baseline();
-        let report = report(
-            &fixture.first_commit,
-            "verifier-1",
-            &["cargo test", "fmt"],
-            true,
-        );
+        let report = fixture.executed_report(NOW + 1);
         let (artifact_id, revision_id) = {
             let mut store = fixture.store();
             let candidate = register_git_candidate(
@@ -1115,6 +1277,7 @@ mod tests {
             .unwrap();
             record_local_verification(
                 &mut store,
+                &fixture.cas(),
                 "company-default",
                 &candidate,
                 Some(&report),
@@ -1124,6 +1287,7 @@ mod tests {
             .unwrap();
             let accepted = accept_delivery(
                 &mut store,
+                &fixture.cas(),
                 "company-default",
                 &candidate,
                 Some(&report),
@@ -1139,6 +1303,17 @@ mod tests {
 
         // 模拟桌面关闭/重启：丢弃 store，从同一 SQLite 文件重开。
         let mut reopened = fixture.store();
+        let saved_binding = reopened
+            .transaction()
+            .unwrap()
+            .candidate_binding(revision_id.as_str())
+            .unwrap()
+            .expect("重启后应保留候选绑定");
+        assert_eq!(
+            saved_binding.binding.work_package_revision,
+            baseline.work_package_revision
+        );
+        assert_eq!(saved_binding.binding.input_baseline, baseline.spec_revision);
         let snapshot = load_delivery(&mut reopened, &artifact_id)
             .unwrap()
             .expect("重启后仍可查询交付");
@@ -1157,6 +1332,477 @@ mod tests {
     }
 
     #[test]
+    fn acceptance_rejects_report_swapped_after_verification() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let candidate = register_git_candidate(
+            &mut store,
+            "company-default",
+            &fixture.repo,
+            &Fixture::baseline(),
+            &DomainId::new("coder-1"),
+            NOW,
+        )
+        .unwrap();
+        let verified = fixture.executed_report(NOW + 1);
+        let other = report(&candidate.commit, "verifier-1", &["different check"], true);
+        assert!(matches!(
+            record_local_verification(
+                &mut store,
+                &fixture.cas(),
+                "company-default",
+                &candidate,
+                Some(&verified),
+                &DomainId::new("verifier-1"),
+                NOW + 1
+            )
+            .unwrap(),
+            VerificationOutcome::Verified(_)
+        ));
+        assert_eq!(
+            accept_delivery(
+                &mut store,
+                &fixture.cas(),
+                "company-default",
+                &candidate,
+                Some(&other),
+                &user("user-1"),
+                &AcceptancePolicy::default(),
+                &DomainId::new("acc-swapped"),
+                NOW + 2
+            )
+            .unwrap(),
+            DeliveryAcceptance::Blocked("报告与当前验证记录不一致")
+        );
+        assert!(
+            current_acceptance(&mut store, &candidate.artifact_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn report_actor_must_match_verifier() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let candidate = register_git_candidate(
+            &mut store,
+            "company-default",
+            &fixture.repo,
+            &Fixture::baseline(),
+            &DomainId::new("coder-1"),
+            NOW,
+        )
+        .unwrap();
+        let forged = report(&candidate.commit, "other-verifier", &["cargo test"], true);
+        assert!(matches!(
+            record_local_verification(
+                &mut store,
+                &fixture.cas(),
+                "company-default",
+                &candidate,
+                Some(&forged),
+                &DomainId::new("verifier-1"),
+                NOW + 1
+            )
+            .unwrap(),
+            VerificationOutcome::NeedsRevalidation(_)
+        ));
+    }
+
+    #[test]
+    fn candidate_scope_cannot_be_reused_across_companies_or_projects() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let baseline = Fixture::baseline();
+        let candidate = register_git_candidate(
+            &mut store,
+            "company-default",
+            &fixture.repo,
+            &baseline,
+            &DomainId::new("coder-1"),
+            NOW,
+        )
+        .unwrap();
+        let before = store
+            .transaction()
+            .unwrap()
+            .latest_verification(candidate.revision_id.as_str())
+            .unwrap();
+        assert!(matches!(
+            register_git_candidate(
+                &mut store,
+                "company-other",
+                &fixture.repo,
+                &baseline,
+                &DomainId::new("coder-1"),
+                NOW + 1
+            ),
+            Err(CodingIntegrationError::Acceptance(
+                AcceptanceStoreError::ScopeMismatch
+            ))
+        ));
+        assert!(matches!(
+            register_git_candidate_in_project(
+                &mut store,
+                "company-default",
+                "project-other",
+                &fixture.repo,
+                &baseline,
+                &DomainId::new("coder-1"),
+                NOW + 1
+            ),
+            Err(CodingIntegrationError::Acceptance(
+                AcceptanceStoreError::ScopeMismatch
+            ))
+        ));
+        let report = fixture.executed_report(NOW + 2);
+        assert!(matches!(
+            record_local_verification(
+                &mut store,
+                &fixture.cas(),
+                "company-other",
+                &candidate,
+                Some(&report),
+                &DomainId::new("verifier-1"),
+                NOW + 3
+            ),
+            Err(CodingIntegrationError::CompanyScopeMismatch)
+        ));
+        assert!(matches!(
+            accept_delivery(
+                &mut store,
+                &fixture.cas(),
+                "company-other",
+                &candidate,
+                Some(&report),
+                &user("user-1"),
+                &AcceptancePolicy::default(),
+                &DomainId::new("acc-other"),
+                NOW + 4
+            ),
+            Err(CodingIntegrationError::CompanyScopeMismatch)
+        ));
+        assert_eq!(
+            store
+                .transaction()
+                .unwrap()
+                .latest_verification(candidate.revision_id.as_str())
+                .unwrap(),
+            before
+        );
+        assert!(
+            current_acceptance(&mut store, &candidate.artifact_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn altered_candidate_cannot_change_producer_or_acceptance_binding() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let candidate = register_git_candidate(
+            &mut store,
+            "company-default",
+            &fixture.repo,
+            &Fixture::baseline(),
+            &DomainId::new("coder-1"),
+            NOW,
+        )
+        .unwrap();
+        let report = fixture.executed_report(NOW + 1);
+        let before = store
+            .transaction()
+            .unwrap()
+            .latest_verification(candidate.revision_id.as_str())
+            .unwrap();
+        let mut changed_producer = candidate.clone();
+        changed_producer.produced_by = DomainId::new("different-producer");
+        assert!(matches!(
+            record_local_verification(
+                &mut store,
+                &fixture.cas(),
+                "company-default",
+                &changed_producer,
+                Some(&report),
+                &DomainId::new("verifier-1"),
+                NOW + 2
+            ),
+            Err(CodingIntegrationError::CandidateMismatch)
+        ));
+        let mut changed_binding = candidate.clone();
+        changed_binding.binding.work_package_revision = DomainId::new("unapproved-work-package");
+        assert!(matches!(
+            accept_delivery(
+                &mut store,
+                &fixture.cas(),
+                "company-default",
+                &changed_binding,
+                Some(&report),
+                &user("user-1"),
+                &AcceptancePolicy::default(),
+                &DomainId::new("acc-forged"),
+                NOW + 3
+            ),
+            Err(CodingIntegrationError::CandidateMismatch)
+        ));
+        assert_eq!(
+            store
+                .transaction()
+                .unwrap()
+                .latest_verification(candidate.revision_id.as_str())
+                .unwrap(),
+            before
+        );
+        assert!(
+            current_acceptance(&mut store, &candidate.artifact_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn failed_candidate_binding_rolls_back_artifact_revision_and_pending_record() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let mut baseline = Fixture::baseline();
+        baseline.environment = DomainId::new("");
+        let revision_id = format!("git-{}", fixture.first_commit);
+        assert!(
+            register_git_candidate(
+                &mut store,
+                "company-default",
+                &fixture.repo,
+                &baseline,
+                &DomainId::new("coder-1"),
+                NOW
+            )
+            .is_err()
+        );
+        let uow = store.transaction().unwrap();
+        assert!(
+            uow.get_artifact(baseline.artifact_id.as_str())
+                .unwrap()
+                .is_none()
+        );
+        assert!(uow.get_artifact_revision(&revision_id).unwrap().is_none());
+        assert!(uow.candidate_binding(&revision_id).unwrap().is_none());
+        assert!(uow.latest_verification(&revision_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_final_verification_write_rolls_back_started_state() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let candidate = register_git_candidate(
+            &mut store,
+            "company-default",
+            &fixture.repo,
+            &Fixture::baseline(),
+            &DomainId::new("coder-1"),
+            NOW,
+        )
+        .unwrap();
+        let report = fixture.executed_report(NOW + 1);
+        let blocker = VerificationRecord {
+            revision_id: DomainId::new("other-revision"),
+            state: VerificationState::Verified,
+            actor: DomainId::new("other"),
+            reason: "collision fixture".into(),
+            evidence_refs: vec![],
+            verification_rules: DomainId::new("r"),
+            environment: DomainId::new("e"),
+            observed_at_ms: NOW,
+        };
+        let tx = store.transaction().unwrap();
+        tx.insert_verification_record(
+            &format!(
+                "vr-{}-verified-{}",
+                candidate.revision_id.as_str(),
+                NOW + 11
+            ),
+            "company-default",
+            &blocker,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert!(
+            record_local_verification(
+                &mut store,
+                &fixture.cas(),
+                "company-default",
+                &candidate,
+                Some(&report),
+                &DomainId::new("verifier-1"),
+                NOW + 10
+            )
+            .is_err()
+        );
+        let latest = store
+            .transaction()
+            .unwrap()
+            .latest_verification(candidate.revision_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.state, VerificationState::Pending);
+    }
+
+    #[test]
+    fn verification_state_follows_append_order_when_clock_moves_backwards() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let candidate = register_git_candidate(
+            &mut store,
+            "company-default",
+            &fixture.repo,
+            &Fixture::baseline(),
+            &DomainId::new("coder-1"),
+            NOW,
+        )
+        .unwrap();
+        let report = fixture.executed_report(NOW - 100);
+        assert!(matches!(
+            record_local_verification(
+                &mut store,
+                &fixture.cas(),
+                "company-default",
+                &candidate,
+                Some(&report),
+                &DomainId::new("verifier-1"),
+                NOW - 10
+            )
+            .unwrap(),
+            VerificationOutcome::Verified(_)
+        ));
+        let latest = store
+            .transaction()
+            .unwrap()
+            .latest_verification(candidate.revision_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.state, VerificationState::Verified);
+        let visible = store
+            .list_verifications_for_company("company-default")
+            .unwrap();
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|row| row.revision_id == candidate.revision_id)
+                .count(),
+            1
+        );
+        assert_eq!(
+            visible
+                .iter()
+                .find(|row| row.revision_id == candidate.revision_id)
+                .unwrap()
+                .state,
+            VerificationState::Verified
+        );
+    }
+
+    #[test]
+    fn concurrent_verification_starts_allow_only_one_transition() {
+        use std::sync::{Arc, Barrier};
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let candidate = register_git_candidate(
+            &mut store,
+            "company-default",
+            &fixture.repo,
+            &Fixture::baseline(),
+            &DomainId::new("coder-1"),
+            NOW,
+        )
+        .unwrap();
+        drop(store);
+        let barrier = Arc::new(Barrier::new(2));
+        let threads: Vec<_> = (0..2)
+            .map(|n| {
+                let path = fixture.db.clone();
+                let revision = candidate.revision_id.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut store = SqliteStore::open(&path, &BodConfig::default()).unwrap();
+                    barrier.wait();
+                    crate::artifact_acceptance::begin_verification(
+                        &mut store,
+                        "company-default",
+                        &revision,
+                        &DomainId::new("verifier-1"),
+                        &DomainId::new("rules-r3"),
+                        &DomainId::new("env-local"),
+                        NOW + 10 + n,
+                    )
+                    .is_ok()
+                })
+            })
+            .collect();
+        assert_eq!(
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .filter(|success| *success)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn acceptance_rejects_report_with_missing_cas_body() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let candidate = register_git_candidate(
+            &mut store,
+            "company-default",
+            &fixture.repo,
+            &Fixture::baseline(),
+            &DomainId::new("coder-1"),
+            NOW,
+        )
+        .unwrap();
+        let actual = fixture.executed_report(NOW + 1);
+        record_local_verification(
+            &mut store,
+            &fixture.cas(),
+            "company-default",
+            &candidate,
+            Some(&actual),
+            &DomainId::new("verifier-1"),
+            NOW + 2,
+        )
+        .unwrap();
+        let cas_ref = actual
+            .evidence_refs
+            .iter()
+            .find_map(|item| item.strip_prefix("cas:"))
+            .unwrap();
+        let digest = Digest::parse(&format!("sha256:{cas_ref}")).unwrap();
+        fs::remove_file(fixture.cas().object_path(&digest)).unwrap();
+        assert_eq!(
+            accept_delivery(
+                &mut store,
+                &fixture.cas(),
+                "company-default",
+                &candidate,
+                Some(&actual),
+                &user("user-1"),
+                &AcceptancePolicy::default(),
+                &DomainId::new("acc-missing"),
+                NOW + 3
+            )
+            .unwrap(),
+            DeliveryAcceptance::Blocked("验证报告正文缺失或不匹配")
+        );
+        assert!(
+            current_acceptance(&mut store, &candidate.artifact_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn preauthorized_agent_acceptance_requires_policy_and_report() {
         let fixture = Fixture::new();
         let mut store = fixture.store();
@@ -1169,9 +1815,10 @@ mod tests {
             NOW,
         )
         .unwrap();
-        let verified_report = report(&candidate.commit, "verifier-1", &["cargo test"], true);
+        let verified_report = fixture.executed_report(NOW + 1);
         record_local_verification(
             &mut store,
+            &fixture.cas(),
             "company-default",
             &candidate,
             Some(&verified_report),
@@ -1182,6 +1829,7 @@ mod tests {
 
         let strict = accept_delivery(
             &mut store,
+            &fixture.cas(),
             "company-default",
             &candidate,
             Some(&verified_report),
@@ -1201,6 +1849,7 @@ mod tests {
         };
         let accepted = accept_delivery(
             &mut store,
+            &fixture.cas(),
             "company-default",
             &candidate,
             Some(&verified_report),
@@ -1229,9 +1878,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(next.commit, second);
-        let self_report = report(&next.commit, "verifier-1", &["cargo test"], true);
+        let self_report = fixture.executed_report(NOW + 13);
         record_local_verification(
             &mut store,
+            &fixture.cas(),
             "company-default",
             &next,
             Some(&self_report),
@@ -1241,6 +1891,7 @@ mod tests {
         .unwrap();
         let denied = accept_delivery(
             &mut store,
+            &fixture.cas(),
             "company-default",
             &next,
             Some(&self_report),

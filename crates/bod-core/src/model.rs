@@ -52,12 +52,14 @@ impl Scope {
         let project_ok = match (&self.project_id, &requested.project_id) {
             (Some(_), Some(r)) => self.project_id.as_ref() == Some(r),
             (None, Some(_)) => true,
-            (_, None) => true,
+            (Some(_), None) => false,
+            (None, None) => true,
         };
         let issue_ok = match (&self.issue_id, &requested.issue_id) {
             (Some(_), Some(r)) => self.issue_id.as_ref() == Some(r),
             (None, Some(_)) => true,
-            (_, None) => true,
+            (Some(_), None) => false,
+            (None, None) => true,
         };
         project_ok && issue_ok
     }
@@ -329,5 +331,75 @@ pub struct ControlChange {
 impl ControlChange {
     pub fn touches_immutable_spec(&self) -> bool {
         self.acceptance.is_some()
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn narrower_scope_cannot_authorize_a_broader_or_foreign_scope() {
+        let scope = |company: &str, project: Option<&str>, issue: Option<&str>| Scope {
+            company_id: DomainId::new(company),
+            project_id: project.map(DomainId::new),
+            issue_id: issue.map(DomainId::new),
+        };
+        let company = scope("c", None, None);
+        let project = scope("c", Some("p"), None);
+        let issue = scope("c", Some("p"), Some("i"));
+        assert!(company.contains(&project));
+        assert!(project.contains(&issue));
+        assert!(!project.contains(&company));
+        assert!(!issue.contains(&project));
+        assert!(!project.contains(&scope("c", Some("other"), Some("i"))));
+        assert!(!company.contains(&scope("other", Some("p"), Some("i"))));
+
+        let actor = Principal {
+            id: DomainId::new("u"),
+            kind: PrincipalKind::User,
+            claimed_roles: Vec::new(),
+        };
+        let grant = Grant {
+            principal_id: actor.id.clone(),
+            scope: project.clone(),
+            permission: Permission::Accept,
+            revision: 1,
+            active: true,
+        };
+        assert!(
+            crate::rules::authorize(
+                &actor,
+                &project,
+                Permission::Accept,
+                std::slice::from_ref(&grant),
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            crate::rules::authorize(
+                &actor,
+                &company,
+                Permission::Accept,
+                std::slice::from_ref(&grant),
+                None
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            crate::rules::authorize_feedback(
+                &project,
+                &company,
+                &actor,
+                Permission::Accept,
+                &[grant],
+                None
+            ),
+            Err(Denial {
+                reason: DenialReason::ScopeMismatch,
+                ..
+            })
+        ));
     }
 }

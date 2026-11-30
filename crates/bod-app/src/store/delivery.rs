@@ -369,11 +369,20 @@ pub(crate) fn tracking_view(
     }
 
     let evidence = evidence_stamps(&observations);
+    let has_sendable_draft: i64 = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM delivery_drafts
+             WHERE company_id = ?1 AND tracking_id = ?2 AND status = 'draft'
+         )",
+        params![company_id, tracking_id],
+        |row| row.get(0),
+    )?;
     Ok(Some(TrackingView {
         tracking,
         targets: projected,
         evidence,
         work_packages: work_package_links(conn, company_id, tracking_id)?,
+        has_sendable_draft: has_sendable_draft != 0,
     }))
 }
 
@@ -671,8 +680,10 @@ fn delivery_verification_conclusions(
          FROM delivery_observations o
          JOIN verification_records v
            ON v.company_id = o.company_id AND v.revision_id = o.artifact_revision
+          AND v.record_id = (SELECT v2.record_id FROM verification_records v2 JOIN verification_record_order o2 ON o2.record_id=v2.record_id WHERE v2.company_id = v.company_id AND v2.revision_id = v.revision_id ORDER BY o2.seq DESC LIMIT 1)
          WHERE o.company_id = ?1 AND o.tracking_id = ?2
-         ORDER BY o.observed_at_ms DESC, o.recorded_at_ms DESC, v.observed_at_ms DESC",
+           AND NOT EXISTS (SELECT 1 FROM artifact_revisions r LEFT JOIN artifacts a ON a.uid=r.artifact_id WHERE r.revision_id=v.revision_id AND (r.company_id<>v.company_id OR a.uid IS NULL OR a.company_id<>v.company_id))
+         ORDER BY o.observed_at_ms DESC, o.recorded_at_ms DESC, o.rowid DESC",
     )?;
     let rows = stmt.query_map(params![company_id, tracking_id], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -877,6 +888,44 @@ impl SqliteStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::Sql)
     }
 
+    /// 列出本公司发送意图与对应出站状态，供待决投影。只读。
+    pub fn list_delivery_send_intents(
+        &self,
+        company_id: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::delivery_send::SendIntentSnapshot>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.send_intent_id, i.tracking_id, IFNULL(b.project_id, ''),
+                    IFNULL(b.target_id, ''), i.status, i.block_reason, i.reconcile_note,
+                    i.evidence_revision, i.accepted_by, o.status
+             FROM delivery_send_intents i
+             LEFT JOIN delivery_send_intent_bindings b
+               ON b.company_id = i.company_id AND b.send_intent_id = i.send_intent_id
+             LEFT JOIN outbox_deliveries o
+               ON o.company_id = i.company_id
+              AND o.event_or_command_id = i.send_intent_id
+              AND o.destination_id = i.target_channel
+             WHERE i.company_id = ?1
+             ORDER BY i.updated_at_ms DESC, i.send_intent_id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![company_id, limit as i64], |row| {
+            Ok(crate::delivery_send::SendIntentSnapshot {
+                send_intent_id: row.get(0)?,
+                tracking_id: row.get(1)?,
+                project_id: row.get(2)?,
+                target_id: row.get(3)?,
+                status: row.get(4)?,
+                block_reason: row.get(5)?,
+                reconcile_note: row.get(6)?,
+                evidence_revision: row.get(7)?,
+                accepted_by: row.get(8)?,
+                outbox_status: row.get(9)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::Sql)
+    }
+
     /// 读一条命令回执（P8 3.3）。查不到返回 `None`，调用方据此判定「首次执行」。
     ///
     /// 只读：回执不可改写（库层触发器也拦），因为重放必须返回**当时**的结果。
@@ -1009,6 +1058,15 @@ impl SqliteStore {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::Sql)
+    }
+
+    /// 来源身份挂着的跟踪项。HTTP 观察入口没有跟踪项路径参数，靠来源反查。
+    pub fn tracking_id_for_source(
+        &self,
+        company_id: &str,
+        source_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        lookup_tracking_for_source(&self.conn, company_id, source_id).map_err(StoreError::Sql)
     }
 }
 
@@ -3231,7 +3289,7 @@ impl<'a> UnitOfWork<'a> {
             draft_id,
             text_revision: revision as u64,
             evidence_revision: reviewed,
-            note: "重验通过；本仓没有渠道调用点，本次未外发。渠道结果须另行查证。".to_string(),
+            note: "重验通过；本次未外发。真实文件上传走 bod tracking upload。".to_string(),
         })
     }
 

@@ -11,6 +11,203 @@ use std::thread;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+#[test]
+fn historical_cross_company_verification_cannot_override_scoped_state() {
+    let mut store = SqliteStore::in_memory(&config()).unwrap();
+    store.conn.execute_batch("INSERT INTO artifacts(uid,company_id,project_id,kind,title,owner_id,created_at_ms) VALUES('scope-a','company-a','p','source_code','t','actor',0); INSERT INTO artifact_revisions(revision_id,company_id,artifact_id,storage_kind,storage_ref,digest,size_bytes,mime,produced_by,created_at_ms) VALUES('scope-r','company-a','scope-a','external','git:x#y','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1,'x','actor',0); INSERT INTO verification_records(record_id,company_id,revision_id,state,actor_id,verification_rules,environment,observed_at_ms) VALUES('good','company-a','scope-r','pending','a','rules','env',1); DROP TRIGGER verification_records_scope_guard; INSERT INTO verification_records(record_id,company_id,revision_id,state,actor_id,verification_rules,environment,observed_at_ms) VALUES('legacy-foreign','company-b','scope-r','verified','b','rules','env',2);").unwrap();
+    store.conn.execute("INSERT INTO verification_records(record_id,company_id,revision_id,state,actor_id,verification_rules,environment,observed_at_ms) VALUES('legacy-foreign-2','company-b','scope-r','rejected','b','rules','env',3)", []).unwrap();
+    store
+        .conn
+        .execute_batch(include_str!(
+            "../../../migrations/041_verification_scope_guard.sql"
+        ))
+        .unwrap();
+    assert_eq!(
+        store
+            .transaction()
+            .unwrap()
+            .latest_verification_for_company("company-a", "scope-r")
+            .unwrap()
+            .unwrap()
+            .state,
+        VerificationState::Pending
+    );
+    assert!(
+        store
+            .list_verifications_for_company("company-b")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.conn.execute("INSERT INTO verification_records(record_id,company_id,revision_id,state,actor_id,verification_rules,environment,observed_at_ms) VALUES('new-foreign','company-b','scope-r','verified','b','rules','env',3)", []).is_err());
+    let anomalies = store
+        .verification_scope_anomalies("company-a", 0, 1)
+        .unwrap();
+    assert_eq!(anomalies.len(), 1);
+    assert_eq!(anomalies[0].record_id, "legacy-foreign");
+    assert_eq!(anomalies[0].reason, "verification_company_mismatch");
+    assert_eq!(
+        store
+            .count_verification_scope_anomalies("company-a")
+            .unwrap(),
+        2
+    );
+    assert!(
+        store
+            .verification_scope_anomalies("company-b", 0, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .verification_scope_anomalies("company-a", 0, 0)
+            .unwrap()
+            .is_empty()
+    );
+    let next = store
+        .verification_scope_anomalies("company-a", anomalies[0].sequence, 1)
+        .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].record_id, "legacy-foreign-2");
+    assert!(
+        store
+            .verification_scope_anomalies("company-a", next[0].sequence, 1)
+            .unwrap()
+            .is_empty()
+    );
+    let changes_before: i64 = store
+        .conn
+        .query_row("SELECT total_changes()", [], |row| row.get(0))
+        .unwrap();
+    let report = crate::lifecycle_recovery::run_doctor(
+        &mut store,
+        "company-a",
+        &crate::lifecycle_recovery::DoctorOptions::default(),
+        10,
+    )
+    .unwrap();
+    let changes_after: i64 = store
+        .conn
+        .query_row("SELECT total_changes()", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(changes_before, changes_after, "诊断不得写入业务记录");
+    assert_eq!(
+        report.check("verification_scope_integrity").unwrap().status,
+        crate::lifecycle_recovery::CheckStatus::Warn
+    );
+    assert!(report.gate.allowed, "异常仅提示对账，不冻结无关派发");
+    assert!(
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM verification_records WHERE record_id='legacy-foreign'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap()
+            == 1,
+        "历史异常需保留供核查"
+    );
+}
+
+#[test]
+fn verification_order_survives_vacuum_snapshot_and_is_immutable() {
+    let source = temp_db();
+    let snapshot = temp_db();
+    let mut store = SqliteStore::open(&source, &config()).unwrap();
+    store.conn.execute_batch("INSERT INTO verification_records(record_id,company_id,revision_id,state,actor_id,verification_rules,environment,observed_at_ms) VALUES('o1','c','r','verified','a','rules','env',1000),('o2','c','r','waived','a','rules','env',1);").unwrap();
+    assert_eq!(
+        store
+            .transaction()
+            .unwrap()
+            .latest_verification("r")
+            .unwrap()
+            .unwrap()
+            .state,
+        VerificationState::Waived
+    );
+    assert!(
+        store
+            .conn
+            .execute(
+                "UPDATE verification_record_order SET seq=99 WHERE record_id='o1'",
+                []
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .conn
+            .execute(
+                "DELETE FROM verification_record_order WHERE record_id='o1'",
+                []
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .conn
+            .execute(
+                "UPDATE verification_records SET state='verified' WHERE record_id='o2'",
+                []
+            )
+            .is_err()
+    );
+    store
+        .conn
+        .execute(
+            "VACUUM INTO ?1",
+            rusqlite::params![snapshot.to_str().unwrap()],
+        )
+        .unwrap();
+    let mut restored = SqliteStore::open(&snapshot, &config()).unwrap();
+    assert_eq!(
+        restored
+            .transaction()
+            .unwrap()
+            .latest_verification("r")
+            .unwrap()
+            .unwrap()
+            .state,
+        VerificationState::Waived
+    );
+    let seqs: Vec<i64> = restored
+        .conn
+        .prepare("SELECT seq FROM verification_record_order ORDER BY seq")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(seqs.len(), 2);
+    assert!(seqs[0] < seqs[1]);
+    drop(restored);
+    drop(store);
+    let _ = std::fs::remove_file(source);
+    let _ = std::fs::remove_file(snapshot);
+}
+
+#[test]
+fn verification_order_backfills_existing_rows_in_observed_database_order() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE verification_records(record_id TEXT PRIMARY KEY); INSERT INTO verification_records(record_id) VALUES('old-a'),('old-b');").unwrap();
+    conn.execute_batch(include_str!(
+        "../../../migrations/040_verification_record_order.sql"
+    ))
+    .unwrap();
+    conn.execute_batch(include_str!(
+        "../../../migrations/040_verification_record_order.sql"
+    ))
+    .unwrap();
+    let names: Vec<String> = conn
+        .prepare("SELECT record_id FROM verification_record_order ORDER BY seq")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(names, vec!["old-a", "old-b"]);
+}
+
 fn temp_db() -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("bod-store-test-{}-{n}.db", std::process::id()))
@@ -58,7 +255,7 @@ fn migration_creates_all_d1_tables() {
         )
         .expect("应能查询表目录");
     assert_eq!(
-        count, 85,
+        count, 112,
         "应创建 9 张 D1 + 3 张 D2 + 4 张 D3 + 6 张 D4 + 10 张 D5 + 5 张 D6 + 12 张 P2 表 \
              + 1 张审计表 + 3 张交付跟踪表（016）+ 4 张来源表（017：身份/候选/修订/观察关联）\
              + 2 张去重表（018：命令回执/来源关系）\
@@ -76,7 +273,28 @@ fn migration_creates_all_d1_tables() {
              + 1 张部署纠正表（032：delivery_deploy_corrections）\
              + 1 张分发重验表（033：delivery_dispatch_reviews）\
              + 1 张预算出站归属表（034：budget_outbox_scopes）\
-             + 1 张清理出站归属表（035：cleanup_outbox_scopes）"
+             + 1 张清理出站归属表（035：cleanup_outbox_scopes）\
+             + 1 张合并队列表（036：merge_queue_items）\
+             + 1 张共享声明表（037：merge_queue_claims）\
+             + 1 张目标观察表（038：merge_queue_target_observations）\
+             + 1 张交付候选绑定表（039：delivery_candidate_bindings）\
+             + 1 张验证追加顺序表（040：verification_record_order）\
+             + 2 张仓库身份表（042：repository_registrations / repository_revocations）\
+             + 1 张合并仓库绑定表（043：merge_repository_bindings）\
+             + 3 张文件上传表（044：渠道/撤销/回执）\
+             + 1 张合并 Git 双亲检查表（045：merge_queue_git_inspections）\
+             + 1 张合并树核对表（046：merge_queue_tree_checks）\
+             + 1 张合并宿主命令证据表（047：merge_queue_host_checks）\
+             + 1 张合并 expected-old 更新表（048：merge_queue_ref_updates）\
+             + 1 张合并独立接受表（049：merge_queue_acceptances）\
+             + 1 张历史无绑定撤回表（050：merge_queue_legacy_withdrawals）\
+             + 4 张权威计划表（051：plan_revisions / plan_revision_items / plan_revision_claims / merge_queue_plan_sources）\
+             + 1 张合并队列消费表（052：merge_queue_consumptions）\
+             + 1 张合并队列重建表（053：merge_queue_rebuilds）\
+             + 1 张合并队列 D5 验证指针表（054：merge_queue_verifications）\
+             + 1 张合并队列 D5 接受指针表（055：merge_queue_artifact_acceptances）\
+             + 1 张合并队列票据核销表（056：merge_queue_ticket_redemptions）\
+             + 1 张宿主运行记录表（057：host_runtime）"
     );
 }
 

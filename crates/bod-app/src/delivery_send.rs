@@ -4,16 +4,16 @@
 //! 1. `send` 在**受理点**重验授权/证据/目标/账号，只写一条 outbox 意图，
 //!    绝不调用渠道。`DraftSendResponse.delivery_status` 恒为 `unknown`——
 //!    提交成功不是送达，更不是客户确认。
-//! 2. `send-check` 是**出站工作者调用的重验点**。本仓没有渠道调用点，所以它只给
-//!    放行/阻断结论；放行时不声称已经外发。阻断时把草稿与意图转待重审，
+//! 2. `send-check` 是**出站工作者调用的重验点**。它只给放行/阻断结论，不调用渠道。
+//!    真实文件上传走 `bod tracking upload`。阻断时把草稿与意图转待重审，
 //!    意图仍留在 outbox 里可查，绝不静默丢弃。
 //! 3. `send-reconcile` 登记回包丢失后的对账结果。只接受 `unknown`（查不到）
 //!    与 `not-dispatched`（确认没进渠道）；不提供 `delivered`——那需要真实渠道查证，
 //!    凭调用方一句话写进去就是造数据。
 //!
 //! 授权需求是 `StageRequirement::Release`：发送有对外后果，不能沿用 `draft` 的
-//! `Membership`。发布操作人名单没有生产写入者，因此默认无人能发（fail-closed），
-//! 这不是漏装门，是把门的现状说清楚。
+//! `Membership`。名单由 `release_operator::apply` 经写宿主登记；空名单或该主体
+//! 已被停用时 fail-closed（零 outbox）。这不是漏装门，是把门的现状说清楚。
 
 use crate::delivery_api::DeliveryStatus;
 
@@ -220,6 +220,22 @@ pub fn send_intent_id(command: &SendDraftCommand) -> String {
     )
 }
 
+/// 发送意图的只读快照（工作台待决装配）。不带渠道回执正文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendIntentSnapshot {
+    pub send_intent_id: String,
+    pub tracking_id: String,
+    pub project_id: String,
+    pub target_id: String,
+    pub status: String,
+    pub block_reason: String,
+    pub reconcile_note: String,
+    pub evidence_revision: String,
+    pub accepted_by: String,
+    /// `outbox_deliveries.status`；没有出站行时为 `None`。
+    pub outbox_status: Option<String>,
+}
+
 /// 受理结果。与冻结的 `DraftSendResponse` 同形。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SendDraftOutcome {
@@ -258,7 +274,7 @@ pub struct SendCheckOutcome {
     pub draft_id: String,
     pub text_revision: u64,
     pub evidence_revision: String,
-    /// 重验通过时的诚实说明：本仓没有渠道调用点。
+    /// 重验通过时的诚实说明：本命令不外发。
     pub note: String,
 }
 

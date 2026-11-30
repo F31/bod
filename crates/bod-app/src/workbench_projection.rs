@@ -10,7 +10,6 @@
 //! 3.x 的澄清 Question，不在投影层重新发明决定。
 //! 只从宿主事实计算，不建立第二个业务写入者。
 
-use crate::domain::DomainId;
 use crate::domain::artifact::{AcceptanceRecord, VerificationRecord, VerificationState};
 use crate::domain::model::{Issue, Phase};
 use crate::domain::queue::{QueueState, WorkQueueEntry};
@@ -676,16 +675,11 @@ pub fn state_fingerprint(
     store.core_row_counts()
 }
 
-/// 显式标注未使用的 DomainId 导入来源：投影只比较 id，不新建领域对象。
-#[allow(dead_code)]
-fn _domain_id_marker(id: &DomainId) -> &str {
-    id.as_str()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::BodConfig;
+    use crate::domain::DomainId;
     use crate::domain::artifact::{
         AcceptanceBinding, AcceptanceDecision, Artifact, ArtifactKind, ArtifactVisibility,
     };

@@ -329,6 +329,9 @@ pub struct TrackingView {
     /// **不进契约响应**：`GET /delivery-tracking/{id}` 的形状在 2.2 已冻结；
     /// 它现在只在 `bod tracking --id` 里显示，用于核对「后补的关联落到了哪条跟踪项」。
     pub work_packages: Vec<WorkPackageLink>,
+    /// 是否存在可发送的草稿（`status = draft`）。`pending-review` 不能发。
+    /// 读模型用它决定 `send` 是否进入候选：没有草稿时连候选都不该有。
+    pub has_sendable_draft: bool,
 }
 
 impl TrackingView {
@@ -352,8 +355,8 @@ impl TrackingView {
     /// 候选不等于能做。上有入口、需求、当事人三关（`delivery_api::select_allowed`），
     /// 那三关与视图无关，所以不写在读模型里——读模型只回答「状态上合不合理」。
     ///
-    /// 候选里有 `send` 的位置是刻意的：它要等草稿能审完之后才可能出现，
-    /// 在那之前连候选都不该有——所以这里不写 `send`，而不是让它被过滤掉。
+    /// 候选里有 `send` 的位置是刻意的：要等读模型看见可发草稿之后才出现，
+    /// 在那之前连候选都不该有——列出来会宣称「有草稿可发」。
     pub fn action_candidates(&self) -> Vec<&'static str> {
         let mut candidates = Vec::new();
         if self.tracking.state == TrackingState::Open {
@@ -364,6 +367,9 @@ impl TrackingView {
                 && target.freshness == crate::delivery_delegation::DisplayFreshness::Fresh
         }) {
             candidates.push(delivery_api::ACTION_DRAFT);
+        }
+        if self.tracking.state == TrackingState::Open && self.has_sendable_draft {
+            candidates.push(delivery_api::ACTION_SEND);
         }
         candidates
     }
@@ -1033,6 +1039,7 @@ mod tests {
             targets: vec![covered, pending],
             evidence: Vec::new(),
             work_packages: Vec::new(),
+            has_sendable_draft: false,
         };
         // 没有观察的目标同时缺三样：制品对应、人群、验证结论。
         assert_eq!(
@@ -1064,6 +1071,7 @@ mod tests {
             )],
             evidence: Vec::new(),
             work_packages: Vec::new(),
+            has_sendable_draft: false,
         };
         let candidates = view.action_candidates();
         assert!(!candidates.is_empty(), "已覆盖的目标至少有候选动作");
@@ -1076,6 +1084,45 @@ mod tests {
         // 「允许动作」不在这里判：它同时取决于调用面有没有入口、需求是否登记、
         // 当事人是否满足需求——三件都不在读模型的知识范围里。规则与用例在
         // `delivery_api` 的 `action_rules` 模块。读模型只回答「状态上说不说得通」。
+    }
+
+    /// `send` 只在读模型看见可发草稿时进入候选，避免宣称「有草稿可发」。
+    #[test]
+    fn send_is_a_candidate_only_with_a_sendable_draft() {
+        let mut view = TrackingView {
+            tracking: tracking(),
+            targets: vec![project_target(
+                PROJECT,
+                &target(),
+                &[observation(
+                    "o1",
+                    ObservationKind::Deployment,
+                    100,
+                    "sha256:abc",
+                )],
+                VerificationConclusion::Passed,
+            )],
+            evidence: Vec::new(),
+            work_packages: Vec::new(),
+            has_sendable_draft: false,
+        };
+        assert!(
+            !view
+                .action_candidates()
+                .contains(&delivery_api::ACTION_SEND),
+            "没有草稿时不得把 send 放进候选：{:?}",
+            view.action_candidates()
+        );
+        view.has_sendable_draft = true;
+        let candidates = view.action_candidates();
+        assert!(
+            candidates.contains(&delivery_api::ACTION_SEND),
+            "有可发草稿时应进入候选：{candidates:?}"
+        );
+        assert!(
+            delivery_api::is_served_action(delivery_api::ACTION_SEND).is_some(),
+            "send 必须登记路由，否则候选会静默变成不允许"
+        );
     }
 
     /// 视图投影成契约响应体后，字段形状与 GET 的响应一致。
@@ -1100,6 +1147,7 @@ mod tests {
                 observed_at: "2026-11-21T00:01:40Z".to_string(),
             }],
             work_packages: Vec::new(),
+            has_sendable_draft: false,
         };
         let dto = view.to_dto(Vec::new()).expect("版本 1 应可投影");
         let rendered = serde_json::to_value(&dto).expect("应可序列化");
@@ -1132,6 +1180,7 @@ mod tests {
             targets: Vec::new(),
             evidence: Vec::new(),
             work_packages: Vec::new(),
+            has_sendable_draft: false,
         };
         let dto = view.to_dto(Vec::new()).expect("应可投影");
         assert!(dto.owner.is_none());

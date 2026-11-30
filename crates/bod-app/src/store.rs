@@ -11,6 +11,7 @@
 pub mod artifact;
 pub mod audit;
 pub mod budget;
+pub mod candidate_binding;
 /// 协调运行记录的读写（追加式，无 update/delete）。
 pub mod coordination;
 /// 任务研判的事实装配端口（只读：持 `&Connection`，不写库、不产生审计）。
@@ -22,14 +23,23 @@ pub mod deploy_correction;
 pub mod dispatch;
 pub mod execution;
 pub mod facts;
+pub mod file_upload;
 /// 缺口（`coordination_gaps`）的读写：同键只前进、关闭必须带依据、终态不回头。
 pub mod gaps;
 pub mod generations;
+pub mod git_source;
 pub mod governance;
+/// 写宿主世代（切片 1 / ADR-0011）：`host_runtime` 一行一个 Company。
+pub mod host;
 pub mod maintenance;
+pub mod membership;
+pub mod merge_binding;
+pub mod merge_queue;
 pub mod project;
 pub mod queue;
 pub mod read_port;
+pub mod release_operator;
+pub mod repository;
 pub mod revoke;
 pub mod rows;
 pub mod tiers;
@@ -103,6 +113,7 @@ pub use rows::{
 /// 018 为去重语义（P8 3.3：命令回执/来源关系）；
 /// 019 为关联追加（P8 3.4：内部工作包关联；目标关联与版本推进复用 016 的表与列）；
 /// 020 为授权事实（P8 3.6 B1：项目成员/客户绑定/发布操作人/撤权修订）。
+/// 057 为切片 1 写宿主世代（`host_runtime`，ADR-0011）。
 /// 新增迁移只能追加，不可原地改写（§33.7）。
 /// P7 基准统一页缓存：负数按 KiB 解释，64 MiB；避免依赖 SQLite 默认 2 MiB。
 const BENCH_CACHE_SIZE_KIB: i64 = 65_536;
@@ -142,6 +153,28 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/033_delivery_dispatch_reviews.sql"),
     include_str!("../migrations/034_budget_outbox_scope.sql"),
     include_str!("../migrations/035_cleanup_outbox_scope.sql"),
+    include_str!("../migrations/036_merge_queue.sql"),
+    include_str!("../migrations/037_merge_queue_claims.sql"),
+    include_str!("../migrations/038_merge_queue_observations.sql"),
+    include_str!("../migrations/039_delivery_candidate_bindings.sql"),
+    include_str!("../migrations/040_verification_record_order.sql"),
+    include_str!("../migrations/041_verification_scope_guard.sql"),
+    include_str!("../migrations/042_repository_registry.sql"),
+    include_str!("../migrations/043_merge_repository_bindings.sql"),
+    include_str!("../migrations/044_file_upload_channel.sql"),
+    include_str!("../migrations/045_merge_queue_git_inspections.sql"),
+    include_str!("../migrations/046_merge_queue_tree_checks.sql"),
+    include_str!("../migrations/047_merge_queue_host_checks.sql"),
+    include_str!("../migrations/048_merge_queue_ref_updates.sql"),
+    include_str!("../migrations/049_merge_queue_acceptances.sql"),
+    include_str!("../migrations/050_merge_queue_legacy_withdrawals.sql"),
+    include_str!("../migrations/051_plan_revisions.sql"),
+    include_str!("../migrations/052_merge_queue_consumptions.sql"),
+    include_str!("../migrations/053_merge_queue_rebuilds.sql"),
+    include_str!("../migrations/054_merge_queue_verifications.sql"),
+    include_str!("../migrations/055_merge_queue_artifact_acceptances.sql"),
+    include_str!("../migrations/056_merge_queue_ticket_redemptions.sql"),
+    include_str!("../migrations/057_host_runtime.sql"),
 ];
 
 /// 与 `MIGRATIONS` 一一对应的文件名，供迁移登记与 checksum 校验使用。
@@ -191,6 +224,29 @@ pub const MIGRATION_NAMES: &[&str] = &[
     "033_delivery_dispatch_reviews.sql",
     "034_budget_outbox_scope.sql",
     "035_cleanup_outbox_scope.sql",
+    "036_merge_queue.sql",
+    "037_merge_queue_claims.sql",
+    "038_merge_queue_observations.sql",
+    "039_delivery_candidate_bindings.sql",
+    "040_verification_record_order.sql",
+    "041_verification_scope_guard.sql",
+    "042_repository_registry.sql",
+    "043_merge_repository_bindings.sql",
+    "044_file_upload_channel.sql",
+    "045_merge_queue_git_inspections.sql",
+    "046_merge_queue_tree_checks.sql",
+    "047_merge_queue_host_checks.sql",
+    "048_merge_queue_ref_updates.sql",
+    "049_merge_queue_acceptances.sql",
+    "050_merge_queue_legacy_withdrawals.sql",
+    "051_plan_revisions.sql",
+    "052_merge_queue_consumptions.sql",
+    "053_merge_queue_rebuilds.sql",
+    "054_merge_queue_verifications.sql",
+    "055_merge_queue_artifact_acceptances.sql",
+    "056_merge_queue_ticket_redemptions.sql",
+    // 057 是切片 1 写宿主世代：锁文件在库外，本表一行一个 Company 的 epoch。
+    "057_host_runtime.sql",
 ];
 
 /// 已编译进二进制的迁移脚本（文件名 → SQL 正文）。
@@ -301,12 +357,32 @@ pub enum StoreError {
     /// 与 `Generation` 分开：代次拒绝的处置是「重读当前代次后重规划」，档位拒绝的处置是
     /// 「补齐依据」或「先确认该包有档位行」——合成一档，排障时就看不出该补哪一样。
     Tier(tiers::TierError),
+    /// 本地 Git 提交来源被拒（resume-scope 2.1）：连接未登记/已撤销、非项目成员、
+    /// 对象缺失或不是提交。与 `Source` 分开：那一档是五元组形态，这里是连接器读取与授权。
+    GitSource(crate::git_commit_source::GitCommitSourceError),
+    /// 本地文件上传被拒（resume-scope 2.2）：渠道未登记/已撤销、非发布操作人、
+    /// 结果未知不得重发。与 `Send` 分开：发送是受理意图，这里是真实外调。
+    FileUpload(crate::file_upload_channel::FileUploadError),
     /// 只读挂载的目标文件不存在。
     ///
     /// **单独一档且必须报错**：`Connection::open` 会顺手建出一个空库并跑完迁移，
     /// 于是「路径写错」看起来像「库里没数据」——控制面读到的将是空事实，
     /// 每个请求都变成 404，而运维会去查权限。代价是把这类配置错误变成启动失败。
     MissingDatabase(PathBuf),
+    /// 项目成员登记/停用被拒（切片 1 / 2.1）：缺管理资格或命令字段不成立。
+    ///
+    /// 与 `Revocation` 分开：那一档是公司级四清的入口校验，这里是单个项目的成员行。
+    Membership(crate::membership::MembershipError),
+    /// 发布操作人登记/停用被拒（切片 1 / 2.2）：缺公司范围管理资格或命令字段不成立。
+    ///
+    /// 与 `Membership` 分开：成员行按项目，发布操作人按公司；合成一档会把
+    /// 「这个项目没资格」读成「这家公司发不了」。
+    ReleaseOperator(crate::release_operator::ReleaseOperatorError),
+    /// 交付写路径的成员资格拒绝（切片 1 / 2.3）：`access_record` 的三档码。
+    ///
+    /// 与 `Membership` 分开：那一档是登记/停用成员命令本身，这里是已经用成员
+    /// 资格去挡导入/关联/观察/草稿。合成一档会把「谁能改名单」读成「谁能写交付」。
+    Access(crate::authorization::RecordRejection),
 }
 
 impl StoreError {
@@ -330,9 +406,14 @@ impl StoreError {
             Self::Dispatch(err) => Some(err.code()),
             Self::DeployCorrection(err) => Some(err.code()),
             Self::Tier(err) => Some(err.code()),
+            Self::GitSource(err) => Some(err.code()),
+            Self::FileUpload(err) => Some(err.code()),
             Self::Facts(err) => Some(err.as_code()),
             Self::CoordinationFacts(err) => Some(err.as_code()),
             Self::CoordinationRun(err) => Some(err.code()),
+            Self::Membership(err) => Some(err.as_code()),
+            Self::ReleaseOperator(err) => Some(err.as_code()),
+            Self::Access(err) => Some(err.as_code()),
             Self::Io(_)
             | Self::Sql(_)
             | Self::Pragma(_)
@@ -366,9 +447,14 @@ impl StoreError {
             Self::Dispatch(err) => Some(err.explain()),
             Self::DeployCorrection(err) => Some(err.explain()),
             Self::Tier(err) => Some(err.explain()),
+            Self::GitSource(err) => Some(err.explain()),
+            Self::FileUpload(err) => Some(err.explain()),
             Self::Facts(err) => Some(err.explain()),
             Self::CoordinationFacts(err) => Some(err.explain()),
             Self::CoordinationRun(err) => Some(err.explain()),
+            Self::Membership(err) => Some(err.explain().to_string()),
+            Self::ReleaseOperator(err) => Some(err.explain().to_string()),
+            Self::Access(err) => Some(err.message().to_string()),
             Self::Io(_)
             | Self::Sql(_)
             | Self::Pragma(_)
@@ -410,6 +496,11 @@ impl fmt::Display for StoreError {
             Self::Dispatch(err) => write!(f, "分发意图被拒: {}", err.explain()),
             Self::DeployCorrection(err) => write!(f, "部署纠正被拒: {}", err.explain()),
             Self::Tier(err) => write!(f, "计算档位写入被拒: {}", err.explain()),
+            Self::GitSource(err) => write!(f, "Git 提交来源被拒: {}", err.explain()),
+            Self::FileUpload(err) => write!(f, "文件上传被拒: {}", err.explain()),
+            Self::Membership(err) => write!(f, "项目成员写入被拒: {}", err.explain()),
+            Self::ReleaseOperator(err) => write!(f, "发布操作人写入被拒: {}", err.explain()),
+            Self::Access(err) => write!(f, "交付写入被拒: {}", err.message()),
             Self::CoordinationFacts(err) => write!(f, "研判事实装配失败: {}", err.explain()),
             Self::CoordinationRun(err) => write!(f, "协调运行记录被拒: {}", err.explain()),
             Self::MissingDatabase(path) => write!(
@@ -513,6 +604,36 @@ impl From<revoke::RevocationError> for StoreError {
     }
 }
 
+impl From<crate::git_commit_source::GitCommitSourceError> for StoreError {
+    fn from(value: crate::git_commit_source::GitCommitSourceError) -> Self {
+        Self::GitSource(value)
+    }
+}
+
+impl From<crate::file_upload_channel::FileUploadError> for StoreError {
+    fn from(value: crate::file_upload_channel::FileUploadError) -> Self {
+        Self::FileUpload(value)
+    }
+}
+
+impl From<crate::membership::MembershipError> for StoreError {
+    fn from(value: crate::membership::MembershipError) -> Self {
+        Self::Membership(value)
+    }
+}
+
+impl From<crate::release_operator::ReleaseOperatorError> for StoreError {
+    fn from(value: crate::release_operator::ReleaseOperatorError) -> Self {
+        Self::ReleaseOperator(value)
+    }
+}
+
+impl From<crate::authorization::RecordRejection> for StoreError {
+    fn from(value: crate::authorization::RecordRejection) -> Self {
+        Self::Access(value)
+    }
+}
+
 /// 单写连接持有者。写事务通过 `UnitOfWork` 显式开始。
 pub struct SqliteStore {
     conn: Connection,
@@ -569,7 +690,7 @@ impl SqliteStore {
         Self::open(Path::new(":memory:"), config)
     }
 
-    /// 只读挂载一个**已存在**的库（控制面读交付视图用，P8 7.6.2）。
+    /// 只读挂载一个**已存在**的库（CLI 读命令与显式只读副本用）。
     ///
     /// 与 [`open`](Self::open) 的四处不同，每一处都是为了「不成为第二个写者」：
     /// - **文件不存在就报错**，不建空库（见 `StoreError::MissingDatabase`）；

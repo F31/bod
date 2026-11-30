@@ -14,6 +14,7 @@ mod delivery;
 mod dispatch;
 mod draft;
 mod evidence;
+mod file_upload;
 mod gaps;
 mod generations;
 mod import;

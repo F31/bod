@@ -1169,6 +1169,11 @@ pub fn plan_archive(requests: &[ArchiveRequest]) -> Result<ArchivePlan, Openspec
         }
     }
 
+    Ok(plan_archive_dependencies(requests))
+}
+
+/// 只计算变更之间的依赖，不代表集成验收或规格一致性检查已经通过。
+pub fn plan_archive_dependencies(requests: &[ArchiveRequest]) -> ArchivePlan {
     // requirement → 修改它的 Change
     let mut owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for request in requests {
@@ -1208,11 +1213,11 @@ pub fn plan_archive(requests: &[ArchiveRequest]) -> Result<ArchivePlan, Openspec
         });
     }
 
-    Ok(ArchivePlan {
+    ArchivePlan {
         steps,
         parallel_safe: shared.is_empty(),
         shared_requirements: shared,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------

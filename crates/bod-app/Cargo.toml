@@ -27,3 +27,12 @@ schemars = { version = "1.2.3", features = ["derive"] }
 # 级别由 BOD_LOG 映射到 LevelFilter 即可，不需要按 target 做正则匹配。
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json"] }
+
+[target.'cfg(windows)'.dependencies]
+# P3：通过已打开目录句柄读取卷号/文件号；std 对应接口尚未稳定。
+# 仅启用文件系统 API，沿用锁文件已有版本，无新运行时。准入边界见 P3 design。
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }

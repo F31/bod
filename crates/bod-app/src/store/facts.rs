@@ -357,6 +357,84 @@ mod tests {
         assert_eq!(facts, StageFacts::default());
     }
 
+    #[test]
+    fn database_grant_cannot_cross_project_and_revocation_is_rechecked() {
+        use crate::authorization::{
+            Principal, PrincipalKind, RecordAccess, ScopedRecord, StageAction, StageDecision,
+            StageDenial, StageTarget, access_record,
+        };
+        let store = open_store();
+        seed(
+            &store,
+            "INSERT INTO project_members(company_id,project_id,principal_id,kind,revision,active,updated_at_ms) VALUES('c','p2','u','user',1,1,0); INSERT INTO grants(principal_id,company_id,project_id,permission,revision,active) VALUES('u','c','p1','Dispatch',1,1);",
+        );
+        let actor = Principal {
+            id: principal("u"),
+            kind: PrincipalKind::User,
+            claimed_roles: Vec::new(),
+        };
+        let scope = Scope {
+            company_id: DomainId::new("c"),
+            project_id: Some(DomainId::new("p2")),
+            issue_id: None,
+        };
+        let record = ScopedRecord::new("task", scope.clone());
+        let target = StageTarget::new(scope, 1);
+        let decide = || {
+            let facts = store.stage_facts("c", &actor.id).unwrap();
+            access_record(&facts, &actor, &record, StageAction::Dispatch, &target, "t")
+        };
+        assert!(matches!(
+            decide(),
+            RecordAccess::Allowed(StageDecision::Denied {
+                reason: StageDenial::MissingGrant,
+                ..
+            })
+        ));
+        let wrong_target = StageTarget::new(
+            Scope {
+                company_id: DomainId::new("c"),
+                project_id: Some(DomainId::new("p1")),
+                issue_id: None,
+            },
+            1,
+        );
+        let facts = store.stage_facts("c", &actor.id).unwrap();
+        assert!(matches!(
+            access_record(
+                &facts,
+                &actor,
+                &record,
+                StageAction::Dispatch,
+                &wrong_target,
+                "t"
+            ),
+            RecordAccess::Allowed(StageDecision::Denied {
+                reason: StageDenial::ScopeMismatch,
+                ..
+            })
+        ));
+        seed(
+            &store,
+            "INSERT INTO grants(principal_id,company_id,project_id,permission,revision,active) VALUES('u','c','p2','Dispatch',2,1);",
+        );
+        assert!(matches!(
+            decide(),
+            RecordAccess::Allowed(StageDecision::Allowed { .. })
+        ));
+        seed(
+            &store,
+            "UPDATE grants SET active=0 WHERE principal_id='u' AND company_id='c' AND revision=2;",
+        );
+        assert!(matches!(
+            decide(),
+            RecordAccess::Allowed(StageDecision::Denied {
+                reason: StageDenial::MissingGrant,
+                ..
+            })
+        ));
+    }
+
     /// 授权按 (公司, 主体) 取：跨公司、跨主体、已停用的都不进事实。
     #[test]
     fn grants_are_scoped_to_company_and_subject_and_skip_inactive_rows() {

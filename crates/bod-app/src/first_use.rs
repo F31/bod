@@ -439,18 +439,41 @@ pub enum FirstUseAcceptance {
 }
 
 /// 首次使用的收口：验证报告 → 合并组合绑定 → 宿主接受决定。
+#[allow(clippy::too_many_arguments)]
 pub fn accept_first_use(
     store: &mut SqliteStore,
+    cas: &crate::cas::CasStore,
     assignment: &FirstUseAssignment,
     report: &LocalVerificationReport,
+    receipt: Option<&crate::delivery_verification::ExecutionReceipt>,
     verifier: &DomainId,
     actor: &Principal,
     policy: &AcceptancePolicy,
     now_ms: i64,
 ) -> Result<FirstUseAcceptance, FirstUseError> {
+    crate::coding_integration::validate_candidate_record(
+        store,
+        assignment.company_id.as_str(),
+        &assignment.candidate,
+    )?;
     let binding = bind_first_use_evidence(assignment, report)?;
+    if !receipt.is_some_and(|receipt| {
+        receipt.matches_company(assignment.company_id.as_str())
+            && assignment.project_id == assignment.candidate.project_id
+            && receipt.matches_project(assignment.project_id.as_str())
+            && receipt.matches_repository(&assignment.candidate.repository_common_dir)
+            && receipt.matches_report(report)
+    }) {
+        return Ok(FirstUseAcceptance::Blocked("缺少匹配的本机执行回执"));
+    }
+    if crate::delivery_verification::validate_report_content(cas, &assignment.candidate, report)
+        .is_err()
+    {
+        return Ok(FirstUseAcceptance::Blocked("验证报告正文缺失或不匹配"));
+    }
     let outcome = record_local_verification(
         store,
+        cas,
         assignment.company_id.as_str(),
         &assignment.candidate,
         Some(report),
@@ -459,6 +482,16 @@ pub fn accept_first_use(
     )?;
     if !matches!(outcome, VerificationOutcome::Verified(_)) {
         return Ok(FirstUseAcceptance::Blocked("验证未通过或非独立证据"));
+    }
+    if crate::delivery_verification::verify_report_evidence(
+        store,
+        cas,
+        &assignment.candidate,
+        report,
+    )
+    .is_err()
+    {
+        return Ok(FirstUseAcceptance::Blocked("验证报告正文缺失或不匹配"));
     }
     let request = AcceptRequest {
         acceptance_id: DomainId::new(format!(
@@ -504,10 +537,11 @@ mod tests {
     use crate::domain::artifact::AcceptanceDecision;
     use crate::workspace_safety::gate_diff;
     use std::process::Command;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const COMPANY: &str = "company-first-use";
     const NOW: i64 = 1_763_700_000_000;
+    static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     struct Fixture {
         _root: PathBuf,
@@ -518,10 +552,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let seq = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|value| value.as_nanos())
-                .unwrap_or(0);
+            let seq = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let root =
                 std::env::temp_dir().join(format!("bod-first-use-{}-{seq}", std::process::id()));
             let repo = root.join("repo");
@@ -796,20 +827,30 @@ mod tests {
                 dispatch_first_use(&mut store, &fixture.input(), &Fixture::agents(), NOW).unwrap();
             artifact_id = assignment.plan.artifact_id.clone();
             combination = assignment.merge_combination.clone();
-            let report = LocalVerificationReport::new(
-                assignment.commit.clone(),
-                assignment.plan.rules_revision.clone(),
-                assignment.plan.environment.clone(),
-                verifier(),
-                vec!["cargo test".to_string(), "cargo clippy".to_string()],
-                true,
+            let cas = crate::cas::CasStore::open(fixture._root.join("cas")).unwrap();
+            let executed = crate::delivery_verification::execute_verification(
+                &fixture.repo,
+                assignment.company_id.as_str(),
+                assignment.project_id.as_str(),
+                &[crate::delivery_verification::VerificationCheckSpec {
+                    label: "git-head".into(),
+                    argv: vec!["git".into(), "rev-parse".into(), "HEAD".into()],
+                }],
+                &assignment.plan.rules_revision,
+                &assignment.plan.environment,
+                &verifier(),
+                10_000,
                 NOW + 1,
+                &cas,
             )
             .unwrap();
+            let report = &executed.report;
             let accepted = accept_first_use(
                 &mut store,
+                &cas,
                 &assignment,
-                &report,
+                report,
+                Some(executed.receipt()),
                 &verifier(),
                 &user(),
                 &AcceptancePolicy::default(),
@@ -881,8 +922,10 @@ mod tests {
         ));
         let refused = accept_first_use(
             &mut store,
+            &crate::cas::CasStore::open(fixture._root.join("cas")).unwrap(),
             &assignment,
             &report,
+            None,
             &verifier(),
             &user(),
             &AcceptancePolicy::default(),
@@ -896,6 +939,54 @@ mod tests {
             current_acceptance(&mut store, assignment.artifact_id())
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn first_use_refuses_unbacked_report_before_recording_verified() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        let assignment =
+            dispatch_first_use(&mut store, &fixture.input(), &Fixture::agents(), NOW).unwrap();
+        let report = LocalVerificationReport::new(
+            assignment.commit.clone(),
+            assignment.plan.rules_revision.clone(),
+            assignment.plan.environment.clone(),
+            verifier(),
+            vec!["unbacked check".into()],
+            true,
+            NOW + 1,
+        )
+        .unwrap();
+        let cas = crate::cas::CasStore::open(fixture._root.join("cas")).unwrap();
+        assert_eq!(
+            accept_first_use(
+                &mut store,
+                &cas,
+                &assignment,
+                &report,
+                None,
+                &verifier(),
+                &user(),
+                &AcceptancePolicy::default(),
+                NOW + 2
+            )
+            .unwrap(),
+            FirstUseAcceptance::Blocked("缺少匹配的本机执行回执")
+        );
+        assert!(
+            current_acceptance(&mut store, assignment.artifact_id())
+                .unwrap()
+                .is_none()
+        );
+        let uow = store.transaction().unwrap();
+        let latest = uow
+            .latest_verification(assignment.candidate.revision_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            latest.state,
+            crate::domain::artifact::VerificationState::Verified
         );
     }
 }

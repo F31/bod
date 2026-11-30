@@ -22,6 +22,99 @@
         },
         "type": "object"
       },
+      "AssignmentFormKind": {
+        "description": "交办表单类型。本切片只开放已有成果导入。",
+        "enum": [
+          "import-artifact",
+          "import-git",
+          "requirement",
+          "issue",
+          "design",
+          "test",
+          "scene-pack"
+        ],
+        "type": "string"
+      },
+      "AssignmentItem": {
+        "additionalProperties": false,
+        "description": "交办条目。4.1 只投影跟踪项；草稿与待确认导入仍按同一信封追加。",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AssignmentKind"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tracking_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "project_id",
+          "tracking_id",
+          "title"
+        ],
+        "type": "object"
+      },
+      "AssignmentKind": {
+        "enum": [
+          "tracking"
+        ],
+        "type": "string"
+      },
+      "AssignmentList": {
+        "additionalProperties": false,
+        "description": "交办列表。组件名必须独立：泛型信封会在 OpenAPI 里撞名。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AssignmentItem"
+            },
+            "type": "array"
+          },
+          "total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "AssignmentList",
+        "type": "object"
+      },
+      "CorrectionCoverage": {
+        "description": "覆盖范围。取值只有 `partial`：没有渠道登记表时任何下游列表都不能证明穷举。\n\n调用方**没有** coverage 字段；这个枚举只出现在响应里。",
+        "enum": [
+          "partial"
+        ],
+        "type": "string"
+      },
+      "CorrectionOperationCode": {
+        "description": "更正操作。撤回与替代是两种不同的对象，不能合成一个「改一下」。",
+        "enum": [
+          "withdraw",
+          "supersede"
+        ],
+        "type": "string"
+      },
+      "CorrectionStatus": {
+        "description": "更正状态。没有渠道回执时恒为 open，不能写成 confirmed 或 complete。",
+        "enum": [
+          "open"
+        ],
+        "type": "string"
+      },
       "CoverageVerdictCode": {
         "description": "覆盖结论。取值与 `coverage_receipt::CoverageVerdict` 一一对应——\n这里只做线上表示，不做第二套判定。\n\n三个取值的含义：`covered` 部署已观察 + 验证通过 + 开关就绪；\n`pending-verification` 已提供但缺部署观察或验证结论；\n`pending-install` 缺安装回执（离线安装、人群未知）。\n\n另两值 `stale` / `unknown` 不是新的覆盖判定，而是**对外新鲜度**：\n委任到期、预算耗尽或观测中断时，上次成立的结论只能算陈旧；主体被撤权时连\n「是谁的结论」都不可信，算未知。两者都不携带旧结论的 `evidence_revision`，\n防止客户端拿它当当前依据。\n\n变体上不写注释：`schemars` 会把「带注释的变体」编译成 `oneOf` + `const`，\n客户端生成器便得到 union 而不是 enum。说明统一写在类型注释里，\nschema 保持为朴素字符串枚举（ADR-0004 的撤销条件因此仍然不成立）。",
         "enum": [
@@ -32,6 +125,301 @@
           "unknown"
         ],
         "type": "string"
+      },
+      "DecisionItem": {
+        "additionalProperties": false,
+        "description": "待决条目。身份由 `id` 去重：同一目标/意图/问题/案件只出现一次。",
+        "properties": {
+          "available_actions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "blocking_actor": {
+            "type": "string"
+          },
+          "customer_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "description": "提交时带回的预期修订（跟踪项 `resource_version`）。",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DecisionKind"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "required_decision": {
+            "type": "string"
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": "string"
+          },
+          "summary": {
+            "description": "阻塞摘要。未知外发固定为「待对账」。",
+            "type": "string"
+          },
+          "tracking_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "project_id",
+          "subject",
+          "summary",
+          "blocking_actor",
+          "required_decision",
+          "available_actions",
+          "expected_revision"
+        ],
+        "type": "object"
+      },
+      "DecisionKind": {
+        "enum": [
+          "coverage",
+          "send-blocked",
+          "send-unknown",
+          "question",
+          "case"
+        ],
+        "type": "string"
+      },
+      "DecisionList": {
+        "additionalProperties": false,
+        "description": "待决列表。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DecisionItem"
+            },
+            "type": "array"
+          },
+          "total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "DecisionList",
+        "type": "object"
+      },
+      "DeliverableItem": {
+        "additionalProperties": false,
+        "description": "交付物条目：一个可见目标一行。",
+        "properties": {
+          "customer_id": {
+            "type": "string"
+          },
+          "deployment_unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environment": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tracking_id": {
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/DeliverableVerdict"
+          }
+        },
+        "required": [
+          "tracking_id",
+          "project_id",
+          "customer_id",
+          "environment",
+          "verdict"
+        ],
+        "type": "object"
+      },
+      "DeliverableList": {
+        "additionalProperties": false,
+        "description": "交付物列表。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DeliverableItem"
+            },
+            "type": "array"
+          },
+          "total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "DeliverableList",
+        "type": "object"
+      },
+      "DeliverableVerdict": {
+        "enum": [
+          "covered",
+          "pending-verification",
+          "pending-install",
+          "stale",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "DeliveryCorrectionRequest": {
+        "additionalProperties": false,
+        "description": "更正请求。跟踪项 ID 在路径上；Company 由会话主体解析。\n\n没有 `coverage`：覆盖范围由系统判定。没有文件字节。",
+        "properties": {
+          "affected": {
+            "description": "受影响目标；未点名的客户结论保持原值。",
+            "items": {
+              "$ref": "#/components/schemas/TargetRef"
+            },
+            "type": "array"
+          },
+          "downstreams_open": {
+            "default": false,
+            "description": "还有列不出来的下游。同样不参与覆盖判定。",
+            "type": "boolean"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "known_downstreams": {
+            "description": "已知下游坐标。只生成待通知行，不参与覆盖判定。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/CorrectionOperationCode"
+          },
+          "previous_send_intent_id": {
+            "description": "被更正的已受理发送意图。",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "replacement_draft_id": {
+            "description": "supersede 必填；withdraw 必须省略。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "previous_send_intent_id",
+          "operation",
+          "reason",
+          "affected",
+          "idempotency_key"
+        ],
+        "title": "DeliveryCorrectionRequest",
+        "type": "object"
+      },
+      "DeliveryCorrectionResponse": {
+        "additionalProperties": false,
+        "description": "更正追加结果。",
+        "properties": {
+          "affected_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "correction_id": {
+            "type": "string"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/CorrectionCoverage"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "downstream_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/CorrectionOperationCode"
+          },
+          "previous_send_intent_id": {
+            "type": "string"
+          },
+          "recorded": {
+            "description": "`true` 表示本次写入了新行。",
+            "type": "boolean"
+          },
+          "replayed": {
+            "description": "`true` 表示命中已有回执，没有第二条更正。",
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CorrectionStatus"
+          },
+          "tracking_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "correction_id",
+          "tracking_id",
+          "previous_send_intent_id",
+          "operation",
+          "coverage",
+          "affected_count",
+          "downstream_count",
+          "status",
+          "recorded",
+          "replayed",
+          "created_at"
+        ],
+        "title": "DeliveryCorrectionResponse",
+        "type": "object"
       },
       "DeliveryImportRequest": {
         "additionalProperties": false,
@@ -193,6 +581,27 @@
               }
             ]
           },
+          "correlation_id": {
+            "description": "调用方的关联 ID；缺省由宿主生成。同一次动作的拒绝与回执要靠它串成一条链。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "description": "判定时刻（审计用）；缺省取宿主当前时刻。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delegation_id": {
+            "description": "委任（持续观察）ID。一次性补证不给。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "idempotency_key": {
             "type": "string"
           },
@@ -204,11 +613,39 @@
             "type": "string"
           },
           "project_id": {
+            "default": "",
+            "description": "来源身份反查所属项目。直指跟踪项时该字段只用于归属校验，不再参与反查。",
+            "type": "string"
+          },
+          "revision": {
+            "default": "",
+            "description": "部署修订标识。与 `digest` 是两件事：这是「哪个版本」，那是「内容什么样」。\n缺省时取制品修订；两者都没有就留空——空表示不主张「同一版本」，不是猜一个。",
             "type": "string"
           },
           "source": {
             "$ref": "#/components/schemas/SourceRef",
             "description": "来源事件。`observed_at` 即本次观察时间；`source_sequence` 用于乱序重排。"
+          },
+          "source_kind": {
+            "description": "来源类别覆盖。缺省按类别推导（部署/回滚是 `connector`，人工补证是 `manual`）。\nCLI 允许显式声明「这是人工观察」，因此需要一个显式入口。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_ref": {
+            "description": "显式来源定位串（CLI / 工作台直填）。\n\n连接器事件用 `source` 的对象身份定位；命令行只有一个「来源引用」字符串，\n它既不是 URL 也不是提供方对象 ID，所以单独给一个字段，而不是塞进\n`source.url` 或 `source.object_id`——塞进去会让库里的来源类别写着 `manual`\n却带着一个 URL，或者在连接器路径上把定位串当成对象身份。\n显式给出时优先于从 `source` 派生的定位串。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_revision": {
+            "description": "显式来源修订（CLI / 工作台直填）。仅 `source_kind = connector` 时有意义。\n显式给出时优先于 `source.digest` / `source.object_id`。",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "source_sequence": {
             "description": "来源内的单调序号，从 1 开始。重复序号回 409，不回 200。",
@@ -221,10 +658,16 @@
               "$ref": "#/components/schemas/TargetRef"
             },
             "type": "array"
+          },
+          "tracking_id": {
+            "description": "CLI 直指跟踪项时给出。给了就**不按来源反查**：命令行上已经点名了跟踪项，\n再去反查一次只会让「来源没登记」这种无关原因伪装成「找不到跟踪项」。",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "project_id",
           "targets",
           "source",
           "source_sequence",
@@ -237,7 +680,7 @@
       },
       "DeliveryObservationResponse": {
         "additionalProperties": false,
-        "description": "观察登记结果。",
+        "description": "观察登记结果。\n\n前三个字段是连接器视角（改没改判定）；从 `target_id` 起是**写入回执**：这次到底\n记了哪一行、是不是重放、跟踪项版本是多少。CLI 直连时打印的就是后者，宿主化之后\n如果只回 `applied`，命令行就只能靠再读一次库去猜版本——那是另一个时刻的版本。",
         "properties": {
           "affected_targets": {
             "items": {
@@ -249,14 +692,48 @@
             "description": "`false` 表示该序号已处理过（重复事件），本次没有改变任何结论。",
             "type": "boolean"
           },
+          "authorized": {
+            "description": "恒为 `false`：写入口不产生授权（§34.12 未实现）。",
+            "type": "boolean"
+          },
+          "correction_id": {
+            "description": "回滚观察触发的自动更正（P8 6.2）；没有可追加的更正时缺省。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "observation_id": {
             "type": "string"
+          },
+          "recorded": {
+            "description": "这次是否真的新增了一行观察。同一事实已存在时为 `false`。",
+            "type": "boolean"
+          },
+          "replayed": {
+            "description": "本次是否为幂等键重放。",
+            "type": "boolean"
+          },
+          "target_id": {
+            "description": "这次写入落在哪个目标行（`delivery_targets.target_id`）。",
+            "type": "string"
+          },
+          "version": {
+            "description": "写入后的跟踪项版本。观察不推进版本，所以它等于写入前的版本。",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "observation_id",
           "applied",
-          "affected_targets"
+          "affected_targets",
+          "target_id",
+          "recorded",
+          "replayed",
+          "authorized",
+          "version"
         ],
         "title": "DeliveryObservationResponse",
         "type": "object"
@@ -327,6 +804,79 @@
           "allowed_actions"
         ],
         "title": "DeliveryTrackingView",
+        "type": "object"
+      },
+      "DispatchDeliveryStatus": {
+        "description": "外调成功后的渠道状态。与受理点的 `DeliveryStatus::Unknown` 分开：\n走到这份响应说明文件已经按回执写出（或重放已有回执）。",
+        "enum": [
+          "confirmed"
+        ],
+        "type": "string"
+      },
+      "DispatchSendRequest": {
+        "additionalProperties": false,
+        "description": "外调请求。意图 ID 在路径上；目的地目录只在渠道登记时绑定。\n\n没有 `path` / `bytes` / `digest`：正文由宿主按草稿写出，客户端不得把文件\n字节当作权威载荷。",
+        "properties": {
+          "channel_id": {
+            "description": "已登记的本地文件渠道实例，不是令牌，也不是目录路径。",
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "channel_id"
+        ],
+        "title": "DispatchSendRequest",
+        "type": "object"
+      },
+      "DispatchSendResponse": {
+        "additionalProperties": false,
+        "description": "文件外调回执。",
+        "properties": {
+          "byte_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "channel_id": {
+            "type": "string"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "delivery_status": {
+            "$ref": "#/components/schemas/DispatchDeliveryStatus"
+          },
+          "dest_file": {
+            "type": "string"
+          },
+          "outbound_calls": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "replayed": {
+            "description": "`true` 表示命中已有回执，本次没有第二次写出。",
+            "type": "boolean"
+          },
+          "send_intent_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "send_intent_id",
+          "channel_id",
+          "dest_file",
+          "content_sha256",
+          "byte_count",
+          "outbound_calls",
+          "replayed",
+          "delivery_status"
+        ],
+        "title": "DispatchSendResponse",
         "type": "object"
       },
       "DraftCitation": {
@@ -877,6 +1427,174 @@
           "environment"
         ],
         "type": "object"
+      },
+      "WorkbenchAssignmentRequest": {
+        "additionalProperties": false,
+        "description": "交办提交。`kind` 闸门在写入之前。",
+        "properties": {
+          "acceptance": {
+            "default": "",
+            "type": "string"
+          },
+          "connection_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "git_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AssignmentFormKind"
+          },
+          "path": {
+            "description": "宿主本地仓库路径；仅 `import-git`。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourceRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targets": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/TargetRef"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "project_id",
+          "idempotency_key"
+        ],
+        "title": "WorkbenchAssignmentRequest",
+        "type": "object"
+      },
+      "WorkbenchAssignmentResponse": {
+        "additionalProperties": false,
+        "description": "交办写入结果。",
+        "properties": {
+          "created": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AssignmentFormKind"
+          },
+          "tracking_id": {
+            "type": "string"
+          },
+          "version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "tracking_id",
+          "created",
+          "version"
+        ],
+        "title": "WorkbenchAssignmentResponse",
+        "type": "object"
+      },
+      "WorkbenchDecisionRequest": {
+        "additionalProperties": false,
+        "description": "待决提交。动作必须是该条目当前 `available_actions` 里已 served 的码。",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "artifact_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "description": "打开待决时看到的修订。与当前不一致回 409，不写。",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "note": {
+            "default": "",
+            "description": "观察补证备注；`observe` + 人工补证时必填。",
+            "type": "string"
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "default": "",
+            "description": "部署修订标识，与 `digest` 是两件事：`digest` 是这个版本的**内容摘要**，\n`revision` 是**哪个版本**。两者缺一，就没法判「同一版本出现两份摘要」。\n\n缺省（或空串）表示调用方不声称版本：判据自动退回「只记摘要」，不自行把\n摘要填进版本——拿摘要冒充版本会让 `delivery_tracking::digest_conflict`\n永远返回 `None`（版本各不相同的观察当然只有一份摘要），冲突就再也报不出来。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "expected_revision",
+          "idempotency_key"
+        ],
+        "title": "WorkbenchDecisionRequest",
+        "type": "object"
+      },
+      "WorkbenchDecisionResponse": {
+        "additionalProperties": false,
+        "description": "待决提交结果。副作用已走既有写入口。",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "decision_id": {
+            "type": "string"
+          },
+          "dispatched": {
+            "description": "`true` 表示本次写入口记了一笔；重放为 `false`。",
+            "type": "boolean"
+          },
+          "replayed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "decision_id",
+          "action",
+          "replayed",
+          "dispatched"
+        ],
+        "title": "WorkbenchDecisionResponse",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -1124,7 +1842,7 @@
     },
     "/api/v1/delivery-observations": {
       "post": {
-        "description": "只校验本机会话密钥；§34.12 未实现。与 §34.10 的同一路径合并为一处契约：按来源序列处理乱序，重复事件只确认一次；只读接入凭据可登记观察但不可部署或通知",
+        "description": "会话密钥 + 会话主体；经 delivery_write 判成员。与 §34.10 的同一路径合并为一处契约：按来源身份反查跟踪项，重复事件只确认一次。未装配写端口回 BOD_API_DENIED",
         "operationId": "post_api_v1_delivery_observations",
         "requestBody": {
           "content": {
@@ -1172,16 +1890,6 @@
               }
             },
             "description": "路径不存在或方法不匹配；两者对外同答 404"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "契约已冻结、实现未落地：本条请求不会被受理，也不会产生任何写入；错误码固定为 BOD_NOT_IMPLEMENTED"
           }
         },
         "security": [
@@ -1191,12 +1899,85 @@
         ],
         "summary": "接收部署、回滚或人工补证观察",
         "x-bod-auth": "bearer",
-        "x-bod-status": "planned"
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/delivery-send-intents/{id}/dispatch": {
+      "post": {
+        "description": "会话密钥 + 会话主体；写宿主按已登记渠道调用 upload_file。请求只带意图与渠道标识，不含文件字节与目的地路径。入队后撤权或证据变化阻断且零写入；已有回执重放不二写。未装配写端口回 BOD_API_DENIED",
+        "operationId": "post_api_v1_delivery_send_intents_id_dispatch",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DispatchSendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchSendResponse"
+                }
+              }
+            },
+            "description": "文件回执：目的地文件名、内容摘要与是否重放；`delivery_status` 只在写出后为 confirmed"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "按已登记渠道外发已入队的发送意图",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
       }
     },
     "/api/v1/delivery-tracking/imports": {
       "post": {
-        "description": "只校验本机会话密钥；§34.12 的主体与目标判定未实现。导入权限与发布执行权限分开：凭此不能部署、不能通知客户。同幂等键不同载荷回 409，重放返回原跟踪项",
+        "description": "会话密钥 + 会话主体；经 delivery_write 判项目成员（Submit）。导入权限与发布执行权限分开：凭此不能部署、不能通知客户。同幂等键不同载荷回 409，重放返回原跟踪项。未装配写端口回 BOD_API_DENIED",
         "operationId": "post_api_v1_delivery_tracking_imports",
         "requestBody": {
           "content": {
@@ -1244,16 +2025,6 @@
               }
             },
             "description": "路径不存在或方法不匹配；两者对外同答 404"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "契约已冻结、实现未落地：本条请求不会被受理，也不会产生任何写入；错误码固定为 BOD_NOT_IMPLEMENTED"
           }
         },
         "security": [
@@ -1263,7 +2034,7 @@
         ],
         "summary": "导入外部来源并建立交付跟踪项",
         "x-bod-auth": "bearer",
-        "x-bod-status": "planned"
+        "x-bod-status": "served"
       }
     },
     "/api/v1/delivery-tracking/{id}": {
@@ -1329,9 +2100,82 @@
         "x-bod-status": "served"
       }
     },
+    "/api/v1/delivery-tracking/{id}/corrections": {
+      "post": {
+        "description": "会话密钥 + 会话主体；经 delivery_write 判成员。追加独立更正对象，不改写原答复、原证据引用或原发送意图。覆盖范围由系统判定为 partial，请求不得自报 coverage。未装配写端口回 BOD_API_DENIED",
+        "operationId": "post_api_v1_delivery_tracking_id_corrections",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryCorrectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryCorrectionResponse"
+                }
+              }
+            },
+            "description": "已追加（或幂等重放）的更正：覆盖恒为 partial，状态恒为 open；`recorded` 区分首次与重放"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "为跟踪项追加更正对象（不改写原答复）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
     "/api/v1/delivery-tracking/{id}/links": {
       "post": {
-        "description": "只校验本机会话密钥；§34.12 未实现。追加来源或内部工作包关系，按 expected_version 防覆盖；重复提交返回已有关系而不是第二条",
+        "description": "会话密钥 + 会话主体；经 delivery_write 判成员。追加来源或内部工作包关系，按 expected_version 防覆盖；重复提交返回已有关系而不是第二条。未装配写端口回 BOD_API_DENIED",
         "operationId": "post_api_v1_delivery_tracking_id_links",
         "parameters": [
           {
@@ -1390,16 +2234,6 @@
               }
             },
             "description": "路径不存在或方法不匹配；两者对外同答 404"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "契约已冻结、实现未落地：本条请求不会被受理，也不会产生任何写入；错误码固定为 BOD_NOT_IMPLEMENTED"
           }
         },
         "security": [
@@ -1409,12 +2243,12 @@
         ],
         "summary": "给跟踪项追加来源或内部工作包关联",
         "x-bod-auth": "bearer",
-        "x-bod-status": "planned"
+        "x-bod-status": "served"
       }
     },
     "/api/v1/feedback-receipts/{id}/drafts": {
       "post": {
-        "description": "只校验本机会话密钥；§34.12 未实现。保存草稿**不产生任何出站动作**：要实现时不得在此路径上调用渠道",
+        "description": "会话密钥 + 会话主体；经 delivery_write 判成员。保存草稿**不产生任何出站动作**，本路径不调用渠道。未装配写端口回 BOD_API_DENIED",
         "operationId": "post_api_v1_feedback_receipts_id_drafts",
         "parameters": [
           {
@@ -1473,16 +2307,6 @@
               }
             },
             "description": "路径不存在或方法不匹配；两者对外同答 404"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "契约已冻结、实现未落地：本条请求不会被受理，也不会产生任何写入；错误码固定为 BOD_NOT_IMPLEMENTED"
           }
         },
         "security": [
@@ -1492,12 +2316,12 @@
         ],
         "summary": "为客户目标装配答复草稿（不外发）",
         "x-bod-auth": "bearer",
-        "x-bod-status": "planned"
+        "x-bod-status": "served"
       }
     },
     "/api/v1/feedback-receipts/{id}/drafts/{draft_id}/send": {
       "post": {
-        "description": "只校验本机会话密钥；§34.12 未实现。发送必须在命令受理点与出站点各重验一次；证据失效回 409 并给出可见差异。受理成功只表示意图已登记，渠道结果另查",
+        "description": "会话密钥 + 会话主体；发送走 UoW 发布操作人闸门。受理点与出站点各重验一次；证据失效回 409。受理成功只表示意图已登记，渠道结果另查。未装配写端口回 BOD_API_DENIED",
         "operationId": "post_api_v1_feedback_receipts_id_drafts_draft_id_send",
         "parameters": [
           {
@@ -1565,16 +2389,6 @@
               }
             },
             "description": "路径不存在或方法不匹配；两者对外同答 404"
-          },
-          "501": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "契约已冻结、实现未落地：本条请求不会被受理，也不会产生任何写入；错误码固定为 BOD_NOT_IMPLEMENTED"
           }
         },
         "security": [
@@ -1584,7 +2398,7 @@
         ],
         "summary": "提交草稿发送意图（渠道结果另查）",
         "x-bod-auth": "bearer",
-        "x-bod-status": "planned"
+        "x-bod-status": "served"
       }
     },
     "/api/v1/projects/{id}/resume": {
@@ -1646,6 +2460,334 @@
           }
         ],
         "summary": "按当前授权读取项目接续视图",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/workbench/assignments": {
+      "get": {
+        "description": "会话密钥 + 会话主体；按当前授权过滤交办。列表空仍 200。未装配主体回 BOD_API_DENIED",
+        "operationId": "get_api_v1_workbench_assignments",
+        "parameters": [
+          {
+            "description": "限定到该项目；缺省为当前主体全部可见项目的汇总",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssignmentList"
+                }
+              }
+            },
+            "description": "可见交办；`total` 等于 items 条数，越权项目不出现"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "读取当前主体可见的交办列表",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      },
+      "post": {
+        "description": "会话密钥 + 会话主体；本切片只开放 import-artifact 与 import-git。其余类型 ASSIGNMENT_TYPE_NOT_OPEN，零写入",
+        "operationId": "post_api_v1_workbench_assignments",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkbenchAssignmentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkbenchAssignmentResponse"
+                }
+              }
+            },
+            "description": "已导入（或重放）的跟踪项：稳定 ID 与当前修订"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "422": {
+            "description": "交办类型本切片未开放，或导入载荷不成立"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "提交交办：仅已有成果导入可写入",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/workbench/decisions": {
+      "get": {
+        "description": "会话密钥 + 会话主体；按当前授权过滤待决。覆盖待核实、发送被拦、回执未知、Question、对账案件；动作只列已 served 入口。列表空仍 200",
+        "operationId": "get_api_v1_workbench_decisions",
+        "parameters": [
+          {
+            "description": "限定到该项目；缺省为当前主体全部可见项目的汇总",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionList"
+                }
+              }
+            },
+            "description": "可见待决；`total` 等于 items 条数，越权项目不出现"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "读取当前主体有权处理的待决列表",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/workbench/decisions/{id}": {
+      "post": {
+        "description": "会话密钥 + 会话主体；按当前授权重装待决后派到既有写入口。预期修订冲突 409 且不写；撤权后与不可见同答。投影不改覆盖结论",
+        "operationId": "post_api_v1_workbench_decisions_id",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkbenchDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkbenchDecisionResponse"
+                }
+              }
+            },
+            "description": "已派发到既有写入口；`replayed` 表示命中同一幂等键"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "description": "预期修订与当前不一致，原决定与业务行未改"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "提交一条待决决定",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/workbench/deliverables": {
+      "get": {
+        "description": "会话密钥 + 会话主体；按当前授权过滤交付物目标。客户协作者只见本客户。列表空仍 200",
+        "operationId": "get_api_v1_workbench_deliverables",
+        "parameters": [
+          {
+            "description": "限定到该项目；缺省为当前主体全部可见项目的汇总",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliverableList"
+                }
+              }
+            },
+            "description": "可见目标；`total` 等于 items 条数，越权项目与兄弟客户不出现"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "读取当前主体可见的交付物列表",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }

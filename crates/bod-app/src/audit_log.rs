@@ -112,6 +112,51 @@ pub enum AuditAction {
     /// 与 `CreateCorrection`（P8 答复更正）分开：那个绑发送意图与替代草稿，
     /// 没有独立授权；把两者并成一个词，审计里就看不出这次是「改了答复」还是「重部署」。
     CreateDeployCorrection,
+    /// 本机 Git 公共目录的项目登记/撤销（P3）；不授权 Git 写入。
+    RegisterRepository,
+    RevokeRepository,
+    /// P3 受控队列受理/认领，不包含 Git ref 更新或成果接受。
+    EnqueueRegisteredMerge,
+    ClaimRegisteredMerge,
+    /// 对已认领项做只读双亲检查；不核销、不接受、不更新 ref。
+    InspectClaimedMerge,
+    /// 对已检查双亲的认领项核对 merge-tree 与提交树；不核销、不接受、不更新 ref。
+    CheckClaimedMergeTree,
+    /// 在已核对树的认领项上执行宿主编译/测试命令；不核销、不接受、不更新 ref。
+    VerifyClaimedMergeHost,
+    /// 对已核对宿主命令的认领项做 expected-old 目标 ref 更新；不接受成果。
+    UpdateClaimedMergeRef,
+    /// 对已按 expected-old 更新目标 ref 的认领项做独立接受；不消费队列，不写 D5 acceptances。
+    AcceptClaimedMerge,
+    /// 显式撤回仍占 FIFO/共享声明的历史无绑定队列项；不补绑、不消费已绑定项。
+    RetireUnboundMerge,
+    /// 持久登记已形成的 PlanRevision 事实；不重跑图准入。
+    RecordPlanRevision,
+    /// 从已登记计划项与候选绑定派生入队；不接受调用方 SHA/声明。
+    EnqueuePlannedMerge,
+    /// 对已独立接受的认领项做生产队列消费；释放 FIFO，保留已接受声明占用。
+    ConsumeClaimedMerge,
+    /// 目标前进后显式重建候选：新请求入队，旧项标 rebuilt 释放占用；不更新 ref。
+    RebuildStaleMerge,
+    /// 对已核对宿主命令且有计划来源的认领项写入 D5 验证记录；不接受成果。
+    RecordClaimedMergeVerification,
+    /// 对已 D5 验证通过的认领项写入 D5 接受记录；不消费队列、不写 merge_queue_acceptances。
+    RecordClaimedMergeArtifactAcceptance,
+    /// 对已 D5 接受的认领项核销内存队列 Git 票据；不消费队列、不更新 ref。
+    RedeemClaimedMergeTicket,
+    /// 本机文件上传渠道的项目登记/撤销（resume-scope 2.2）；不授予外发权。
+    RegisterFileChannel,
+    RevokeFileChannel,
+    /// 把已审草稿正文写入已登记目的地，并登记回执。
+    UploadFile,
+    /// 登记一名项目成员（切片 1 / 2.1）。不是阶段动作：它改的是凭据本身。
+    RegisterProjectMember,
+    /// 停用一名项目成员：置 `active = 0` 并追加撤权修订。范围是一个项目。
+    DeactivateProjectMember,
+    /// 登记一名发布操作人（切片 1 / 2.2）。范围是一家公司。
+    RegisterReleaseOperator,
+    /// 停用一名发布操作人：置 `active = 0` 并追加撤权修订。范围是一家公司。
+    DeactivateReleaseOperator,
 }
 
 impl AuditAction {
@@ -142,6 +187,32 @@ impl AuditAction {
             Self::BlockDispatch => "block-dispatch",
             Self::ChangeComputeTier => "change-compute-tier",
             Self::CreateDeployCorrection => "create-deploy-correction",
+            Self::RegisterRepository => "register-repository",
+            Self::RevokeRepository => "revoke-repository",
+            Self::EnqueueRegisteredMerge => "enqueue-registered-merge",
+            Self::ClaimRegisteredMerge => "claim-registered-merge",
+            Self::InspectClaimedMerge => "inspect-claimed-merge",
+            Self::CheckClaimedMergeTree => "check-claimed-merge-tree",
+            Self::VerifyClaimedMergeHost => "verify-claimed-merge-host",
+            Self::UpdateClaimedMergeRef => "update-claimed-merge-ref",
+            Self::AcceptClaimedMerge => "accept-claimed-merge",
+            Self::RetireUnboundMerge => "retire-unbound-merge",
+            Self::RecordPlanRevision => "record-plan-revision",
+            Self::EnqueuePlannedMerge => "enqueue-planned-merge",
+            Self::ConsumeClaimedMerge => "consume-claimed-merge",
+            Self::RebuildStaleMerge => "rebuild-stale-merge",
+            Self::RecordClaimedMergeVerification => "record-claimed-merge-verification",
+            Self::RecordClaimedMergeArtifactAcceptance => {
+                "record-claimed-merge-artifact-acceptance"
+            }
+            Self::RedeemClaimedMergeTicket => "redeem-claimed-merge-ticket",
+            Self::RegisterFileChannel => "register-file-channel",
+            Self::RevokeFileChannel => "revoke-file-channel",
+            Self::UploadFile => "upload-file",
+            Self::RegisterProjectMember => "register-project-member",
+            Self::DeactivateProjectMember => "deactivate-project-member",
+            Self::RegisterReleaseOperator => "register-release-operator",
+            Self::DeactivateReleaseOperator => "deactivate-release-operator",
         }
     }
 
@@ -173,6 +244,32 @@ impl AuditAction {
             "block-dispatch" => Some(Self::BlockDispatch),
             "change-compute-tier" => Some(Self::ChangeComputeTier),
             "create-deploy-correction" => Some(Self::CreateDeployCorrection),
+            "register-repository" => Some(Self::RegisterRepository),
+            "revoke-repository" => Some(Self::RevokeRepository),
+            "enqueue-registered-merge" => Some(Self::EnqueueRegisteredMerge),
+            "claim-registered-merge" => Some(Self::ClaimRegisteredMerge),
+            "inspect-claimed-merge" => Some(Self::InspectClaimedMerge),
+            "check-claimed-merge-tree" => Some(Self::CheckClaimedMergeTree),
+            "verify-claimed-merge-host" => Some(Self::VerifyClaimedMergeHost),
+            "update-claimed-merge-ref" => Some(Self::UpdateClaimedMergeRef),
+            "accept-claimed-merge" => Some(Self::AcceptClaimedMerge),
+            "retire-unbound-merge" => Some(Self::RetireUnboundMerge),
+            "record-plan-revision" => Some(Self::RecordPlanRevision),
+            "enqueue-planned-merge" => Some(Self::EnqueuePlannedMerge),
+            "consume-claimed-merge" => Some(Self::ConsumeClaimedMerge),
+            "rebuild-stale-merge" => Some(Self::RebuildStaleMerge),
+            "record-claimed-merge-verification" => Some(Self::RecordClaimedMergeVerification),
+            "record-claimed-merge-artifact-acceptance" => {
+                Some(Self::RecordClaimedMergeArtifactAcceptance)
+            }
+            "redeem-claimed-merge-ticket" => Some(Self::RedeemClaimedMergeTicket),
+            "register-file-channel" => Some(Self::RegisterFileChannel),
+            "revoke-file-channel" => Some(Self::RevokeFileChannel),
+            "upload-file" => Some(Self::UploadFile),
+            "register-project-member" => Some(Self::RegisterProjectMember),
+            "deactivate-project-member" => Some(Self::DeactivateProjectMember),
+            "register-release-operator" => Some(Self::RegisterReleaseOperator),
+            "deactivate-release-operator" => Some(Self::DeactivateReleaseOperator),
             _ => None,
         }
     }
@@ -647,6 +744,10 @@ mod tests {
             AuditAction::ImportSource,
             AuditAction::AppendLink,
             AuditAction::RecordObservation,
+            AuditAction::RegisterProjectMember,
+            AuditAction::DeactivateProjectMember,
+            AuditAction::RegisterReleaseOperator,
+            AuditAction::DeactivateReleaseOperator,
         ] {
             assert_eq!(AuditAction::parse(action.as_str()), Some(action));
         }
@@ -682,6 +783,10 @@ mod tests {
             AuditAction::RevokeAuthorization,
             AuditAction::CreateDispatch,
             AuditAction::BlockDispatch,
+            AuditAction::RegisterProjectMember,
+            AuditAction::DeactivateProjectMember,
+            AuditAction::RegisterReleaseOperator,
+            AuditAction::DeactivateReleaseOperator,
         ] {
             assert!(!action.is_stage(), "{} 不是阶段动作", action.as_str());
         }
@@ -696,6 +801,10 @@ mod tests {
             AuditAction::RevokeAuthorization,
             AuditAction::CreateDispatch,
             AuditAction::BlockDispatch,
+            AuditAction::RegisterProjectMember,
+            AuditAction::DeactivateProjectMember,
+            AuditAction::RegisterReleaseOperator,
+            AuditAction::DeactivateReleaseOperator,
         ] {
             assert!(
                 StageAction::parse(action.as_str()).is_none(),

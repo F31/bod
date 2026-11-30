@@ -25,6 +25,7 @@ pub enum AcceptanceStoreError {
         current: Option<DomainId>,
     },
     NotFound(&'static str),
+    ScopeMismatch,
 }
 
 impl std::fmt::Display for AcceptanceStoreError {
@@ -37,6 +38,7 @@ impl std::fmt::Display for AcceptanceStoreError {
                 None => write!(f, "接受指针已被并发更新"),
             },
             Self::NotFound(what) => write!(f, "未找到{what}"),
+            Self::ScopeMismatch => write!(f, "成果已属于其他公司或项目"),
         }
     }
 }
@@ -86,10 +88,59 @@ pub fn ensure_artifact(
     now_ms: i64,
 ) -> Result<(), AcceptanceStoreError> {
     let uow = store.transaction()?;
-    if uow.get_artifact(artifact.id.as_str())?.is_none() {
-        uow.insert_artifact(artifact, now_ms)?;
-    }
+    ensure_artifact_in(&uow, artifact, now_ms)?;
     uow.commit()?;
+    Ok(())
+}
+
+pub(crate) fn ensure_artifact_in(
+    uow: &UnitOfWork<'_>,
+    artifact: &Artifact,
+    now_ms: i64,
+) -> Result<(), AcceptanceStoreError> {
+    match uow.get_artifact(artifact.id.as_str())? {
+        Some(existing)
+            if existing.company_id != artifact.company_id
+                || existing.project_id != artifact.project_id =>
+        {
+            return Err(AcceptanceStoreError::ScopeMismatch);
+        }
+        Some(_) => {}
+        None => uow.insert_artifact(artifact, now_ms)?,
+    }
+    Ok(())
+}
+
+fn require_artifact_scope(
+    uow: &UnitOfWork<'_>,
+    company_id: &str,
+    artifact_id: &DomainId,
+) -> Result<(), AcceptanceStoreError> {
+    let artifact = uow
+        .get_artifact(artifact_id.as_str())?
+        .ok_or(AcceptanceStoreError::NotFound("成果身份"))?;
+    if artifact.company_id.as_str() != company_id {
+        return Err(AcceptanceStoreError::ScopeMismatch);
+    }
+    Ok(())
+}
+
+fn require_revision_scope(
+    uow: &UnitOfWork<'_>,
+    company_id: &str,
+    revision_id: &DomainId,
+) -> Result<(), AcceptanceStoreError> {
+    let revision = uow
+        .get_artifact_revision(revision_id.as_str())?
+        .ok_or(AcceptanceStoreError::NotFound("产物修订"))?;
+    require_artifact_scope(uow, company_id, &revision.artifact_id)?;
+    if uow
+        .artifact_revision_company(revision_id.as_str())?
+        .as_deref()
+        != Some(company_id)
+    {
+        return Err(AcceptanceStoreError::ScopeMismatch);
+    }
     Ok(())
 }
 
@@ -163,6 +214,7 @@ fn register_object_as_revision(
     };
     revision.validate()?;
     let uow = store.transaction()?;
+    require_artifact_scope(&uow, company_id, artifact_id)?;
     uow.insert_artifact_revision(company_id, &revision)?;
     uow.commit()?;
     Ok(revision)
@@ -172,6 +224,40 @@ fn register_object_as_revision(
 #[allow(clippy::too_many_arguments)]
 pub fn register_external_revision(
     store: &mut SqliteStore,
+    company_id: &str,
+    artifact_id: &DomainId,
+    revision_id: &DomainId,
+    base_revision: Option<DomainId>,
+    locator: &str,
+    digest: Digest,
+    size_bytes: i64,
+    mime: &str,
+    produced_by: &DomainId,
+    source_note: &str,
+    now_ms: i64,
+) -> Result<ArtifactRevision, AcceptanceStoreError> {
+    let uow = store.transaction()?;
+    let revision = register_external_revision_in(
+        &uow,
+        company_id,
+        artifact_id,
+        revision_id,
+        base_revision,
+        locator,
+        digest,
+        size_bytes,
+        mime,
+        produced_by,
+        source_note,
+        now_ms,
+    )?;
+    uow.commit()?;
+    Ok(revision)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_external_revision_in(
+    uow: &UnitOfWork<'_>,
     company_id: &str,
     artifact_id: &DomainId,
     revision_id: &DomainId,
@@ -198,9 +284,8 @@ pub fn register_external_revision(
         created_at_ms: now_ms,
     };
     revision.validate()?;
-    let uow = store.transaction()?;
+    require_artifact_scope(uow, company_id, artifact_id)?;
     uow.insert_artifact_revision(company_id, &revision)?;
-    uow.commit()?;
     Ok(revision)
 }
 
@@ -271,13 +356,10 @@ pub fn begin_verification(
     environment: &DomainId,
     now_ms: i64,
 ) -> Result<VerificationRecord, AcceptanceStoreError> {
-    let current = store
-        .transaction()?
-        .latest_verification(revision_id.as_str())?
-        .map(|record| record.state)
-        .unwrap_or(VerificationState::Pending);
-    let record = crate::domain::artifact::advance_verification(
-        current,
+    let uow = store.transaction()?;
+    let record = advance_verification_in(
+        &uow,
+        company_id,
         &crate::domain::artifact::VerificationDraft {
             next: VerificationState::Verifying,
             actor,
@@ -288,17 +370,6 @@ pub fn begin_verification(
             evidence_refs: Vec::new(),
             observed_at_ms: now_ms,
         },
-    )?;
-    let uow = store.transaction()?;
-    uow.insert_verification_record(
-        &format!(
-            "vr-{}-{}-{}",
-            revision_id.as_str(),
-            record.state.as_str(),
-            now_ms
-        ),
-        company_id,
-        &record,
     )?;
     uow.commit()?;
     Ok(record)
@@ -318,13 +389,10 @@ pub fn complete_verification(
     evidence_refs: Vec<String>,
     now_ms: i64,
 ) -> Result<VerificationRecord, AcceptanceStoreError> {
-    let current = store
-        .transaction()?
-        .latest_verification(revision_id.as_str())?
-        .map(|record| record.state)
-        .unwrap_or(VerificationState::Pending);
-    let record = crate::domain::artifact::advance_verification(
-        current,
+    let uow = store.transaction()?;
+    let record = advance_verification_in(
+        &uow,
+        company_id,
         &crate::domain::artifact::VerificationDraft {
             next,
             actor,
@@ -336,18 +404,31 @@ pub fn complete_verification(
             observed_at_ms: now_ms,
         },
     )?;
-    let uow = store.transaction()?;
+    uow.commit()?;
+    Ok(record)
+}
+
+pub(crate) fn advance_verification_in(
+    uow: &UnitOfWork<'_>,
+    company_id: &str,
+    draft: &crate::domain::artifact::VerificationDraft<'_>,
+) -> Result<VerificationRecord, AcceptanceStoreError> {
+    require_revision_scope(uow, company_id, draft.revision)?;
+    let current = uow
+        .latest_verification_for_company(company_id, draft.revision.as_str())?
+        .map(|record| record.state)
+        .unwrap_or(VerificationState::Pending);
+    let record = crate::domain::artifact::advance_verification(current, draft)?;
     uow.insert_verification_record(
         &format!(
             "vr-{}-{}-{}",
-            revision_id.as_str(),
+            draft.revision.as_str(),
             record.state.as_str(),
-            now_ms
+            draft.observed_at_ms
         ),
         company_id,
         &record,
     )?;
-    uow.commit()?;
     Ok(record)
 }
 
@@ -365,13 +446,10 @@ pub fn waive_revision(
     now_ms: i64,
 ) -> Result<Waiver, AcceptanceStoreError> {
     let waiver = crate::domain::artifact::grant_waiver(actor, revision_id, reason, scope, now_ms)?;
-    let current = store
-        .transaction()?
-        .latest_verification(revision_id.as_str())?
-        .map(|record| record.state)
-        .unwrap_or(VerificationState::Pending);
-    let record = crate::domain::artifact::advance_verification(
-        current,
+    let uow = store.transaction()?;
+    advance_verification_in(
+        &uow,
+        company_id,
         &crate::domain::artifact::VerificationDraft {
             next: VerificationState::Waived,
             actor: &actor.id,
@@ -383,16 +461,10 @@ pub fn waive_revision(
             observed_at_ms: now_ms,
         },
     )?;
-    let uow = store.transaction()?;
     uow.insert_waiver(
         &format!("waiver-{}-{}", revision_id.as_str(), now_ms),
         company_id,
         &waiver,
-    )?;
-    uow.insert_verification_record(
-        &format!("vr-{}-waived-{}", revision_id.as_str(), now_ms),
-        company_id,
-        &record,
     )?;
     uow.commit()?;
     Ok(waiver)
@@ -423,9 +495,13 @@ pub fn accept(
     let artifact = uow
         .get_artifact(artifact_id.as_str())?
         .ok_or(AcceptanceStoreError::NotFound("成果身份"))?;
+    if artifact.company_id.as_str() != company_id {
+        return Err(AcceptanceStoreError::ScopeMismatch);
+    }
     let revision = uow
         .get_artifact_revision(request.binding.artifact_revision.as_str())?
         .ok_or(AcceptanceStoreError::NotFound("产物修订"))?;
+    require_revision_scope(&uow, company_id, &request.binding.artifact_revision)?;
     if revision.artifact_id != *artifact_id {
         return Err(AcceptanceStoreError::Domain(
             AcceptanceError::StaleAcceptance {
@@ -436,7 +512,7 @@ pub fn accept(
     }
 
     let verification = uow
-        .latest_verification(revision.revision_id.as_str())?
+        .latest_verification_for_company(company_id, revision.revision_id.as_str())?
         .ok_or_else(|| AcceptanceStoreError::NotFound("验证记录"))?;
     let mut evidence = AcceptanceEvidence::from_record(&verification, request.checks_passed);
     evidence.blocking_risks = request.blocking_risks.clone();
@@ -808,6 +884,71 @@ mod tests {
         assert!(
             current_acceptance(&mut fixture.store, &DomainId::new("report-1"))
                 .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn direct_artifact_operations_reject_cross_company_scope() {
+        let mut fixture = Fixture::new();
+        fixture.write_report("rev-scope", b"report");
+        fixture.verify("rev-scope");
+        let revision = DomainId::new("rev-scope");
+        let before = fixture
+            .store
+            .transaction()
+            .unwrap()
+            .latest_verification(revision.as_str())
+            .unwrap();
+        assert!(matches!(
+            begin_verification(
+                &mut fixture.store,
+                "company-other",
+                &revision,
+                &DomainId::new("reviewer-1"),
+                &DomainId::new("rules-v1"),
+                &DomainId::new("env-local"),
+                NOW + 1
+            ),
+            Err(AcceptanceStoreError::ScopeMismatch)
+        ));
+        assert!(matches!(
+            accept(
+                &mut fixture.store,
+                "company-other",
+                &DomainId::new("report-1"),
+                &request("rev-scope", "cross-company"),
+                &user("user-1"),
+                &AcceptancePolicy::default(),
+                NOW + 2
+            ),
+            Err(AcceptanceStoreError::ScopeMismatch)
+        ));
+        assert!(matches!(
+            register_external_revision(
+                &mut fixture.store,
+                "company-other",
+                &DomainId::new("report-1"),
+                &DomainId::new("foreign-rev"),
+                None,
+                "git:example#abc",
+                Digest::of_bytes(b"content"),
+                7,
+                "text/plain",
+                &DomainId::new("actor"),
+                "source",
+                NOW + 3
+            ),
+            Err(AcceptanceStoreError::ScopeMismatch)
+        ));
+        let uow = fixture.store.transaction().unwrap();
+        assert_eq!(uow.latest_verification(revision.as_str()).unwrap(), before);
+        assert!(uow.get_artifact_revision("foreign-rev").unwrap().is_none());
+        assert!(
+            uow.get_artifact("report-1")
+                .unwrap()
+                .unwrap()
+                .accepted_revision
                 .is_none()
         );
     }

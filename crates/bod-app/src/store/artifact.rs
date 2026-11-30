@@ -5,7 +5,50 @@
 
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationScopeAnomaly {
+    pub sequence: i64,
+    pub record_id: String,
+    pub revision_id: String,
+    pub artifact_id: String,
+    pub reason: &'static str,
+}
+
 impl SqliteStore {
+    /// 面向已完成公司授权的诊断调用方；只返回该公司成果（或缺失成果的公司修订）。
+    /// 限制返回条数以避免一次查询装载无界历史，不改变异常记录。
+    pub fn verification_scope_anomalies(
+        &self,
+        company_id: &str,
+        after_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<VerificationScopeAnomaly>, StoreError> {
+        let mut stmt = self.conn.prepare("SELECT o.seq, v.record_id, v.revision_id, r.artifact_id, CASE WHEN a.uid IS NULL THEN 'missing_artifact' WHEN r.company_id<>a.company_id THEN 'revision_company_mismatch' ELSE 'verification_company_mismatch' END FROM verification_records v JOIN artifact_revisions r ON r.revision_id=v.revision_id LEFT JOIN artifacts a ON a.uid=r.artifact_id JOIN verification_record_order o ON o.record_id=v.record_id WHERE (a.company_id=?1 OR (a.uid IS NULL AND r.company_id=?1)) AND (a.uid IS NULL OR r.company_id<>a.company_id OR v.company_id<>r.company_id) AND o.seq>?2 ORDER BY o.seq LIMIT ?3")?;
+        let rows = stmt.query_map(
+            params![company_id, after_sequence.max(0), limit.min(500) as i64],
+            |r| {
+                let reason: String = r.get(4)?;
+                let reason = match reason.as_str() {
+                    "missing_artifact" => "missing_artifact",
+                    "revision_company_mismatch" => "revision_company_mismatch",
+                    _ => "verification_company_mismatch",
+                };
+                Ok(VerificationScopeAnomaly {
+                    sequence: r.get(0)?,
+                    record_id: r.get(1)?,
+                    revision_id: r.get(2)?,
+                    artifact_id: r.get(3)?,
+                    reason,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn count_verification_scope_anomalies(&self, company_id: &str) -> Result<i64, StoreError> {
+        self.conn.query_row("SELECT COUNT(*) FROM verification_records v JOIN artifact_revisions r ON r.revision_id=v.revision_id LEFT JOIN artifacts a ON a.uid=r.artifact_id WHERE (a.company_id=?1 OR (a.uid IS NULL AND r.company_id=?1)) AND (a.uid IS NULL OR r.company_id<>a.company_id OR v.company_id<>r.company_id)", params![company_id], |r| r.get(0)).map_err(StoreError::from)
+    }
     /// 统计工作包修订行数（首次使用断言「从零自动补齐」）。
     pub fn count_work_package_revisions(&self, company_id: &str) -> Result<i64, StoreError> {
         self.conn
@@ -70,9 +113,12 @@ impl SqliteStore {
                     v.verification_rules, v.environment, v.observed_at_ms
              FROM verification_records v
              WHERE v.company_id = ?1
-               AND v.observed_at_ms = (
-                   SELECT MAX(v2.observed_at_ms) FROM verification_records v2
-                   WHERE v2.revision_id = v.revision_id
+               AND NOT EXISTS (SELECT 1 FROM artifact_revisions r LEFT JOIN artifacts a ON a.uid=r.artifact_id WHERE r.revision_id=v.revision_id AND (r.company_id<>v.company_id OR a.uid IS NULL OR a.company_id<>v.company_id))
+               AND v.record_id = (
+                   SELECT v2.record_id FROM verification_records v2
+                   JOIN verification_record_order o2 ON o2.record_id = v2.record_id
+                   WHERE v2.company_id = v.company_id AND v2.revision_id = v.revision_id
+                   ORDER BY o2.seq DESC LIMIT 1
                )
              ORDER BY v.revision_id",
         )?;
@@ -527,6 +573,20 @@ impl<'a> UnitOfWork<'a> {
         Ok(revision)
     }
 
+    pub fn artifact_revision_company(
+        &self,
+        revision_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT company_id FROM artifact_revisions WHERE revision_id=?1",
+                params![revision_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Sql)
+    }
+
     /// 供 GC 使用的引用集合：本地 CAS digest 与外部引用计数分开统计。
     pub fn referenced_storage(&self, company_id: &str) -> Result<(Vec<String>, usize), StoreError> {
         let mut stmt = self.conn.prepare(
@@ -575,18 +635,35 @@ impl<'a> UnitOfWork<'a> {
         Ok(())
     }
 
-    /// 最新一条验证状态；按写入顺序取最后一条。
+    /// 按写入顺序读取；此无公司过滤版本仅适合已单独校验作用域的调用者。
     pub fn latest_verification(
         &self,
         revision_id: &str,
+    ) -> Result<Option<VerificationRecord>, StoreError> {
+        self.latest_verification_inner(revision_id, None)
+    }
+
+    /// 安全敏感路径必须按修订所属公司过滤，不能让历史跨公司记录覆盖状态。
+    pub fn latest_verification_for_company(
+        &self,
+        company_id: &str,
+        revision_id: &str,
+    ) -> Result<Option<VerificationRecord>, StoreError> {
+        self.latest_verification_inner(revision_id, Some(company_id))
+    }
+
+    fn latest_verification_inner(
+        &self,
+        revision_id: &str,
+        company_id: Option<&str>,
     ) -> Result<Option<VerificationRecord>, StoreError> {
         self.conn
             .query_row(
                 "SELECT state, actor_id, reason, evidence_refs, verification_rules, environment,
                         observed_at_ms
-                 FROM verification_records WHERE revision_id = ?1
-                 ORDER BY observed_at_ms DESC, rowid DESC LIMIT 1",
-                params![revision_id],
+                 FROM verification_records v JOIN verification_record_order o ON o.record_id = v.record_id
+                 WHERE v.revision_id = ?1 AND (?2 IS NULL OR v.company_id = ?2) ORDER BY o.seq DESC LIMIT 1",
+                params![revision_id, company_id],
                 |row| {
                     let state = VerificationState::parse(&row.get::<_, String>(0)?)
                         .unwrap_or(VerificationState::Pending);

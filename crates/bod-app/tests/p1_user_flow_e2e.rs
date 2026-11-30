@@ -204,6 +204,8 @@ fn user_flow_steps_are_reproducible_in_workbench() {
     // 手册步骤 3：本地验证真跑命令，正文落 CAS；报告与候选提交/规则/环境同组合。
     let executed = execute_verification(
         &fixture.repo,
+        COMPANY,
+        PROJECT,
         &checks(),
         &plan.rules_revision,
         &plan.environment,
@@ -242,8 +244,10 @@ fn user_flow_steps_are_reproducible_in_workbench() {
     // 手册步骤 4：人工接受；绑定合并组合，工作台按真实 Company 看到验证与接受。
     let accepted = accept_first_use(
         &mut store,
+        &cas,
         &assignment,
         &report,
+        Some(executed.receipt()),
         &verifier(),
         &user(),
         &AcceptancePolicy::default(),

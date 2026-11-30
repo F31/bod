@@ -1,30 +1,38 @@
-//! §11 交付跟踪与答复草稿的应用接口（P8 2.2：路径冻结）。
+//! §11 交付跟踪与答复草稿的应用接口（P8 2.2 路径冻结；切片 1 / 3.1 写路由 `served`）。
 //!
-//! 本模块只做两件事：**声明 6 个操作的路由与契约**，以及给出它们的请求/响应类型。
-//! 业务实现不在这里——`not_implemented` 是当前唯一 handler，按契约如实返回 501。
+//! 本模块声明产品接口路由与契约，并把五条 POST 接到既有 `delivery_write` /
+//! `send_draft` 入口。3.4 另加 `POST /delivery-send-intents/{id}/dispatch`：
+//! 写宿主按已登记渠道调用 `upload_file`，请求不含文件字节。3.5 另加
+//! `POST /delivery-tracking/{id}/corrections`：经 `delivery_write::create_correction`
+//! 追加独立更正对象，不改写原答复。不复制第二套幂等或审计。3.3 钉住：同键重放
+//! 返回首次跟踪项、同键异载荷 409、`expected_version` 冲突什么都不写，且 CLI
+//! 的 `import_delivery_source` 能命中 HTTP 写下的回执。3.6 把 `send` 登记进
+//! HTTP `ACTIONS`：`allowed_actions` 对成员列出 `link-source`/`draft`，无草稿
+//! 不列 `send`，只读副本入口为空。4.1 增加工作台三条列表 GET
+//! （`/api/v1/workbench/assignments|decisions|deliverables`）：`served`，过滤在
+//! 返回前完成，`total` 等于可见条数。4.2 把待决装配成覆盖待核实 / 发送被拦 /
+//! 回执未知 / Question / 对账；动作只列已 served 入口。4.3
+//! `POST /workbench/decisions/{id}` 带预期修订与幂等键，派到既有写入口。
+//! 4.4 交办 POST 只开放 `import-artifact` / `import-git`。
 //!
 //! 三条必须写下来的判断：
 //!
 //! 1. **单独一张路由表，不并入 `/_bod/*`**。控制面的凭据是本机会话密钥，只证明
 //!    「同一个用户在本机」；§11 的操作要求按 §34.12 的**主体与目标**判定权限。
 //!    混在一张表里，文档就会把两种鉴权写成同一种，客户端无从判断。
-//! 2. **冻结期间回 501，不回 200 空对象**。路径冻结的目的是让客户端先按稳定路径
-//!    生成代码；回一个空对象会让调用方以为交付登记成功了——那是把未实现伪装成事实。
-//! 3. **`x-bod-status=planned`**。契约里每条计划中的操作都带这个标记，实现落地时
-//!    必须把它改成 `served` 并删掉 501 响应，测试会挡住「悄悄当已实现」。
-//!
-//! 当前鉴权只到**会话级**：`Auth::Bearer(BOD_API_DENIED)` 校验的是本机会话密钥，
-//! §34.12 的主体/目标判定尚未实现。这一句同时写在每条路由的 `note` 里，
-//! 因为「文档比事实更强」是本仓库明确禁止的失败方式。
+//! 2. **`served` 不得声明 501**。未装配主体或写端口时回 `BOD_API_DENIED`，
+//!    与 GET 同口径；那是装配缺失，不是「未实现」。
+//! 3. **主体由会话装配，不由请求体自报**。`correlation_id` 由入口生成，
+//!    禁止用幂等键顶替。
 
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::host_api::ErrorResponse;
 use crate::host_handshake::HostServer;
 use crate::http_router::{
-    Auth, Contract, ContractBody, ContractResponse, EndpointRequest, Method, Reply, Route,
-    RouteError,
+    Auth, Contract, ContractBody, ContractResponse, EndpointRequest, Method, QueryParam, Reply,
+    Route, RouteError,
 };
 use crate::store::facts::StageFactsError;
 
@@ -64,7 +72,7 @@ pub struct DeliveryActor {
 /// 交付跟踪的只读端口：宿主注入，接口层只依赖这个 trait，不依赖 `SqliteStore`。
 ///
 /// 三条约束：
-/// - **只读**：这两个方法都不写库、不产生审计、不派发。
+/// - **只读**：这些方法都不写库、不产生审计、不派发。
 /// - **失败不降级**：读不出来返回 `StageFactsError`（503 / `BOD_FACTS_UNAVAILABLE`），
 ///   不得退回空事实。空事实会让每个请求都 `BOD_NOT_FOUND`，与「对象真不存在」不可区分。
 /// - **一次请求一份**：调用方在单次请求内只调一次 `stage_facts`，不要放进循环。
@@ -83,6 +91,35 @@ pub trait TrackingRead: Send + Sync {
         tracking_id: &str,
     ) -> Result<Option<crate::delivery_tracking::TrackingView>, StageFactsError>;
 
+    /// 列出本公司跟踪项（有界）。默认空：测试替身不必实现列表。
+    fn list_tracking(
+        &self,
+        _company_id: &str,
+    ) -> Result<Vec<crate::delivery_tracking::TrackingRow>, StageFactsError> {
+        Ok(Vec::new())
+    }
+
+    fn list_send_intents(
+        &self,
+        _company_id: &str,
+    ) -> Result<Vec<crate::delivery_send::SendIntentSnapshot>, StageFactsError> {
+        Ok(Vec::new())
+    }
+
+    fn list_reconciliation_cases(
+        &self,
+        _company_id: &str,
+    ) -> Result<Vec<crate::recovery_models::ReconciliationCase>, StageFactsError> {
+        Ok(Vec::new())
+    }
+
+    fn list_decision_questions(
+        &self,
+        _company_id: &str,
+    ) -> Result<Vec<crate::workbench_projection::QuestionFact>, StageFactsError> {
+        Ok(Vec::new())
+    }
+
     /// 缺少实现时拒绝，不能退回公司级接续视图。
     fn project_resume(
         &self,
@@ -91,6 +128,235 @@ pub trait TrackingRead: Send + Sync {
         _principal: &crate::authorization::Principal,
     ) -> Result<ProjectResumeRead, StageFactsError> {
         Ok(ProjectResumeRead::NotFound)
+    }
+}
+
+/// 产品写端口：handler 是 `&HostServer`，实现用 Mutex 给出 `&mut SqliteStore`。
+///
+/// 导入/关联/观察/草稿/发送/更正转给 `delivery_write`；dispatch 转给
+/// `file_upload_channel::dispatch_registered_upload`。不在接口层另写幂等或审计。
+pub trait TrackingWrite: Send + Sync {
+    fn import_source(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_source::ImportSourceCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_source::ImportOutcome, crate::store::StoreError>;
+
+    fn append_link(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_link::AppendLinkCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_link::LinkOutcome, crate::store::StoreError>;
+
+    fn record_observation(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_observation::RecordObservationCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_observation::RecordObservationOutcome, crate::store::StoreError>;
+
+    fn create_draft(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_draft::CreateDraftCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_draft::CreateDraftOutcome, crate::store::StoreError>;
+
+    fn send_draft(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_send::SendDraftCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_send::SendDraftOutcome, crate::store::StoreError>;
+
+    fn dispatch_send_intent(
+        &self,
+        request: &crate::file_upload_channel::RegisteredUploadRequest,
+        now_ms: i64,
+    ) -> Result<crate::file_upload_channel::FileUploadReceipt, crate::store::StoreError>;
+
+    fn create_correction(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_correction::CreateCorrectionCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_correction::CreateCorrectionOutcome, crate::store::StoreError>;
+
+    fn tracking_id_for_source(
+        &self,
+        company_id: &str,
+        source_id: &str,
+    ) -> Result<Option<String>, crate::store::StoreError>;
+
+    fn import_git_commit(
+        &self,
+        request: &crate::git_commit_source::GitCommitImportRequest,
+        now_ms: i64,
+    ) -> Result<crate::git_commit_source::GitCommitImport, crate::store::StoreError>;
+
+    /// 记录一次零写入的拒绝（P8 3.5「拒绝路径留痕」）。
+    ///
+    /// 放在写端口而不是各个 handler 里：这条约束在两条路径（CLI 直连与宿主）上
+    /// 必须是同一份实现，否则宿主化会把留痕悄悄留在旧路径上。语境（谁、哪家公司、
+    /// 哪条链、什么时刻）由调用方给——只有它知道这次动作原本要做什么。
+    ///
+    /// **必须在业务事务之外调用**：拒绝会让业务事务回滚，同事务里的审计行跟着消失。
+    fn record_rejection(
+        &self,
+        event: &crate::audit_log::AuditEvent,
+        now_ms: i64,
+    ) -> Result<i64, crate::store::StoreError>;
+}
+
+impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
+    fn import_source(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_source::ImportSourceCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_source::ImportOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::import_source(store, actor, command, now_ms)
+        })
+    }
+
+    fn append_link(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_link::AppendLinkCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_link::LinkOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::append_link(store, actor, command, now_ms)
+        })
+    }
+
+    fn record_observation(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_observation::RecordObservationCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_observation::RecordObservationOutcome, crate::store::StoreError>
+    {
+        self.with_store_mut(|store| {
+            crate::delivery_write::record_observation(store, actor, command, now_ms)
+        })
+    }
+
+    fn create_draft(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_draft::CreateDraftCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_draft::CreateDraftOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::create_draft(store, actor, command, now_ms)
+        })
+    }
+
+    fn send_draft(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_send::SendDraftCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_send::SendDraftOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::send_draft(store, actor, command, now_ms)
+        })
+    }
+
+    fn dispatch_send_intent(
+        &self,
+        request: &crate::file_upload_channel::RegisteredUploadRequest,
+        now_ms: i64,
+    ) -> Result<crate::file_upload_channel::FileUploadReceipt, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::file_upload_channel::dispatch_registered_upload(store, request, now_ms)
+        })
+    }
+
+    fn create_correction(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_correction::CreateCorrectionCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_correction::CreateCorrectionOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::create_correction(store, actor, command, now_ms)
+        })
+    }
+
+    fn tracking_id_for_source(
+        &self,
+        company_id: &str,
+        source_id: &str,
+    ) -> Result<Option<String>, crate::store::StoreError> {
+        self.with_store_mut(|store| store.tracking_id_for_source(company_id, source_id))
+    }
+
+    fn import_git_commit(
+        &self,
+        request: &crate::git_commit_source::GitCommitImportRequest,
+        now_ms: i64,
+    ) -> Result<crate::git_commit_source::GitCommitImport, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::git_commit_source::import_git_commit(store, request, now_ms)
+        })
+    }
+
+    fn record_rejection(
+        &self,
+        event: &crate::audit_log::AuditEvent,
+        now_ms: i64,
+    ) -> Result<i64, crate::store::StoreError> {
+        // 一次性事务、与业务事务无关：`record_write_rejection` 自己开、自己提交。
+        self.with_store_mut(|store| store.record_write_rejection(event, now_ms))
+    }
+}
+
+/// 业务写入被拒后补一条拒绝审计，把「没留成痕」的原因作为响应说明带出去。
+///
+/// 三条与 CLI 直连路径一致的口径：
+/// - **没有稳定码的错误不记 `denied`**：IO/SQL 是故障，记成拒绝等于把「重试可能有用」
+///   写成「这件事不该做」；
+/// - **留痕失败不改状态码**：拒绝已经发生，换一个错误码会误导调用方；
+/// - **沿用命令自己的关联 ID 与判定时刻**：另起一个 ID 等于把一次动作劈成两件。
+fn trace_rejection(
+    writer: &dyn TrackingWrite,
+    actor: &DeliveryActor,
+    action: crate::audit_log::AuditAction,
+    project_id: Option<&str>,
+    correlation_id: &str,
+    decided_at: &str,
+    err: &crate::store::StoreError,
+) -> Option<&'static str> {
+    use crate::audit_log::AuditEvent;
+    use crate::domain::{DomainId, Scope};
+
+    let code = err.as_code()?;
+    let reason = err.rejection_reason().unwrap_or_else(|| err.to_string());
+    let event = match AuditEvent::for_rejection(
+        actor.company_id.clone(),
+        correlation_id,
+        DomainId::new(actor.principal.id.as_str()),
+        action,
+        Scope {
+            company_id: DomainId::new(actor.company_id.as_str()),
+            project_id: project_id.map(DomainId::new),
+            issue_id: None,
+        },
+        code,
+        reason,
+        decided_at,
+    ) {
+        Ok(event) => event,
+        Err(_) => return Some("拒绝已发生，但没能构造留痕事件"),
+    };
+    match writer.record_rejection(&event, now_ms()) {
+        Ok(_) => None,
+        Err(_) => Some("拒绝已发生，但审计留痕失败：这条拒绝没有进审计表"),
     }
 }
 
@@ -132,7 +398,9 @@ fn read_project_resume(
 /// 未实现的 handler：按契约返回 501，不读请求体、不碰状态。
 ///
 /// 刻意不做「解析一半再失败」：请求体尚未被任何实现校验过，报 422 等于
-/// 声称这份 schema 已经生效。
+/// 声称这份 schema 已经生效。五条 POST 已接线后，本函数留给仍为 planned
+/// 的路由，以及「声明与 handler 必须一致」的对照测试。
+#[allow(dead_code)]
 fn not_implemented(_state: &HostServer, _endpoint: EndpointRequest) -> Result<Reply, RouteError> {
     Err(RouteError::new(501, NOT_IMPLEMENTED_CODE))
 }
@@ -164,10 +432,344 @@ fn read_tracking(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply
         return Err(deny(RecordRejection::NotFound));
     };
 
-    let dto = evaluate_read(actor, reader, tracking_id)?;
+    let dto = evaluate_read(actor, reader, tracking_id, &write_surface_entries(server))?;
     let value =
         serde_json::to_value(&dto).map_err(|_| RouteError::new(500, "BOD_TRACKING_UNREADABLE"))?;
     Ok(Reply::ok(value))
+}
+
+const WORKBENCH_PROJECT_QUERY: &[QueryParam] = &[QueryParam {
+    name: "project_id",
+    description: "限定到该项目；缺省为当前主体全部可见项目的汇总",
+    required: false,
+}];
+
+enum WorkbenchKind {
+    Assignments,
+    Decisions,
+    Deliverables,
+}
+
+/// `GET /api/v1/workbench/assignments|decisions|deliverables`（切片 1 / 4.1）。
+fn read_workbench_assignments(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    read_workbench(server, endpoint, WorkbenchKind::Assignments)
+}
+
+/// `POST /api/v1/workbench/assignments`（切片 1 / 4.4）。
+///
+/// 类型闸门在任何业务写入之前：未开放类型稳定拒绝，跟踪项/草稿/outbox 零行。
+fn submit_workbench_assignment(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::workbench_ia::{
+        ASSIGNMENT_TYPE_NOT_OPEN, AssignmentFormKind, assignment_write_open,
+    };
+
+    let (actor, writer, reader) = write_ports(server)?;
+    let body: WorkbenchAssignmentRequest = parse_json(&endpoint)?;
+    if !assignment_write_open(body.kind) {
+        return Err(RouteError::new(422, ASSIGNMENT_TYPE_NOT_OPEN));
+    }
+    match body.kind {
+        AssignmentFormKind::ImportArtifact => {
+            let source = body
+                .source
+                .ok_or_else(|| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
+            let imported = import_artifact(
+                actor,
+                writer,
+                reader,
+                DeliveryImportRequest {
+                    project_id: body.project_id,
+                    source,
+                    targets: body.targets,
+                    acceptance: body.acceptance,
+                    idempotency_key: body.idempotency_key,
+                },
+                &write_surface_entries(server),
+            )?;
+            let view = evaluate_read(
+                actor,
+                reader,
+                &imported.tracking_id,
+                &write_surface_entries(server),
+            )?;
+            json_ok(&WorkbenchAssignmentResponse {
+                kind: body.kind,
+                tracking_id: imported.tracking_id,
+                created: imported.created,
+                version: view.version,
+            })
+        }
+        AssignmentFormKind::ImportGit => {
+            let connection_id = body
+                .connection_id
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
+            let path = body
+                .path
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
+            let git_ref = body
+                .git_ref
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
+            let now = now_ms();
+            let imported = writer
+                .import_git_commit(
+                    &crate::git_commit_source::GitCommitImportRequest {
+                        company_id: actor.company_id.clone(),
+                        project_id: body.project_id,
+                        connection_id,
+                        path: std::path::PathBuf::from(path),
+                        git_ref,
+                        idempotency_key: body.idempotency_key,
+                        title: String::new(),
+                        requirement: body.acceptance,
+                        owner_id: actor.principal.id.as_str().to_string(),
+                        actor: actor.principal.clone(),
+                        correlation_id: format!("http-{now}"),
+                        decided_at: crate::conformance_report::utc_stamp(now),
+                    },
+                    now,
+                )
+                .map_err(write_failed)?;
+            let tracking_id = imported
+                .tracking_id
+                .ok_or_else(|| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
+            let view = evaluate_read(actor, reader, &tracking_id, &write_surface_entries(server))?;
+            json_ok(&WorkbenchAssignmentResponse {
+                kind: body.kind,
+                tracking_id,
+                created: imported.created_tracking && !imported.replayed,
+                version: view.version,
+            })
+        }
+        _ => Err(RouteError::new(422, ASSIGNMENT_TYPE_NOT_OPEN)),
+    }
+}
+
+fn read_workbench_decisions(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    read_workbench(server, endpoint, WorkbenchKind::Decisions)
+}
+
+fn read_workbench_deliverables(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    read_workbench(server, endpoint, WorkbenchKind::Deliverables)
+}
+
+fn read_workbench(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+    kind: WorkbenchKind,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    use crate::workbench_ia::{project_assignments, project_deliverables};
+
+    let Some(actor) = server.delivery_actor() else {
+        return Err(deny(RecordRejection::ApiDenied));
+    };
+    let Some(reader) = server.tracking_read() else {
+        return Err(deny(RecordRejection::ApiDenied));
+    };
+    let facts = reader
+        .stage_facts(&actor.company_id, &actor.principal)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    if facts.revoked_at_revision.is_some() {
+        return Err(deny(RecordRejection::ApiDenied));
+    }
+    let project = crate::workbench_ia::project_query(endpoint.request.query_param("project_id"));
+    let rows = reader
+        .list_tracking(&actor.company_id)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    match kind {
+        WorkbenchKind::Assignments => json_ok(&project_assignments(
+            &facts,
+            &actor.principal,
+            &rows,
+            project,
+        )),
+        WorkbenchKind::Decisions => {
+            let loaded = load_decision_list(actor, reader, &facts, &rows, project)?;
+            json_ok(&loaded.list)
+        }
+        WorkbenchKind::Deliverables => {
+            let mut views = Vec::new();
+            for row in &rows {
+                if let Some(view) = reader
+                    .tracking_view(&actor.company_id, &row.tracking_id)
+                    .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?
+                {
+                    views.push(view);
+                }
+            }
+            json_ok(&project_deliverables(
+                &facts,
+                &actor.principal,
+                &views,
+                project,
+            ))
+        }
+    }
+}
+
+struct LoadedDecisions {
+    views: Vec<crate::delivery_tracking::TrackingView>,
+    list: crate::workbench_ia::DecisionList,
+}
+
+fn load_decision_list(
+    actor: &DeliveryActor,
+    reader: &dyn TrackingRead,
+    facts: &crate::authorization::StageFacts,
+    rows: &[crate::delivery_tracking::TrackingRow],
+    project: Option<&str>,
+) -> Result<LoadedDecisions, RouteError> {
+    let mut views = Vec::new();
+    for row in rows {
+        if let Some(view) = reader
+            .tracking_view(&actor.company_id, &row.tracking_id)
+            .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?
+        {
+            views.push(view);
+        }
+    }
+    let intents = reader
+        .list_send_intents(&actor.company_id)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    let cases = reader
+        .list_reconciliation_cases(&actor.company_id)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    let questions = reader
+        .list_decision_questions(&actor.company_id)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    let list = crate::workbench_ia::project_decisions(
+        facts,
+        &actor.principal,
+        crate::workbench_ia::DecisionSources {
+            views: &views,
+            intents: &intents,
+            cases: &cases,
+            questions: &questions,
+        },
+        project,
+        is_served_decision_action,
+    );
+    Ok(LoadedDecisions { views, list })
+}
+
+/// `POST /api/v1/workbench/decisions/{id}`（切片 1 / 4.3）。
+///
+/// 先按当前授权重装待决，再比对预期修订，最后把动作派到既有写入口。
+/// 投影层不改覆盖结论。
+fn submit_workbench_decision(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    use crate::delivery_tracking::ObservationKind;
+    use crate::workbench_ia::decision_revision;
+
+    let (actor, writer, reader) = write_ports(server)?;
+    let decision_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let body: WorkbenchDecisionRequest = parse_json(&endpoint)?;
+    if body.idempotency_key.trim().is_empty() || body.action.trim().is_empty() {
+        return Err(RouteError::new(422, "BOD_INVALID_ARGUMENT"));
+    }
+    let facts = reader
+        .stage_facts(&actor.company_id, &actor.principal)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    if facts.revoked_at_revision.is_some() {
+        return Err(deny(RecordRejection::ApiDenied));
+    }
+    let rows = reader
+        .list_tracking(&actor.company_id)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    let loaded = load_decision_list(actor, reader, &facts, &rows, None)?;
+    let item = loaded
+        .list
+        .items
+        .iter()
+        .find(|item| item.id == decision_id)
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    if !item
+        .available_actions
+        .iter()
+        .any(|action| action == &body.action)
+    {
+        return Err(RouteError::new(422, "DECISION_ACTION_NOT_ALLOWED"));
+    }
+    let current = decision_revision(item, &loaded.views);
+    if body.expected_revision != current {
+        return Err(RouteError::new(409, "DECISION_REVISION_CONFLICT"));
+    }
+    match body.action.as_str() {
+        "observe" => {
+            let tracking_id = item
+                .tracking_id
+                .clone()
+                .ok_or_else(|| RouteError::new(422, "DECISION_ACTION_UNSUPPORTED"))?;
+            let customer_id = item
+                .customer_id
+                .clone()
+                .ok_or_else(|| RouteError::new(422, "DECISION_ACTION_UNSUPPORTED"))?;
+            let environment = item
+                .environment
+                .clone()
+                .ok_or_else(|| RouteError::new(422, "DECISION_ACTION_UNSUPPORTED"))?;
+            let observed_at = body.observed_at.as_deref().unwrap_or("");
+            let (observed_at, observed_at_ms) =
+                crate::delivery_observation::parse_observed_at(observed_at)
+                    .map_err(|err| RouteError::new(422, err.code()))?;
+            let kind = ObservationKind::ManualEvidence;
+            let now = now_ms();
+            let command = crate::delivery_observation::RecordObservationCommand {
+                idempotency_key: body.idempotency_key.clone(),
+                company_id: actor.company_id.clone(),
+                tracking_id: tracking_id.clone(),
+                target: TargetRef {
+                    customer_id,
+                    environment,
+                    deployment_unit: None,
+                },
+                delegation_id: None,
+                kind,
+                source_kind: crate::delivery_observation::default_source_kind(kind),
+                source_ref: format!("workbench-decision:{decision_id}"),
+                source_revision_id: None,
+                artifact_revision: body.artifact_revision.clone(),
+                digest: body.digest.clone().unwrap_or_default(),
+                revision: body.revision.clone(),
+                note: body.note.clone(),
+                actor_id: actor.principal.id.as_str().to_string(),
+                observed_at,
+                observed_at_ms,
+                correlation_id: format!("http-{now}"),
+                decided_at: crate::conformance_report::utc_stamp(now),
+            };
+            let outcome = writer
+                .record_observation(&actor.principal, &command, now)
+                .map_err(write_failed)?;
+            json_ok(&WorkbenchDecisionResponse {
+                decision_id: decision_id.to_string(),
+                action: body.action,
+                replayed: outcome.replayed,
+                dispatched: outcome.recorded,
+            })
+        }
+        _ => Err(RouteError::new(422, "DECISION_ACTION_UNSUPPORTED")),
+    }
 }
 
 /// `GET /delivery-tracking/{id}` 的判定与投影，与传输层无关。
@@ -183,6 +785,7 @@ fn evaluate_read(
     actor: &DeliveryActor,
     reader: &dyn TrackingRead,
     tracking_id: &str,
+    entries: &[&'static str],
 ) -> Result<DeliveryTrackingView, RouteError> {
     use crate::authorization::{ContainerRead, RecordRejection, ScopedRecord};
     use crate::domain::{DomainId, Scope};
@@ -265,9 +868,10 @@ fn evaluate_read(
 
     // 允许动作：状态上说得通（候选） + 这个面上有入口 + 需求已登记 + 当事人满足。
     // 四件事分开判，任何一件不成立就不列——「视图说能做」不能比「真能做」宽。
+    // 只读副本把入口切片传成空：路由虽 served，本进程不受理写入。
     let actions = select_allowed(
         &view.action_candidates(),
-        &available_on(ActionSurface::Http),
+        entries,
         &facts,
         &actor.principal,
         Some(&project),
@@ -276,29 +880,650 @@ fn evaluate_read(
         .map_err(|_| RouteError::new(500, "BOD_TRACKING_UNREADABLE"))
 }
 
-/// 合同里共用的计划响应尾巴：200 之后必然是 501。
-macro_rules! planned_responses {
-    ($description:expr, $component:literal, $schema:path) => {
-        &[
-            ContractResponse::new(
-                200,
-                $description,
-                Some(ContractBody::json($component, $schema)),
-            ),
-            ContractResponse::new(
-                501,
-                "契约已冻结、实现未落地：本条请求不会被受理，也不会产生任何写入；错误码固定为 \
-                 BOD_NOT_IMPLEMENTED",
-                Some(ContractBody::json(
-                    "ErrorResponse",
-                    crate::openapi::schema_of::<ErrorResponse>,
-                )),
-            ),
-        ]
-    };
+/// 本进程能写时才把 HTTP 已接线动作交给视图；只读副本入口为空。
+fn write_surface_entries(server: &HostServer) -> Vec<&'static str> {
+    if server.accepts_product_writes() {
+        available_on(ActionSurface::Http)
+    } else {
+        Vec::new()
+    }
 }
 
-/// §11 的 6 个操作。顺序与规格 §11 接口表一致，便于逐行对照。
+fn write_ports(
+    server: &HostServer,
+) -> Result<(&DeliveryActor, &dyn TrackingWrite, &dyn TrackingRead), RouteError> {
+    use crate::authorization::RecordRejection;
+    let actor = server
+        .delivery_actor()
+        .ok_or_else(|| deny(RecordRejection::ApiDenied))?;
+    let writer = server
+        .tracking_write()
+        .ok_or_else(|| deny(RecordRejection::ApiDenied))?;
+    let reader = server
+        .tracking_read()
+        .ok_or_else(|| deny(RecordRejection::ApiDenied))?;
+    Ok((actor, writer, reader))
+}
+
+fn parse_json<T: DeserializeOwned>(endpoint: &EndpointRequest) -> Result<T, RouteError> {
+    serde_json::from_str(&endpoint.request.body)
+        .map_err(|_| RouteError::new(422, "BOD_INVALID_ARGUMENT"))
+}
+
+fn json_ok<T: serde::Serialize>(value: &T) -> Result<Reply, RouteError> {
+    let value =
+        serde_json::to_value(value).map_err(|_| RouteError::new(500, "BOD_TRACKING_UNREADABLE"))?;
+    Ok(Reply::ok(value))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn source_locator(source: &SourceRef) -> String {
+    source
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            source
+                .object_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| source.connection_id.clone())
+}
+
+fn derived_source_id(company_id: &str, project_id: &str, source: &SourceRef) -> String {
+    crate::delivery_source::ImportSourceCommand {
+        idempotency_key: String::new(),
+        company_id: company_id.to_string(),
+        project_id: project_id.to_string(),
+        connection_id: source.connection_id.clone(),
+        object_type: nonempty_opt(&source.object_type),
+        provider_object_id: source
+            .object_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        locator: source_locator(source),
+        title: String::new(),
+        requirement: String::new(),
+        owner_id: String::new(),
+        new_tracking_id: String::new(),
+        new_source_id: String::new(),
+        new_candidate_id: String::new(),
+        imported_by: String::new(),
+        correlation_id: String::new(),
+        decided_at: String::new(),
+    }
+    .with_derived_ids()
+    .new_source_id
+}
+
+fn nonempty_opt(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn write_failed(err: crate::store::StoreError) -> RouteError {
+    use crate::authorization::RecordRejection;
+    use crate::delivery_link::LinkError;
+    use crate::delivery_send::SendError;
+    use crate::delivery_tracking::DeliveryError;
+    use crate::store::StoreError;
+
+    match &err {
+        StoreError::Access(rejection) => deny(*rejection),
+        StoreError::Facts(facts) => RouteError::new(facts.http_status(), facts.as_code()),
+        StoreError::Idempotency(inner) => RouteError::new(409, inner.code()),
+        StoreError::Link(LinkError::VersionConflict { .. }) => {
+            RouteError::new(409, "LINK_VERSION_CONFLICT")
+        }
+        StoreError::Correction(
+            crate::delivery_correction::CorrectionError::PreviousNotFound(_)
+            | crate::delivery_correction::CorrectionError::ReplacementNotFound(_),
+        ) => deny(RecordRejection::NotFound),
+        StoreError::Send(SendError::DraftNotFound(_)) => deny(RecordRejection::NotFound),
+        StoreError::Send(SendError::NotReleaseOperator) => {
+            RouteError::new(403, SendError::NotReleaseOperator.code())
+        }
+        StoreError::Send(
+            SendError::RevisionMismatch { .. }
+            | SendError::EvidenceMismatch { .. }
+            | SendError::EvidenceChanged { .. }
+            | SendError::Blocked { .. },
+        ) => RouteError::new(409, err.as_code().unwrap_or("BOD_CONFLICT")),
+        StoreError::FileUpload(crate::file_upload_channel::FileUploadError::Unauthorized) => {
+            RouteError::new(
+                403,
+                crate::file_upload_channel::FileUploadError::Unauthorized.code(),
+            )
+        }
+        StoreError::FileUpload(crate::file_upload_channel::FileUploadError::IntentNotFound) => {
+            deny(RecordRejection::NotFound)
+        }
+        StoreError::FileUpload(
+            crate::file_upload_channel::FileUploadError::UnknownNoResend
+            | crate::file_upload_channel::FileUploadError::DestConflict,
+        ) => RouteError::new(409, err.as_code().unwrap_or("BOD_CONFLICT")),
+        StoreError::Delivery(DeliveryError::TrackingNotFound(_)) => deny(RecordRejection::NotFound),
+        _ => match err.as_code() {
+            Some(code) => RouteError::new(422, code),
+            None => RouteError::new(500, "BOD_WRITE_FAILED"),
+        },
+    }
+}
+
+fn observation_kind(kind: ObservationKind) -> crate::delivery_tracking::ObservationKind {
+    match kind {
+        ObservationKind::Deployment => crate::delivery_tracking::ObservationKind::Deployment,
+        ObservationKind::Rollback => crate::delivery_tracking::ObservationKind::Rollback,
+        ObservationKind::ManualEvidence => {
+            crate::delivery_tracking::ObservationKind::ManualEvidence
+        }
+    }
+}
+
+fn draft_status_of(status: &str) -> DraftStatus {
+    if status == "pending-review" {
+        DraftStatus::PendingReview
+    } else {
+        DraftStatus::Draft
+    }
+}
+
+/// `POST /api/v1/delivery-tracking/imports`
+fn import_tracking(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
+    let (actor, writer, reader) = write_ports(server)?;
+    let body: DeliveryImportRequest = parse_json(&endpoint)?;
+    json_ok(&import_artifact(
+        actor,
+        writer,
+        reader,
+        body,
+        &write_surface_entries(server),
+    )?)
+}
+
+fn import_artifact(
+    actor: &DeliveryActor,
+    writer: &dyn TrackingWrite,
+    reader: &dyn TrackingRead,
+    body: DeliveryImportRequest,
+    entries: &[&'static str],
+) -> Result<DeliveryImportResponse, RouteError> {
+    let object_id = body
+        .source
+        .object_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
+    let now = now_ms();
+    let locator = source_locator(&body.source);
+    let command = crate::delivery_source::ImportSourceCommand {
+        idempotency_key: body.idempotency_key,
+        company_id: actor.company_id.clone(),
+        project_id: body.project_id,
+        connection_id: body.source.connection_id.clone(),
+        object_type: nonempty_opt(&body.source.object_type),
+        provider_object_id: Some(object_id.to_string()),
+        locator: locator.clone(),
+        title: locator,
+        requirement: body.acceptance,
+        owner_id: actor.principal.id.as_str().to_string(),
+        new_tracking_id: String::new(),
+        new_source_id: String::new(),
+        new_candidate_id: String::new(),
+        imported_by: actor.principal.id.as_str().to_string(),
+        correlation_id: format!("http-{now}"),
+        decided_at: crate::conformance_report::utc_stamp(now),
+    }
+    .with_derived_ids();
+    let outcome = writer
+        .import_source(&actor.principal, &command, now)
+        .map_err(write_failed)?;
+    let tracking_id = outcome
+        .tracking_id
+        .ok_or_else(|| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
+    let view = evaluate_read(actor, reader, &tracking_id, entries)?;
+    Ok(DeliveryImportResponse {
+        tracking_id,
+        created: outcome.created_tracking && !outcome.replayed,
+        targets: view.targets,
+        gaps: view.gaps,
+    })
+}
+
+/// `POST /api/v1/delivery-tracking/{id}/links`
+fn append_tracking_link(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let (actor, writer, reader) = write_ports(server)?;
+    let tracking_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let body: DeliveryLinkRequest = parse_json(&endpoint)?;
+    let project_id = reader
+        .tracking_view(&actor.company_id, tracking_id)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?
+        .ok_or_else(|| deny(RecordRejection::NotFound))?
+        .tracking
+        .project_id;
+    let source_id = body
+        .source
+        .as_ref()
+        .map(|source| derived_source_id(&actor.company_id, &project_id, source));
+    let link = crate::delivery_link::LinkRef::from_options(source_id, body.work_package_revision)
+        .map_err(|err| RouteError::new(422, err.code()))?;
+    let now = now_ms();
+    let command = crate::delivery_link::AppendLinkCommand {
+        idempotency_key: body.idempotency_key,
+        company_id: actor.company_id.clone(),
+        tracking_id: tracking_id.to_string(),
+        link,
+        targets: body.targets,
+        expected_version: body.expected_version,
+        linked_by: actor.principal.id.as_str().to_string(),
+        correlation_id: format!("http-{now}"),
+        decided_at: crate::conformance_report::utc_stamp(now),
+    };
+    let outcome = writer
+        .append_link(&actor.principal, &command, now)
+        .map_err(write_failed)?;
+    json_ok(&outcome.to_dto())
+}
+
+/// `POST /api/v1/delivery-observations`
+fn record_observation(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let (actor, writer, reader) = write_ports(server)?;
+    let body: DeliveryObservationRequest = parse_json(&endpoint)?;
+    if body.targets.len() != 1 {
+        return Err(RouteError::new(422, "BOD_INVALID_ARGUMENT"));
+    }
+    let target = body.targets[0].clone();
+    let (observed_at, observed_at_ms) =
+        crate::delivery_observation::parse_observed_at(&body.source.observed_at)
+            .map_err(|err| RouteError::new(422, err.code()))?;
+    // 两条定位路径，语义不同，不合并：
+    // - 给了 `tracking_id`：调用方已经点名跟踪项（CLI 就是这样），不再按来源反查。
+    // - 没给：按来源身份反查，供连接器事件使用。
+    let tracking_id = match body.tracking_id.as_deref().map(str::trim) {
+        Some(tracking_id) if !tracking_id.is_empty() => tracking_id.to_string(),
+        _ => {
+            let source_id = derived_source_id(&actor.company_id, &body.project_id, &body.source);
+            writer
+                .tracking_id_for_source(&actor.company_id, &source_id)
+                .map_err(write_failed)?
+                .ok_or_else(|| deny(RecordRejection::NotFound))?
+        }
+    };
+    let kind = observation_kind(body.kind);
+    // 稳定取值映射到静态串：来源类别要参与观察 ID 的派生，不能是一个临时借用。
+    // 未知值直接 422——静默回退会把「拼错的来源类别」写成一条看起来正常的人工补证。
+    let source_kind = match body
+        .source_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => crate::delivery_observation::default_source_kind(kind),
+        Some("connector") => "connector",
+        Some("manual") => "manual",
+        Some("internal") => "internal",
+        Some(_) => return Err(RouteError::new(422, "BOD_INVALID_ARGUMENT")),
+    };
+    let source_revision_id = match body
+        .source_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        // 显式给优先：命令行上的 `--source-revision` 就是「这条观察依据哪一版来源」，
+        // 不该再被 `source` 的字段覆盖。
+        Some(revision) => Some(revision.to_string()),
+        None if source_kind == "connector" => body
+            .source
+            .digest
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                body.source
+                    .object_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            }),
+        // 人工补证没有「来源修订」这一说：它的依据写在 `note` 里。
+        None => None,
+    };
+    let now = now_ms();
+    let command = crate::delivery_observation::RecordObservationCommand {
+        idempotency_key: body.idempotency_key,
+        company_id: actor.company_id.clone(),
+        tracking_id: tracking_id.clone(),
+        target: target.clone(),
+        delegation_id: body
+            .delegation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        kind,
+        source_kind,
+        source_ref: body
+            .source_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| source_locator(&body.source)),
+        source_revision_id,
+        artifact_revision: body
+            .artifact
+            .as_ref()
+            .and_then(|artifact| artifact.artifact_revision.clone()),
+        digest: body
+            .artifact
+            .as_ref()
+            .and_then(|artifact| artifact.digest.clone())
+            .or_else(|| body.source.digest.clone())
+            .unwrap_or_default(),
+        // 「哪个版本」只能取显式修订或制品修订。这里**不能**回退到 `source.object_id`
+        // 或摘要：对象 ID 是「哪个对象」，摘要是「内容什么样」，两者都不是版本。回退之后，
+        // `delivery_tracking::digest_conflict`（判据是「同一版本两个摘要」）就永远
+        // 看不到两个摘要落在同一个版本上——冲突判据被自己的兜底值废掉了。
+        // 两处都没有就留空：这是诚实放弃「同一版本」这条判据，不是猜一个版本。
+        revision: {
+            let declared = body.revision.trim();
+            if declared.is_empty() {
+                body.artifact
+                    .as_ref()
+                    .and_then(|artifact| artifact.artifact_revision.clone())
+                    .unwrap_or_default()
+            } else {
+                declared.to_string()
+            }
+        },
+        note: body.note,
+        actor_id: actor.principal.id.as_str().to_string(),
+        observed_at,
+        observed_at_ms,
+        correlation_id: body
+            .correlation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("http-{now}")),
+        decided_at: body
+            .decided_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::conformance_report::utc_stamp(now)),
+    };
+    let correlation_id = command.correlation_id.clone();
+    let decided_at = command.decided_at.clone();
+    let outcome = match writer.record_observation(&actor.principal, &command, now) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            // 拒绝必须在业务事务之外留痕：`record_observation` 的事务此时已经回滚，
+            // 同一事务里写的审计行会跟着消失。
+            let warning = trace_rejection(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::RecordObservation,
+                None,
+                &correlation_id,
+                &decided_at,
+                &err,
+            );
+            let route = write_failed(err);
+            return Err(match warning {
+                Some(reason) => route.with_reason(reason),
+                None => route,
+            });
+        }
+    };
+    let view = evaluate_read(actor, reader, &tracking_id, &write_surface_entries(server))?;
+    let affected_targets = view
+        .targets
+        .into_iter()
+        .filter(|coverage| coverage.target == target)
+        .collect();
+    json_ok(&DeliveryObservationResponse {
+        observation_id: outcome.observation_id,
+        applied: outcome.recorded && !outcome.replayed,
+        affected_targets,
+        target_id: outcome.target_id,
+        recorded: outcome.recorded,
+        replayed: outcome.replayed,
+        authorized: outcome.authorized,
+        version: outcome.version,
+        correction_id: outcome.correction_id,
+    })
+}
+
+/// `POST /api/v1/feedback-receipts/{id}/drafts`
+fn create_tracking_draft(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let (actor, writer, _reader) = write_ports(server)?;
+    let tracking_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let body: DraftCreateRequest = parse_json(&endpoint)?;
+    let now = now_ms();
+    let unit = body.target.deployment_unit.as_deref().unwrap_or("");
+    let digest = crate::canonical_json::length_prefixed_digest(&[
+        actor.company_id.as_str(),
+        tracking_id,
+        body.target.customer_id.as_str(),
+        body.target.environment.as_str(),
+        unit,
+        body.purpose.as_str(),
+        body.text.as_str(),
+        body.evidence_revision.as_str(),
+    ]);
+    let recipients = vec![body.target.customer_id.clone()];
+    let command = crate::delivery_draft::CreateDraftCommand {
+        idempotency_key: format!("http-draft-{digest}"),
+        company_id: actor.company_id.clone(),
+        tracking_id: tracking_id.to_string(),
+        target: body.target,
+        purpose: body.purpose,
+        recipients,
+        references: body.references.clone(),
+        gaps: body.gaps,
+        text: body.text,
+        actor_id: actor.principal.id.as_str().to_string(),
+        correlation_id: format!("http-{now}"),
+        decided_at: crate::conformance_report::utc_stamp(now),
+        evidence_revision: String::new(),
+    };
+    let outcome = writer
+        .create_draft(&actor.principal, &command, now)
+        .map_err(write_failed)?;
+    json_ok(&DraftResponse {
+        draft_id: outcome.draft_id,
+        revision: outcome.revision,
+        evidence_revision: outcome.evidence_revision.clone(),
+        citations: body
+            .references
+            .into_iter()
+            .map(|reference| DraftCitation {
+                evidence_revision: outcome.evidence_revision.clone(),
+                reference,
+                observed_at: outcome.created_at.clone(),
+            })
+            .collect(),
+        status: draft_status_of(&outcome.status),
+        created_at: outcome.created_at,
+    })
+}
+
+/// `POST /api/v1/feedback-receipts/{id}/drafts/{draft_id}/send`
+fn send_tracking_draft(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let (actor, writer, _reader) = write_ports(server)?;
+    let tracking_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let draft_id = endpoint
+        .param("draft_id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let body: DraftSendRequest = parse_json(&endpoint)?;
+    let now = now_ms();
+    let command = crate::delivery_send::SendDraftCommand {
+        idempotency_key: body.idempotency_key,
+        company_id: actor.company_id.clone(),
+        tracking_id: tracking_id.to_string(),
+        draft_id: draft_id.to_string(),
+        text_revision: body.text_revision,
+        evidence_revision: body.evidence_revision,
+        target_channel: body.target_channel,
+        actor_id: actor.principal.id.as_str().to_string(),
+        correlation_id: format!("http-{now}"),
+        decided_at: crate::conformance_report::utc_stamp(now),
+    };
+    let outcome = writer
+        .send_draft(&actor.principal, &command, now)
+        .map_err(write_failed)?;
+    json_ok(&DraftSendResponse {
+        send_intent_id: outcome.send_intent_id,
+        registered: outcome.registered,
+        delivery_status: outcome.delivery_status,
+    })
+}
+
+/// `POST /api/v1/delivery-send-intents/{id}/dispatch`
+fn dispatch_tracking_send(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let (actor, writer, _reader) = write_ports(server)?;
+    let intent_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let body: DispatchSendRequest = parse_json(&endpoint)?;
+    let now = now_ms();
+    let receipt = writer
+        .dispatch_send_intent(
+            &crate::file_upload_channel::RegisteredUploadRequest {
+                company_id: actor.company_id.clone(),
+                project_id: body.project_id,
+                channel_id: body.channel_id,
+                intent_id: intent_id.to_string(),
+                actor: actor.principal.clone(),
+                correlation_id: format!("http-{now}"),
+                decided_at: crate::conformance_report::utc_stamp(now),
+            },
+            now,
+        )
+        .map_err(write_failed)?;
+    if receipt.delivery_status != "confirmed" {
+        return Err(RouteError::new(500, "BOD_WRITE_FAILED"));
+    }
+    json_ok(&DispatchSendResponse {
+        send_intent_id: receipt.send_intent_id,
+        channel_id: receipt.channel_id,
+        dest_file: receipt.dest_file,
+        content_sha256: receipt.content_sha256,
+        byte_count: receipt.byte_count,
+        outbound_calls: receipt.outbound_calls,
+        replayed: receipt.replayed,
+        delivery_status: DispatchDeliveryStatus::Confirmed,
+    })
+}
+
+/// `POST /api/v1/delivery-tracking/{id}/corrections`
+fn create_tracking_correction(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let (actor, writer, _reader) = write_ports(server)?;
+    let tracking_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let body: DeliveryCorrectionRequest = parse_json(&endpoint)?;
+    let now = now_ms();
+    let command = crate::delivery_correction::CreateCorrectionCommand {
+        idempotency_key: body.idempotency_key,
+        company_id: actor.company_id.clone(),
+        tracking_id: tracking_id.to_string(),
+        previous_send_intent_id: body.previous_send_intent_id,
+        operation: match body.operation {
+            CorrectionOperationCode::Withdraw => {
+                crate::delivery_correction::CorrectionOperation::Withdraw
+            }
+            CorrectionOperationCode::Supersede => {
+                crate::delivery_correction::CorrectionOperation::Supersede
+            }
+        },
+        reason: body.reason,
+        affected: body.affected,
+        replacement_draft_id: body.replacement_draft_id.unwrap_or_default(),
+        known_downstreams: body.known_downstreams,
+        downstreams_open: body.downstreams_open,
+        actor_id: actor.principal.id.as_str().to_string(),
+        correlation_id: format!("http-{now}"),
+        decided_at: crate::conformance_report::utc_stamp(now),
+    };
+    let outcome = writer
+        .create_correction(&actor.principal, &command, now)
+        .map_err(write_failed)?;
+    if outcome.coverage != "partial" || outcome.status != "open" {
+        return Err(RouteError::new(500, "BOD_WRITE_FAILED"));
+    }
+    let operation = match outcome.operation.as_str() {
+        "withdraw" => CorrectionOperationCode::Withdraw,
+        "supersede" => CorrectionOperationCode::Supersede,
+        _ => return Err(RouteError::new(500, "BOD_WRITE_FAILED")),
+    };
+    json_ok(&DeliveryCorrectionResponse {
+        correction_id: outcome.correction_id,
+        tracking_id: outcome.tracking_id,
+        previous_send_intent_id: outcome.previous_send_intent_id,
+        operation,
+        coverage: CorrectionCoverage::Partial,
+        affected_count: u64::try_from(outcome.affected_count).unwrap_or(u64::MAX),
+        downstream_count: u64::try_from(outcome.downstream_count).unwrap_or(u64::MAX),
+        status: CorrectionStatus::Open,
+        recorded: outcome.recorded,
+        replayed: outcome.replayed,
+        created_at: outcome.created_at,
+    })
+}
+
+/// §11 的写操作加上 dispatch 与更正。顺序与规格 §11 接口表一致，dispatch 接在 send 之后。
 static ROUTES: &[Route<HostServer>] = &[
     Route {
         method: Method::Get,
@@ -322,11 +1547,128 @@ static ROUTES: &[Route<HostServer>] = &[
         handler: read_project_resume,
     },
     Route {
+        method: Method::Get,
+        pattern: "/api/v1/workbench/assignments",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；按当前授权过滤交办。列表空仍 200。未装配主体回 BOD_API_DENIED",
+        contract: Contract {
+            summary: "读取当前主体可见的交办列表",
+            request: None,
+            query: WORKBENCH_PROJECT_QUERY,
+            responses: &[ContractResponse::new(
+                200,
+                "可见交办；`total` 等于 items 条数，越权项目不出现",
+                Some(ContractBody::json(
+                    "AssignmentList",
+                    crate::openapi::schema_of::<crate::workbench_ia::AssignmentList>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: read_workbench_assignments,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/workbench/assignments",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；本切片只开放 import-artifact 与 import-git。其余类型 ASSIGNMENT_TYPE_NOT_OPEN，零写入",
+        contract: Contract {
+            summary: "提交交办：仅已有成果导入可写入",
+            request: Some(ContractBody::json(
+                "WorkbenchAssignmentRequest",
+                crate::openapi::schema_of::<WorkbenchAssignmentRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "已导入（或重放）的跟踪项：稳定 ID 与当前修订",
+                    Some(ContractBody::json(
+                        "WorkbenchAssignmentResponse",
+                        crate::openapi::schema_of::<WorkbenchAssignmentResponse>,
+                    )),
+                ),
+                ContractResponse::new(422, "交办类型本切片未开放，或导入载荷不成立", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: submit_workbench_assignment,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/api/v1/workbench/decisions",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；按当前授权过滤待决。覆盖待核实、发送被拦、回执未知、Question、对账案件；动作只列已 served 入口。列表空仍 200",
+        contract: Contract {
+            summary: "读取当前主体有权处理的待决列表",
+            request: None,
+            query: WORKBENCH_PROJECT_QUERY,
+            responses: &[ContractResponse::new(
+                200,
+                "可见待决；`total` 等于 items 条数，越权项目不出现",
+                Some(ContractBody::json(
+                    "DecisionList",
+                    crate::openapi::schema_of::<crate::workbench_ia::DecisionList>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: read_workbench_decisions,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/workbench/decisions/{id}",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；按当前授权重装待决后派到既有写入口。预期修订冲突 409 且不写；撤权后与不可见同答。投影不改覆盖结论",
+        contract: Contract {
+            summary: "提交一条待决决定",
+            request: Some(ContractBody::json(
+                "WorkbenchDecisionRequest",
+                crate::openapi::schema_of::<WorkbenchDecisionRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "已派发到既有写入口；`replayed` 表示命中同一幂等键",
+                    Some(ContractBody::json(
+                        "WorkbenchDecisionResponse",
+                        crate::openapi::schema_of::<WorkbenchDecisionResponse>,
+                    )),
+                ),
+                ContractResponse::new(409, "预期修订与当前不一致，原决定与业务行未改", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: submit_workbench_decision,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/api/v1/workbench/deliverables",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；按当前授权过滤交付物目标。客户协作者只见本客户。列表空仍 200",
+        contract: Contract {
+            summary: "读取当前主体可见的交付物列表",
+            request: None,
+            query: WORKBENCH_PROJECT_QUERY,
+            responses: &[ContractResponse::new(
+                200,
+                "可见目标；`total` 等于 items 条数，越权项目与兄弟客户不出现",
+                Some(ContractBody::json(
+                    "DeliverableList",
+                    crate::openapi::schema_of::<crate::workbench_ia::DeliverableList>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: read_workbench_deliverables,
+    },
+    Route {
         method: Method::Post,
         pattern: "/api/v1/delivery-tracking/imports",
         auth: Auth::Bearer(DENIED_CODE),
-        note: "只校验本机会话密钥；§34.12 的主体与目标判定未实现。导入权限与发布执行权限分开：\
-               凭此不能部署、不能通知客户。同幂等键不同载荷回 409，重放返回原跟踪项",
+        note: "会话密钥 + 会话主体；经 delivery_write 判项目成员（Submit）。导入权限与发布执行权限分开：\
+               凭此不能部署、不能通知客户。同幂等键不同载荷回 409，重放返回原跟踪项。未装配写端口回 BOD_API_DENIED",
         contract: Contract {
             summary: "导入外部来源并建立交付跟踪项",
             request: Some(ContractBody::json(
@@ -334,21 +1676,24 @@ static ROUTES: &[Route<HostServer>] = &[
                 crate::openapi::schema_of::<DeliveryImportRequest>,
             )),
             query: &[],
-            responses: planned_responses!(
+            responses: &[ContractResponse::new(
+                200,
                 "已建立（或幂等重放命中）的跟踪项：稳定 ID、已关联目标与缺口；`created` 区分首次与重放",
-                "DeliveryImportResponse",
-                crate::openapi::schema_of::<DeliveryImportResponse>
-            ),
-            status: crate::http_router::Implementation::Planned,
+                Some(ContractBody::json(
+                    "DeliveryImportResponse",
+                    crate::openapi::schema_of::<DeliveryImportResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
         },
-        handler: not_implemented,
+        handler: import_tracking,
     },
     Route {
         method: Method::Post,
         pattern: "/api/v1/delivery-tracking/{id}/links",
         auth: Auth::Bearer(DENIED_CODE),
-        note: "只校验本机会话密钥；§34.12 未实现。追加来源或内部工作包关系，按 expected_version 防覆盖；\
-               重复提交返回已有关系而不是第二条",
+        note: "会话密钥 + 会话主体；经 delivery_write 判成员。追加来源或内部工作包关系，按 expected_version 防覆盖；\
+               重复提交返回已有关系而不是第二条。未装配写端口回 BOD_API_DENIED",
         contract: Contract {
             summary: "给跟踪项追加来源或内部工作包关联",
             request: Some(ContractBody::json(
@@ -356,14 +1701,17 @@ static ROUTES: &[Route<HostServer>] = &[
                 crate::openapi::schema_of::<DeliveryLinkRequest>,
             )),
             query: &[],
-            responses: planned_responses!(
+            responses: &[ContractResponse::new(
+                200,
                 "追加结果：关系 ID、是否新建与追加后的版本；重复提交时 `appended=false`",
-                "DeliveryLinkResponse",
-                crate::openapi::schema_of::<DeliveryLinkResponse>
-            ),
-            status: crate::http_router::Implementation::Planned,
+                Some(ContractBody::json(
+                    "DeliveryLinkResponse",
+                    crate::openapi::schema_of::<DeliveryLinkResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
         },
-        handler: not_implemented,
+        handler: append_tracking_link,
     },
     Route {
         method: Method::Get,
@@ -393,8 +1741,8 @@ static ROUTES: &[Route<HostServer>] = &[
         method: Method::Post,
         pattern: "/api/v1/delivery-observations",
         auth: Auth::Bearer(DENIED_CODE),
-        note: "只校验本机会话密钥；§34.12 未实现。与 §34.10 的同一路径合并为一处契约：\
-               按来源序列处理乱序，重复事件只确认一次；只读接入凭据可登记观察但不可部署或通知",
+        note: "会话密钥 + 会话主体；经 delivery_write 判成员。与 §34.10 的同一路径合并为一处契约：\
+               按来源身份反查跟踪项，重复事件只确认一次。未装配写端口回 BOD_API_DENIED",
         contract: Contract {
             summary: "接收部署、回滚或人工补证观察",
             request: Some(ContractBody::json(
@@ -402,21 +1750,24 @@ static ROUTES: &[Route<HostServer>] = &[
                 crate::openapi::schema_of::<DeliveryObservationRequest>,
             )),
             query: &[],
-            responses: planned_responses!(
+            responses: &[ContractResponse::new(
+                200,
                 "观察登记结果与受影响目标的新结论；乱序事件按来源序列落位，不回退已确认结论",
-                "DeliveryObservationResponse",
-                crate::openapi::schema_of::<DeliveryObservationResponse>
-            ),
-            status: crate::http_router::Implementation::Planned,
+                Some(ContractBody::json(
+                    "DeliveryObservationResponse",
+                    crate::openapi::schema_of::<DeliveryObservationResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
         },
-        handler: not_implemented,
+        handler: record_observation,
     },
     Route {
         method: Method::Post,
         pattern: "/api/v1/feedback-receipts/{id}/drafts",
         auth: Auth::Bearer(DENIED_CODE),
-        note: "只校验本机会话密钥；§34.12 未实现。保存草稿**不产生任何出站动作**：\
-               要实现时不得在此路径上调用渠道",
+        note: "会话密钥 + 会话主体；经 delivery_write 判成员。保存草稿**不产生任何出站动作**，\
+               本路径不调用渠道。未装配写端口回 BOD_API_DENIED",
         contract: Contract {
             summary: "为客户目标装配答复草稿（不外发）",
             request: Some(ContractBody::json(
@@ -424,21 +1775,24 @@ static ROUTES: &[Route<HostServer>] = &[
                 crate::openapi::schema_of::<DraftCreateRequest>,
             )),
             query: &[],
-            responses: planned_responses!(
+            responses: &[ContractResponse::new(
+                200,
                 "草稿修订、所依据的证据修订与逐项引用；状态为 draft 或 pending-review",
-                "DraftResponse",
-                crate::openapi::schema_of::<DraftResponse>
-            ),
-            status: crate::http_router::Implementation::Planned,
+                Some(ContractBody::json(
+                    "DraftResponse",
+                    crate::openapi::schema_of::<DraftResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
         },
-        handler: not_implemented,
+        handler: create_tracking_draft,
     },
     Route {
         method: Method::Post,
         pattern: "/api/v1/feedback-receipts/{id}/drafts/{draft_id}/send",
         auth: Auth::Bearer(DENIED_CODE),
-        note: "只校验本机会话密钥；§34.12 未实现。发送必须在命令受理点与出站点各重验一次；\
-               证据失效回 409 并给出可见差异。受理成功只表示意图已登记，渠道结果另查",
+        note: "会话密钥 + 会话主体；发送走 UoW 发布操作人闸门。受理点与出站点各重验一次；\
+               证据失效回 409。受理成功只表示意图已登记，渠道结果另查。未装配写端口回 BOD_API_DENIED",
         contract: Contract {
             summary: "提交草稿发送意图（渠道结果另查）",
             request: Some(ContractBody::json(
@@ -446,14 +1800,69 @@ static ROUTES: &[Route<HostServer>] = &[
                 crate::openapi::schema_of::<DraftSendRequest>,
             )),
             query: &[],
-            responses: planned_responses!(
+            responses: &[ContractResponse::new(
+                200,
                 "已登记的发送意图；`delivery_status` 只能是 unknown——提交成功不等于送达",
-                "DraftSendResponse",
-                crate::openapi::schema_of::<DraftSendResponse>
-            ),
-            status: crate::http_router::Implementation::Planned,
+                Some(ContractBody::json(
+                    "DraftSendResponse",
+                    crate::openapi::schema_of::<DraftSendResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
         },
-        handler: not_implemented,
+        handler: send_tracking_draft,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/delivery-send-intents/{id}/dispatch",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；写宿主按已登记渠道调用 upload_file。请求只带意图与渠道标识，\
+               不含文件字节与目的地路径。入队后撤权或证据变化阻断且零写入；已有回执重放不二写。\
+               未装配写端口回 BOD_API_DENIED",
+        contract: Contract {
+            summary: "按已登记渠道外发已入队的发送意图",
+            request: Some(ContractBody::json(
+                "DispatchSendRequest",
+                crate::openapi::schema_of::<DispatchSendRequest>,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "文件回执：目的地文件名、内容摘要与是否重放；`delivery_status` 只在写出后为 confirmed",
+                Some(ContractBody::json(
+                    "DispatchSendResponse",
+                    crate::openapi::schema_of::<DispatchSendResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: dispatch_tracking_send,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/delivery-tracking/{id}/corrections",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；经 delivery_write 判成员。追加独立更正对象，不改写原答复、\
+               原证据引用或原发送意图。覆盖范围由系统判定为 partial，请求不得自报 coverage。\
+               未装配写端口回 BOD_API_DENIED",
+        contract: Contract {
+            summary: "为跟踪项追加更正对象（不改写原答复）",
+            request: Some(ContractBody::json(
+                "DeliveryCorrectionRequest",
+                crate::openapi::schema_of::<DeliveryCorrectionRequest>,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "已追加（或幂等重放）的更正：覆盖恒为 partial，状态恒为 open；`recorded` 区分首次与重放",
+                Some(ContractBody::json(
+                    "DeliveryCorrectionResponse",
+                    crate::openapi::schema_of::<DeliveryCorrectionResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: create_tracking_correction,
     },
 ];
 
@@ -475,8 +1884,10 @@ pub fn routes() -> &'static [Route<HostServer>] {
 /// 字段与承诺不符。三件事分开记，是为了让「视图说能做」和「这个主体真能做」不能分家。
 pub const ACTION_LINK_SOURCE: &str = "link-source";
 pub const ACTION_DRAFT: &str = "draft";
-/// 发送有对外后果，需要发布操作人授权；不在视图候选里出现直到草稿投影能证明它有草稿可发。
+/// 发送有对外后果，需要发布操作人授权；读模型看见可发草稿之后才进入候选。
 pub const ACTION_SEND: &str = "send";
+pub const ACTION_OBSERVE: &str = "observe";
+pub const ACTION_CORRECT: &str = "correct";
 
 /// 调用面。同一个动作码在两个面上能不能做是不同的：HTTP 看路由是否 `served`，
 /// CLI 看有没有对应子命令。合成一个布尔，就等于把两者都说成「已支持」。
@@ -505,8 +1916,7 @@ pub enum ActionSurface {
 /// 一条跟踪项都还没有的时候跑。上一轮为了让 CLI 面非空把它登记成 `link-source`，
 /// 那是权宜：视图说「你能 link」而命令在 import，两边指的都不是同一件事。
 /// 有真实 CLI 入口的动作码。草稿保存不外发，与 `link` 一样有操作者能跑的命令；
-/// `send` 已落地（7.5.3.5），但要求 Release 且视图候选暂不列——读模型没有草稿可见性，
-/// 列出来会宣称「有草稿可发」而实际可能没有。
+/// `send` 要求 Release，且只在读模型看见可发草稿时进入候选。
 pub const CLI_ENTRIES: &[(&str, &str)] = &[
     (ACTION_LINK_SOURCE, "bod tracking link"),
     (ACTION_DRAFT, "bod tracking draft"),
@@ -563,8 +1973,8 @@ pub fn select_allowed(
         .collect()
 }
 
-/// 动作码 → 承载它的路由。`send` 不在 HTTP 表里：那条路由仍是 planned；
-/// CLI 面已有入口，但读视图候选暂不列（见 `CLI_ENTRIES` 的说明）。
+/// 动作码 → 承载它的路由。`send` 已接线：路由 `served`，候选仍由读模型的
+/// 草稿可见性决定，无草稿时不列。
 const ACTIONS: &[(&str, Method, &str)] = &[
     (
         ACTION_LINK_SOURCE,
@@ -576,7 +1986,58 @@ const ACTIONS: &[(&str, Method, &str)] = &[
         Method::Post,
         "/api/v1/feedback-receipts/{id}/drafts",
     ),
+    (
+        ACTION_SEND,
+        Method::Post,
+        "/api/v1/feedback-receipts/{id}/drafts/{draft_id}/send",
+    ),
 ];
+
+/// 待决可采取动作 ↔ 路由。观察与更正已 served，但不进跟踪项 `ACTIONS`
+/// （那张表回答的是「对这条跟踪项能做什么」，observe/correct 另有入口）。
+const DECISION_ACTIONS: &[(&str, Method, &str)] = &[
+    (
+        ACTION_LINK_SOURCE,
+        Method::Post,
+        "/api/v1/delivery-tracking/{id}/links",
+    ),
+    (
+        ACTION_DRAFT,
+        Method::Post,
+        "/api/v1/feedback-receipts/{id}/drafts",
+    ),
+    (
+        ACTION_SEND,
+        Method::Post,
+        "/api/v1/feedback-receipts/{id}/drafts/{draft_id}/send",
+    ),
+    (
+        ACTION_OBSERVE,
+        Method::Post,
+        "/api/v1/delivery-observations",
+    ),
+    (
+        ACTION_CORRECT,
+        Method::Post,
+        "/api/v1/delivery-tracking/{id}/corrections",
+    ),
+];
+
+/// 待决动作是否已有 served 入口。未登记或仍 planned 都不列。
+pub fn is_served_decision_action(code: &str) -> bool {
+    let Some((_, method, pattern)) = DECISION_ACTIONS.iter().find(|(name, _, _)| *name == code)
+    else {
+        return false;
+    };
+    ROUTES.iter().any(|route| {
+        route.method == *method
+            && route.pattern == *pattern
+            && matches!(
+                route.contract.status,
+                crate::http_router::Implementation::Served
+            )
+    })
+}
 
 /// 该动作码是否已有实现（`x-bod-status=served`）。
 ///
@@ -812,6 +2273,12 @@ pub enum ObservationKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveryObservationRequest {
+    /// CLI 直指跟踪项时给出。给了就**不按来源反查**：命令行上已经点名了跟踪项，
+    /// 再去反查一次只会让「来源没登记」这种无关原因伪装成「找不到跟踪项」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking_id: Option<String>,
+    /// 来源身份反查所属项目。直指跟踪项时该字段只用于归属校验，不再参与反查。
+    #[serde(default)]
     pub project_id: String,
     pub targets: Vec<TargetRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -821,12 +2288,46 @@ pub struct DeliveryObservationRequest {
     /// 来源内的单调序号，从 1 开始。重复序号回 409，不回 200。
     pub source_sequence: u64,
     pub kind: ObservationKind,
+    /// 来源类别覆盖。缺省按类别推导（部署/回滚是 `connector`，人工补证是 `manual`）。
+    /// CLI 允许显式声明「这是人工观察」，因此需要一个显式入口。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+    /// 部署修订标识。与 `digest` 是两件事：这是「哪个版本」，那是「内容什么样」。
+    /// 缺省时取制品修订；两者都没有就留空——空表示不主张「同一版本」，不是猜一个。
+    #[serde(default)]
+    pub revision: String,
+    /// 显式来源定位串（CLI / 工作台直填）。
+    ///
+    /// 连接器事件用 `source` 的对象身份定位；命令行只有一个「来源引用」字符串，
+    /// 它既不是 URL 也不是提供方对象 ID，所以单独给一个字段，而不是塞进
+    /// `source.url` 或 `source.object_id`——塞进去会让库里的来源类别写着 `manual`
+    /// 却带着一个 URL，或者在连接器路径上把定位串当成对象身份。
+    /// 显式给出时优先于从 `source` 派生的定位串。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+    /// 显式来源修订（CLI / 工作台直填）。仅 `source_kind = connector` 时有意义。
+    /// 显式给出时优先于 `source.digest` / `source.object_id`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    /// 委任（持续观察）ID。一次性补证不给。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_id: Option<String>,
+    /// 调用方的关联 ID；缺省由宿主生成。同一次动作的拒绝与回执要靠它串成一条链。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// 判定时刻（审计用）；缺省取宿主当前时刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
     /// 观察正文或说明；人工补证必须写清授权范围与复验依据。
     pub note: String,
     pub idempotency_key: String,
 }
 
 /// 观察登记结果。
+///
+/// 前三个字段是连接器视角（改没改判定）；从 `target_id` 起是**写入回执**：这次到底
+/// 记了哪一行、是不是重放、跟踪项版本是多少。CLI 直连时打印的就是后者，宿主化之后
+/// 如果只回 `applied`，命令行就只能靠再读一次库去猜版本——那是另一个时刻的版本。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveryObservationResponse {
@@ -834,6 +2335,19 @@ pub struct DeliveryObservationResponse {
     /// `false` 表示该序号已处理过（重复事件），本次没有改变任何结论。
     pub applied: bool,
     pub affected_targets: Vec<TargetCoverage>,
+    /// 这次写入落在哪个目标行（`delivery_targets.target_id`）。
+    pub target_id: String,
+    /// 这次是否真的新增了一行观察。同一事实已存在时为 `false`。
+    pub recorded: bool,
+    /// 本次是否为幂等键重放。
+    pub replayed: bool,
+    /// 恒为 `false`：写入口不产生授权（§34.12 未实现）。
+    pub authorized: bool,
+    /// 写入后的跟踪项版本。观察不推进版本，所以它等于写入前的版本。
+    pub version: u64,
+    /// 回滚观察触发的自动更正（P8 6.2）；没有可追加的更正时缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -926,23 +2440,210 @@ pub struct DraftSendResponse {
     pub delivery_status: DeliveryStatus,
 }
 
+// ---------------------------------------------------------------------------
+// POST /api/v1/delivery-send-intents/{id}/dispatch
+// ---------------------------------------------------------------------------
+
+/// 外调请求。意图 ID 在路径上；目的地目录只在渠道登记时绑定。
+///
+/// 没有 `path` / `bytes` / `digest`：正文由宿主按草稿写出，客户端不得把文件
+/// 字节当作权威载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchSendRequest {
+    pub project_id: String,
+    /// 已登记的本地文件渠道实例，不是令牌，也不是目录路径。
+    pub channel_id: String,
+}
+
+/// 外调成功后的渠道状态。与受理点的 `DeliveryStatus::Unknown` 分开：
+/// 走到这份响应说明文件已经按回执写出（或重放已有回执）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DispatchDeliveryStatus {
+    Confirmed,
+}
+
+/// 文件外调回执。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchSendResponse {
+    pub send_intent_id: String,
+    pub channel_id: String,
+    pub dest_file: String,
+    pub content_sha256: String,
+    pub byte_count: u64,
+    pub outbound_calls: u32,
+    /// `true` 表示命中已有回执，本次没有第二次写出。
+    pub replayed: bool,
+    pub delivery_status: DispatchDeliveryStatus,
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/delivery-tracking/{id}/corrections
+// ---------------------------------------------------------------------------
+
+/// 更正操作。撤回与替代是两种不同的对象，不能合成一个「改一下」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CorrectionOperationCode {
+    Withdraw,
+    Supersede,
+}
+
+/// 覆盖范围。取值只有 `partial`：没有渠道登记表时任何下游列表都不能证明穷举。
+///
+/// 调用方**没有** coverage 字段；这个枚举只出现在响应里。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CorrectionCoverage {
+    Partial,
+}
+
+/// 更正状态。没有渠道回执时恒为 open，不能写成 confirmed 或 complete。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum CorrectionStatus {
+    Open,
+}
+
+/// 更正请求。跟踪项 ID 在路径上；Company 由会话主体解析。
+///
+/// 没有 `coverage`：覆盖范围由系统判定。没有文件字节。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryCorrectionRequest {
+    /// 被更正的已受理发送意图。
+    pub previous_send_intent_id: String,
+    pub operation: CorrectionOperationCode,
+    pub reason: String,
+    /// 受影响目标；未点名的客户结论保持原值。
+    pub affected: Vec<TargetRef>,
+    /// supersede 必填；withdraw 必须省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_draft_id: Option<String>,
+    /// 已知下游坐标。只生成待通知行，不参与覆盖判定。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_downstreams: Vec<String>,
+    /// 还有列不出来的下游。同样不参与覆盖判定。
+    #[serde(default)]
+    pub downstreams_open: bool,
+    pub idempotency_key: String,
+}
+
+/// 更正追加结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryCorrectionResponse {
+    pub correction_id: String,
+    pub tracking_id: String,
+    pub previous_send_intent_id: String,
+    pub operation: CorrectionOperationCode,
+    pub coverage: CorrectionCoverage,
+    pub affected_count: u64,
+    pub downstream_count: u64,
+    pub status: CorrectionStatus,
+    /// `true` 表示本次写入了新行。
+    pub recorded: bool,
+    /// `true` 表示命中已有回执，没有第二条更正。
+    pub replayed: bool,
+    pub created_at: String,
+}
+
+/// 待决提交。动作必须是该条目当前 `available_actions` 里已 served 的码。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkbenchDecisionRequest {
+    pub action: String,
+    /// 打开待决时看到的修订。与当前不一致回 409，不写。
+    pub expected_revision: String,
+    pub idempotency_key: String,
+    /// 观察补证备注；`observe` + 人工补证时必填。
+    #[serde(default)]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// 部署修订标识，与 `digest` 是两件事：`digest` 是这个版本的**内容摘要**，
+    /// `revision` 是**哪个版本**。两者缺一，就没法判「同一版本出现两份摘要」。
+    ///
+    /// 缺省（或空串）表示调用方不声称版本：判据自动退回「只记摘要」，不自行把
+    /// 摘要填进版本——拿摘要冒充版本会让 `delivery_tracking::digest_conflict`
+    /// 永远返回 `None`（版本各不相同的观察当然只有一份摘要），冲突就再也报不出来。
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_revision: Option<String>,
+}
+
+/// 待决提交结果。副作用已走既有写入口。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkbenchDecisionResponse {
+    pub decision_id: String,
+    pub action: String,
+    pub replayed: bool,
+    /// `true` 表示本次写入口记了一笔；重放为 `false`。
+    pub dispatched: bool,
+}
+
+/// 交办提交。`kind` 闸门在写入之前。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkbenchAssignmentRequest {
+    pub kind: crate::workbench_ia::AssignmentFormKind,
+    pub project_id: String,
+    pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceRef>,
+    #[serde(default)]
+    pub targets: Vec<TargetRef>,
+    #[serde(default)]
+    pub acceptance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    /// 宿主本地仓库路径；仅 `import-git`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+}
+
+/// 交办写入结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkbenchAssignmentResponse {
+    pub kind: crate::workbench_ia::AssignmentFormKind,
+    pub tracking_id: String,
+    pub created: bool,
+    pub version: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 路由表必须覆盖规格 §11 的 6 个操作，且路径都在产品前缀下。
+    /// 路由表必须覆盖规格 §11 的写操作与 dispatch，且路径都在产品前缀下。
     #[test]
     fn every_route_sits_under_the_product_prefix() {
         for (method, path) in [
             (Method::Post, "/api/v1/delivery-tracking/imports"),
             (Method::Post, "/api/v1/delivery-tracking/{id}/links"),
             (Method::Get, "/api/v1/delivery-tracking/{id}"),
+            (Method::Get, "/api/v1/workbench/assignments"),
+            (Method::Post, "/api/v1/workbench/assignments"),
+            (Method::Get, "/api/v1/workbench/decisions"),
+            (Method::Post, "/api/v1/workbench/decisions/{id}"),
+            (Method::Get, "/api/v1/workbench/deliverables"),
             (Method::Post, "/api/v1/delivery-observations"),
             (Method::Post, "/api/v1/feedback-receipts/{id}/drafts"),
             (
                 Method::Post,
                 "/api/v1/feedback-receipts/{id}/drafts/{draft_id}/send",
             ),
+            (Method::Post, "/api/v1/delivery-send-intents/{id}/dispatch"),
+            (Method::Post, "/api/v1/delivery-tracking/{id}/corrections"),
         ] {
             assert!(
                 routes()
@@ -962,6 +2663,84 @@ mod tests {
                 "{} 缺鉴权理由",
                 route.pattern
             );
+        }
+    }
+
+    fn instantiate_pattern(pattern: &str) -> String {
+        pattern
+            .replace("{id}", "item-1")
+            .replace("{draft_id}", "draft-1")
+    }
+
+    /// 3.7：新 POST 必须命中路由表，不能靠 `handle` 按路径分支。
+    #[test]
+    fn served_write_posts_match_the_route_table() {
+        for route in routes() {
+            if route.method != Method::Post {
+                continue;
+            }
+            let path = instantiate_pattern(route.pattern);
+            match crate::http_router::match_route(
+                routes(),
+                &crate::http_router::Request::new("POST", &path),
+            ) {
+                crate::http_router::Match::Found { route: hit, .. } => {
+                    assert_eq!(hit.pattern, route.pattern, "POST {path} 应命中声明的模式");
+                }
+                _ => panic!("POST {path} 必须出现在路由表里"),
+            }
+        }
+    }
+
+    /// 3.7：`GET /delivery-tracking/imports` 不得被 `{id}` 吃成「查 id=imports」。
+    #[test]
+    fn get_imports_is_not_captured_as_a_tracking_id() {
+        let request = crate::http_router::Request::new("GET", "/api/v1/delivery-tracking/imports");
+        assert!(
+            matches!(
+                crate::http_router::match_route(routes(), &request),
+                crate::http_router::Match::MethodMismatch
+            ),
+            "静态 POST 占用 imports 时，GET 必须是方法不符，不能回落成查跟踪项"
+        );
+        match crate::http_router::match_route(
+            routes(),
+            &crate::http_router::Request::new("GET", "/api/v1/delivery-tracking/track-7"),
+        ) {
+            crate::http_router::Match::Found { route, params } => {
+                assert_eq!(route.pattern, "/api/v1/delivery-tracking/{id}");
+                assert_eq!(params, vec![("id", "track-7".to_string())]);
+            }
+            _ => panic!("路径没被静态占用时，参数路由应照常命中"),
+        }
+    }
+
+    /// 写专用路径上 GET 一律方法不符：对外 404，对内不是「查到了 id」。
+    #[test]
+    fn get_on_write_only_paths_is_method_mismatch() {
+        for route in routes() {
+            if route.method != Method::Post {
+                continue;
+            }
+            if routes()
+                .iter()
+                .any(|other| other.method == Method::Get && other.pattern == route.pattern)
+            {
+                continue;
+            }
+            let path = instantiate_pattern(route.pattern);
+            match crate::http_router::match_route(
+                routes(),
+                &crate::http_router::Request::new("GET", &path),
+            ) {
+                crate::http_router::Match::MethodMismatch => {}
+                crate::http_router::Match::Found { route: hit, params } => {
+                    panic!("GET {path} 不得命中 {}（params={params:?}）", hit.pattern);
+                }
+                crate::http_router::Match::NotFound => {
+                    panic!("GET {path} 必须是方法不符，不能当路径不存在");
+                }
+            }
         }
     }
 
@@ -1022,13 +2801,20 @@ mod tests {
         }
     }
 
-    /// 唯一可能的送达状态就是 unknown：schema 自己把「不许推断成功」写死。
+    /// 受理点只能报 unknown；外调成功才有 confirmed，两套枚举不能互转。
     #[test]
     fn delivery_status_cannot_claim_success() {
         let rendered = serde_json::to_value(DraftStatus::Draft).expect("应可序列化");
         assert_eq!(rendered, serde_json::json!("draft"));
         let unknown = serde_json::to_value(DeliveryStatus::Unknown).expect("应可序列化");
         assert_eq!(unknown, serde_json::json!("unknown"));
+        let confirmed =
+            serde_json::to_value(DispatchDeliveryStatus::Confirmed).expect("应可序列化");
+        assert_eq!(confirmed, serde_json::json!("confirmed"));
+        let partial = serde_json::to_value(CorrectionCoverage::Partial).expect("应可序列化");
+        assert_eq!(partial, serde_json::json!("partial"));
+        let open = serde_json::to_value(CorrectionStatus::Open).expect("应可序列化");
+        assert_eq!(open, serde_json::json!("open"));
     }
 
     /// 动作码必须对得上真实路由：码与路径分家，视图就会推荐一个 404。
@@ -1040,16 +2826,12 @@ mod tests {
                 .filter(|route| route.method == *method && route.pattern == *pattern)
                 .count();
             assert_eq!(found, 1, "动作 {code} 指向的路由 {pattern} 不存在或不唯一");
-            assert_eq!(
-                is_served_action(code),
-                Some(false),
-                "{code} 当前应为 planned"
-            );
+            assert_eq!(is_served_action(code), Some(true), "{code} 当前应为 served");
         }
         assert_eq!(
             is_served_action("send"),
-            None,
-            "未登记的动作码必须返回 None"
+            Some(true),
+            "send 路由已 served，必须登记"
         );
         assert_eq!(
             is_served_action("link-soruce"),
@@ -1076,6 +2858,32 @@ mod tests {
         }))
         .expect_err("未知字段必须被拒绝");
         assert!(err.to_string().contains("tenant"), "{err}");
+
+        let err = serde_json::from_value::<DispatchSendRequest>(serde_json::json!({
+            "project_id": "p1",
+            "channel_id": "ch-1",
+            "path": "/tmp/out",
+            "bytes": "not-allowed"
+        }))
+        .expect_err("目的地路径与文件字节必须被拒绝");
+        assert!(
+            err.to_string().contains("path") || err.to_string().contains("unknown field"),
+            "{err}"
+        );
+
+        let err = serde_json::from_value::<DeliveryCorrectionRequest>(serde_json::json!({
+            "previous_send_intent_id": "si-1",
+            "operation": "withdraw",
+            "reason": "依据撤回",
+            "affected": [{"customer_id": "customer-a", "environment": "prod"}],
+            "idempotency_key": "k-correct-1",
+            "coverage": "complete"
+        }))
+        .expect_err("调用方不得自报覆盖范围");
+        assert!(
+            err.to_string().contains("coverage") || err.to_string().contains("unknown field"),
+            "{err}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1143,7 +2951,12 @@ mod tests {
 
     fn read_as(id: &str, tracking_id: &str) -> Result<DeliveryTrackingView, RouteError> {
         let reader = crate::store::read_port::StoreTrackingRead::new(store_with_two_customers());
-        evaluate_read(&actor(id), &reader, tracking_id)
+        evaluate_read(
+            &actor(id),
+            &reader,
+            tracking_id,
+            &available_on(ActionSurface::Http),
+        )
     }
 
     /// 项目成员看到全部目标与全部证据：阶段二整体放行，阶段四不适用。
@@ -1153,6 +2966,29 @@ mod tests {
         assert_eq!(view.targets.len(), 2, "两个客户的目标都要在");
         assert_eq!(view.evidence.len(), 2, "两条证据都要在");
         assert_eq!(view.version, 3, "版本取库里的 resource_version");
+        assert!(
+            view.allowed_actions
+                .iter()
+                .any(|action| action == ACTION_LINK_SOURCE),
+            "HTTP 面已 served 时成员应看到 link-source：{:?}",
+            view.allowed_actions
+        );
+        assert!(
+            !view
+                .allowed_actions
+                .iter()
+                .any(|action| action == ACTION_DRAFT),
+            "待核实目标不得列出 draft：{:?}",
+            view.allowed_actions
+        );
+        assert!(
+            !view
+                .allowed_actions
+                .iter()
+                .any(|action| action == ACTION_SEND),
+            "无草稿时不得列出 send：{:?}",
+            view.allowed_actions
+        );
     }
 
     /// 客户协作者只见本客户的目标，且证据时间线一并收窄。
@@ -1234,8 +3070,13 @@ mod tests {
 
     #[test]
     fn unreadable_facts_are_503_and_never_an_empty_snapshot() {
-        let err = evaluate_read(&actor("user-dev"), &UnreadableFacts, "tracking-1")
-            .expect_err("装配失败必须报错");
+        let err = evaluate_read(
+            &actor("user-dev"),
+            &UnreadableFacts,
+            "tracking-1",
+            &available_on(ActionSurface::Http),
+        )
+        .expect_err("装配失败必须报错");
         assert_eq!(err.status, 503, "取不到事实是服务方的问题，不是权限问题");
         assert_eq!(err.code, "BOD_FACTS_UNAVAILABLE");
     }
@@ -1268,8 +3109,13 @@ mod tests {
         let reader = RevokedFacts(crate::store::read_port::StoreTrackingRead::new(
             store_with_two_customers(),
         ));
-        let err =
-            evaluate_read(&actor("user-dev"), &reader, "tracking-1").expect_err("撤权后不得读视图");
+        let err = evaluate_read(
+            &actor("user-dev"),
+            &reader,
+            "tracking-1",
+            &available_on(ActionSurface::Http),
+        )
+        .expect_err("撤权后不得读视图");
         assert_eq!(err.status, 401);
         assert_eq!(err.code, "BOD_API_DENIED");
     }
@@ -1342,6 +3188,1863 @@ mod tests {
             Reply::Upgrade { .. } => panic!("读取产出的是普通响应，不是长连接"),
         }
     }
+
+    fn post_endpoint(
+        path: &str,
+        params: Vec<(&'static str, String)>,
+        body: serde_json::Value,
+    ) -> EndpointRequest {
+        let mut request = crate::http_router::Request::new("POST", path);
+        request.body = body.to_string();
+        EndpointRequest { request, params }
+    }
+
+    fn import_body() -> serde_json::Value {
+        serde_json::json!({
+            "project_id": "project-1",
+            "source": {
+                "connection_id": "gh-1",
+                "object_type": "pull-request",
+                "object_id": "PR_kw318",
+                "url": "acme/web#318",
+                "observed_at": "2026-11-29T12:00:00Z"
+            },
+            "targets": [{"customer_id": "acme", "environment": "prod"}],
+            "acceptance": "登录偶发 500",
+            "idempotency_key": "k-http-1"
+        })
+    }
+
+    /// 只装配读取时 POST 与未装配同答：写端口缺失是装配问题，不是 501。
+    #[test]
+    fn a_read_only_mount_denies_writes_as_unassembled() {
+        let descriptor = std::env::temp_dir().join(format!(
+            "bod-delivery-api-ro-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let server = HostServer::bind("127.0.0.1:0", &descriptor, 0)
+            .expect("应可绑定")
+            .with_delivery(
+                std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(
+                    store_with_two_customers(),
+                )),
+                actor("user-dev"),
+            );
+        let endpoint = post_endpoint(
+            "/api/v1/delivery-tracking/imports",
+            Vec::new(),
+            import_body(),
+        );
+        let err = match import_tracking(&server, endpoint) {
+            Err(err) => err,
+            Ok(_) => panic!("未装配写端口不得受理导入"),
+        };
+        assert_eq!(err.status, 401);
+        assert_eq!(err.code, "BOD_API_DENIED");
+    }
+
+    /// 可写装配后导入真的落行：这是 served 的证明，不是契约上的声明。
+    #[test]
+    fn a_writable_mount_imports_a_source_into_the_store() {
+        let store = crate::store::SqliteStore::in_memory(&config()).expect("内存库应可打开");
+        store
+            .execute_batch_for_test(
+                "INSERT INTO project_members (
+                     company_id, project_id, principal_id, kind, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'project-1', 'user-dev', 'user', 1, 1, 1000);",
+            )
+            .expect("成员夹具应写入");
+        let descriptor = std::env::temp_dir().join(format!(
+            "bod-delivery-api-wr-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store));
+        let server = HostServer::bind("127.0.0.1:0", &descriptor, 0)
+            .expect("应可绑定")
+            .with_writable_delivery(port.clone(), port, actor("user-dev"));
+        let endpoint = post_endpoint(
+            "/api/v1/delivery-tracking/imports",
+            Vec::new(),
+            import_body(),
+        );
+        let reply = import_tracking(&server, endpoint).expect("成员导入应成功");
+        let tracking_id = match reply {
+            Reply::Json { status, value } => {
+                assert_eq!(status, 200);
+                assert_eq!(value["created"], true);
+                value["tracking_id"]
+                    .as_str()
+                    .expect("响应必有跟踪项")
+                    .to_string()
+            }
+            Reply::Upgrade { .. } => panic!("导入产出的是普通响应"),
+        };
+        let view = evaluate_read(
+            server.delivery_actor().expect("已装配主体"),
+            server.tracking_read().expect("已装配读端口"),
+            &tracking_id,
+            &write_surface_entries(&server),
+        )
+        .expect("导入后应可读回");
+        assert_eq!(view.tracking_id, tracking_id);
+        assert_eq!(view.project_id, "project-1");
+    }
+
+    fn writable_mount() -> (
+        HostServer,
+        std::sync::Arc<crate::store::read_port::StoreTrackingRead>,
+    ) {
+        let store = crate::store::SqliteStore::in_memory(&config()).expect("内存库应可打开");
+        store
+            .execute_batch_for_test(
+                "INSERT INTO project_members (
+                     company_id, project_id, principal_id, kind, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'project-1', 'user-dev', 'user', 1, 1, 1000);",
+            )
+            .expect("成员夹具应写入");
+        let descriptor = std::env::temp_dir().join(format!(
+            "bod-delivery-api-idemp-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store));
+        let server = HostServer::bind("127.0.0.1:0", &descriptor, 0)
+            .expect("应可绑定")
+            .with_writable_delivery(port.clone(), port.clone(), actor("user-dev"));
+        (server, port)
+    }
+
+    fn json_of(reply: Reply) -> (u16, serde_json::Value) {
+        match reply {
+            Reply::Json { status, value } => (status, value),
+            Reply::Upgrade { .. } => panic!("写操作产出的是普通响应"),
+        }
+    }
+
+    fn count_rows(port: &crate::store::read_port::StoreTrackingRead, table: &str) -> i64 {
+        port.with_store_mut(|store| {
+            store
+                .read_connection()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .map_err(crate::store::StoreError::Sql)
+        })
+        .expect("计数应可读")
+    }
+
+    fn import_json(
+        server: &HostServer,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), RouteError> {
+        import_tracking(
+            server,
+            post_endpoint("/api/v1/delivery-tracking/imports", Vec::new(), body),
+        )
+        .map(json_of)
+    }
+
+    fn get_json(server: &HostServer, tracking_id: &str) -> serde_json::Value {
+        let endpoint = EndpointRequest {
+            request: crate::http_router::Request::new(
+                "GET",
+                &format!("/api/v1/delivery-tracking/{tracking_id}"),
+            ),
+            params: vec![("id", tracking_id.to_string())],
+        };
+        json_of(read_tracking(server, endpoint).expect("导入后应可读")).1
+    }
+
+    fn link_body(work_package: &str, expected_version: u64, key: &str) -> serde_json::Value {
+        serde_json::json!({
+            "work_package_revision": work_package,
+            "targets": [],
+            "expected_version": expected_version,
+            "idempotency_key": key
+        })
+    }
+
+    /// 同键同载荷重放返回首次跟踪项，不建第二条。
+    #[test]
+    fn http_import_replays_the_first_tracking_item() {
+        let (server, port) = writable_mount();
+        let (status, first) = import_json(&server, import_body()).expect("首次导入应成功");
+        assert_eq!(status, 200);
+        assert_eq!(first["created"], true);
+        let tracking_id = first["tracking_id"]
+            .as_str()
+            .expect("首次导入返回跟踪项")
+            .to_string();
+
+        let (status, replay) = import_json(&server, import_body()).expect("同键重放应成功");
+        assert_eq!(status, 200);
+        assert_eq!(
+            replay["tracking_id"].as_str(),
+            Some(tracking_id.as_str()),
+            "重放必须交回首次跟踪项"
+        );
+        assert_eq!(replay["created"], false, "重放不得声称本次新建：{replay}");
+        assert_eq!(count_rows(&port, "delivery_tracking"), 1);
+        assert_eq!(count_rows(&port, "delivery_command_receipts"), 1);
+    }
+
+    /// 同键换载荷是冲突，不是第二条导入。
+    #[test]
+    fn http_import_rejects_the_same_key_with_another_payload() {
+        let (server, port) = writable_mount();
+        import_json(&server, import_body()).expect("首次导入应成功");
+        let mut other = import_body();
+        other["source"]["object_id"] = serde_json::json!("PR_other");
+        let err = match import_json(&server, other) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("同键异载荷不得受理：{value}"),
+        };
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "IDEMPOTENCY_KEY_REUSED_WITH_OTHER_PAYLOAD");
+        assert_eq!(count_rows(&port, "delivery_tracking"), 1);
+        assert_eq!(count_rows(&port, "delivery_command_receipts"), 1);
+    }
+
+    /// 过期 `expected_version` 什么都不写：工作包、版本、回执都保持拒绝前的样子。
+    #[test]
+    fn http_link_stale_expected_version_writes_nothing() {
+        let (server, port) = writable_mount();
+        let (_, imported) = import_json(&server, import_body()).expect("导入应成功");
+        let tracking_id = imported["tracking_id"]
+            .as_str()
+            .expect("导入返回跟踪项")
+            .to_string();
+        let version = get_json(&server, &tracking_id)["version"]
+            .as_u64()
+            .expect("视图带当前版本");
+
+        let post_link = |work_package: &str, expected: u64, key: &str| {
+            append_tracking_link(
+                &server,
+                post_endpoint(
+                    &format!("/api/v1/delivery-tracking/{tracking_id}/links"),
+                    vec![("id", tracking_id.clone())],
+                    link_body(work_package, expected, key),
+                ),
+            )
+        };
+
+        let (status, linked) =
+            json_of(post_link("wp-17", version, "k-link-1").expect("首次关联应成功"));
+        assert_eq!(status, 200);
+        assert_eq!(linked["appended"], true);
+        let after = linked["version"].as_u64().expect("关联返回新版本");
+        assert!(after > version, "追加成功必须推进版本：{linked}");
+
+        let err = match post_link("wp-99", version, "k-link-stale") {
+            Err(err) => err,
+            Ok(reply) => panic!("过期版本不得受理：{:?}", json_of(reply)),
+        };
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "LINK_VERSION_CONFLICT");
+
+        let view = server
+            .tracking_read()
+            .expect("已装配读端口")
+            .tracking_view("company-1", &tracking_id)
+            .expect("读视图")
+            .expect("跟踪项仍在");
+        assert_eq!(view.tracking.resource_version, after as i64);
+        assert_eq!(view.work_packages.len(), 1, "被拒的工作包不得留下");
+        assert_eq!(view.work_packages[0].work_package_revision, "wp-17");
+        assert_eq!(
+            count_rows(&port, "delivery_command_receipts"),
+            2,
+            "被拒绝的关联不得留下回执（导入 1 + 首次关联 1）"
+        );
+    }
+
+    /// HTTP 写下的回执，CLI 同源入口（`UnitOfWork::import_delivery_source`）能重放。
+    /// 5.x 才把 CLI 改成打宿主；在此之前两条入口已经共享同一张回执表。
+    #[test]
+    fn cli_import_replays_the_http_receipt() {
+        let (server, port) = writable_mount();
+        let (_, first) = import_json(&server, import_body()).expect("HTTP 首次导入");
+        let tracking_id = first["tracking_id"]
+            .as_str()
+            .expect("HTTP 导入返回跟踪项")
+            .to_string();
+
+        let command = crate::delivery_source::ImportSourceCommand {
+            idempotency_key: "k-http-1".to_string(),
+            company_id: "company-1".to_string(),
+            project_id: "project-1".to_string(),
+            connection_id: "gh-1".to_string(),
+            object_type: Some("pull-request".to_string()),
+            provider_object_id: Some("PR_kw318".to_string()),
+            locator: "acme/web#318".to_string(),
+            title: "acme/web#318".to_string(),
+            requirement: "登录偶发 500".to_string(),
+            owner_id: "user-dev".to_string(),
+            new_tracking_id: String::new(),
+            new_source_id: String::new(),
+            new_candidate_id: String::new(),
+            imported_by: "user-dev".to_string(),
+            correlation_id: "cli-replay".to_string(),
+            decided_at: "2026-11-29T12:00:00Z".to_string(),
+        }
+        .with_derived_ids();
+        let outcome = port
+            .with_store_mut(|store| {
+                let uow = store.transaction()?;
+                let outcome = uow.import_delivery_source(&command, 2_000)?;
+                uow.commit()?;
+                Ok(outcome)
+            })
+            .expect("CLI 同源入口应命中 HTTP 回执");
+        assert!(outcome.replayed, "同键同载荷必须是重放：{outcome:?}");
+        assert_eq!(outcome.tracking_id.as_deref(), Some(tracking_id.as_str()));
+        assert_eq!(count_rows(&port, "delivery_tracking"), 1);
+        assert_eq!(count_rows(&port, "delivery_command_receipts"), 1);
+    }
+
+    const CHANNEL: &str = "channel-acme";
+
+    fn dest_dir() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "bod-http-dispatch-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).expect("目的地目录应可创建");
+        path
+    }
+
+    fn dest_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("目的地应可读")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn writable_dispatch_mount(
+        dest: &std::path::Path,
+    ) -> (
+        HostServer,
+        std::sync::Arc<crate::store::read_port::StoreTrackingRead>,
+    ) {
+        let store = crate::store::SqliteStore::in_memory(&config()).expect("内存库应可打开");
+        store
+            .execute_batch_for_test(
+                "INSERT INTO delivery_tracking (
+                     tracking_id, company_id, project_id, title, resource_version,
+                     created_at_ms, updated_at_ms)
+                 VALUES ('tracking-1', 'company-1', 'project-1', '客户 A 的修复', 1, 1000, 1000);
+                 INSERT INTO delivery_targets (
+                     target_id, company_id, tracking_id, customer_id, environment,
+                     acceptance, switch_state, population_known, created_at_ms, updated_at_ms)
+                 VALUES ('target-a', 'company-1', 'tracking-1', 'customer-a', 'prod',
+                         '验收条款', 'synced', 1, 1000, 1000);
+                 INSERT INTO delivery_observations (
+                     observation_id, company_id, tracking_id, target_id, kind, source_kind,
+                     source_ref, revision, actor_id, authorized, observed_at, observed_at_ms,
+                     recorded_at_ms)
+                 VALUES ('obs-a', 'company-1', 'tracking-1', 'target-a', 'deployment', 'connector',
+                         'conn-a', 'rev-a', 'user-dev', 1, '2026-11-20T00:00:00Z', 1000, 1000);
+                 INSERT INTO project_members (
+                     company_id, project_id, principal_id, kind, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'project-1', 'user-dev', 'user', 1, 1, 1000);
+                 INSERT INTO release_operators (
+                     company_id, principal_id, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'user-dev', 1, 1, 1000);
+                 INSERT INTO grants (
+                     principal_id, company_id, project_id, permission, revision, active)
+                 VALUES ('user-dev', 'company-1', 'project-1', 'ManageScope', 1, 1);",
+            )
+            .expect("发送夹具应写入");
+        let descriptor = std::env::temp_dir().join(format!(
+            "bod-delivery-api-dispatch-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store));
+        port.with_store_mut(|store| {
+            let principal = crate::authorization::Principal {
+                id: crate::domain::DomainId::new("user-dev"),
+                kind: crate::authorization::PrincipalKind::User,
+                claimed_roles: Vec::new(),
+            };
+            let scope = crate::domain::Scope {
+                company_id: crate::domain::DomainId::new("company-1"),
+                project_id: Some(crate::domain::DomainId::new("project-1")),
+                issue_id: None,
+            };
+            let command = crate::file_upload_channel::FileChannelCommand {
+                scope: &scope,
+                channel_id: CHANNEL,
+                actor: &principal,
+                correlation_id: "corr-register",
+                at: "2026-11-29T12:00:00Z",
+                at_ms: 1,
+            };
+            let observation = crate::repository_identity::DirectoryObservation::capture(dest)
+                .expect("目的地应可观察");
+            let result = store
+                .register_file_upload_channel(&command, &observation)
+                .expect("渠道应可登记");
+            assert!(matches!(
+                result,
+                crate::file_upload_channel::FileChannelMutation::Registered
+                    | crate::file_upload_channel::FileChannelMutation::Replay
+            ));
+            Ok(())
+        })
+        .expect("渠道登记应成功");
+        let server = HostServer::bind("127.0.0.1:0", &descriptor, 0)
+            .expect("应可绑定")
+            .with_writable_delivery(port.clone(), port.clone(), actor("user-dev"));
+        (server, port)
+    }
+
+    fn dispatch_body() -> serde_json::Value {
+        serde_json::json!({
+            "project_id": "project-1",
+            "channel_id": CHANNEL
+        })
+    }
+
+    fn dispatch_json(
+        server: &HostServer,
+        intent: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), RouteError> {
+        dispatch_tracking_send(
+            server,
+            post_endpoint(
+                &format!("/api/v1/delivery-send-intents/{intent}/dispatch"),
+                vec![("id", intent.to_string())],
+                body,
+            ),
+        )
+        .map(json_of)
+    }
+
+    fn draft_then_send(server: &HostServer) -> String {
+        let (status, draft) = json_of(
+            create_tracking_draft(
+                server,
+                post_endpoint(
+                    "/api/v1/feedback-receipts/tracking-1/drafts",
+                    vec![("id", "tracking-1".to_string())],
+                    serde_json::json!({
+                        "target": {"customer_id": "customer-a", "environment": "prod"},
+                        "purpose": "fixed-notice",
+                        "evidence_revision": "",
+                        "references": [],
+                        "gaps": [],
+                        "text": "已修复"
+                    }),
+                ),
+            )
+            .expect("草稿应可保存"),
+        );
+        assert_eq!(status, 200, "{draft}");
+        let draft_id = draft["draft_id"].as_str().expect("草稿 ID").to_string();
+        let revision = draft["revision"].as_u64().expect("草稿修订");
+        let evidence = draft["evidence_revision"]
+            .as_str()
+            .expect("证据修订")
+            .to_string();
+        let (status, sent) = json_of(
+            send_tracking_draft(
+                server,
+                post_endpoint(
+                    &format!("/api/v1/feedback-receipts/tracking-1/drafts/{draft_id}/send"),
+                    vec![("id", "tracking-1".to_string()), ("draft_id", draft_id)],
+                    serde_json::json!({
+                        "text_revision": revision,
+                        "evidence_revision": evidence,
+                        "target_channel": CHANNEL,
+                        "idempotency_key": "k-send-1"
+                    }),
+                ),
+            )
+            .expect("发送应受理"),
+        );
+        assert_eq!(status, 200, "{sent}");
+        assert_eq!(sent["delivery_status"], "unknown");
+        sent["send_intent_id"]
+            .as_str()
+            .expect("意图 ID")
+            .to_string()
+    }
+
+    /// 写宿主按已登记目录写出正文；请求里没有路径或字节。
+    #[test]
+    fn http_dispatch_writes_the_registered_dest_file() {
+        let dest = dest_dir();
+        let (server, _port) = writable_dispatch_mount(&dest);
+        let intent = draft_then_send(&server);
+        let (status, receipt) =
+            dispatch_json(&server, &intent, dispatch_body()).expect("外调应成功");
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["replayed"], false);
+        assert_eq!(receipt["delivery_status"], "confirmed");
+        assert_eq!(receipt["outbound_calls"], 1);
+        let expected = format!("{intent}.txt");
+        assert_eq!(receipt["dest_file"].as_str(), Some(expected.as_str()));
+        let body = std::fs::read_to_string(dest.join(format!("{intent}.txt"))).expect("应写出文件");
+        assert_eq!(body, "已修复");
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// 请求体带 path / bytes 是未知字段，422，目的地零文件。
+    #[test]
+    fn http_dispatch_rejects_path_or_bytes_in_the_body() {
+        let dest = dest_dir();
+        let (server, _port) = writable_dispatch_mount(&dest);
+        let intent = draft_then_send(&server);
+        let err = match dispatch_json(
+            &server,
+            &intent,
+            serde_json::json!({
+                "project_id": "project-1",
+                "channel_id": CHANNEL,
+                "path": dest.to_string_lossy(),
+                "bytes": "sneak"
+            }),
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("不得受理带路径或字节的外调：{value}"),
+        };
+        assert_eq!(err.status, 422);
+        assert_eq!(err.code, "BOD_INVALID_ARGUMENT");
+        assert!(
+            dest_names(&dest).is_empty(),
+            "被拒时不得写出：{:?}",
+            dest_names(&dest)
+        );
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// T04 第二时点：入队后撤发布权，外调阻断，目的地零文件，意图仍可查。
+    #[test]
+    fn http_dispatch_after_revoke_writes_no_dest_file() {
+        let dest = dest_dir();
+        let (server, port) = writable_dispatch_mount(&dest);
+        let intent = draft_then_send(&server);
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "UPDATE release_operators SET active = 0 WHERE company_id = 'company-1'",
+            )
+        })
+        .expect("撤权应可写入");
+        let err = match dispatch_json(&server, &intent, dispatch_body()) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("撤权后不得外调：{value}"),
+        };
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "FILE_UPLOAD_UNAUTHORIZED");
+        assert!(
+            dest_names(&dest).is_empty(),
+            "撤权后零写入：{:?}",
+            dest_names(&dest)
+        );
+        assert_eq!(
+            port.with_store_mut(|store| {
+                store
+                    .read_connection()
+                    .query_row(
+                        "SELECT status FROM delivery_send_intents WHERE send_intent_id = ?1",
+                        [&intent],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("意图应仍可查"),
+            "prepared"
+        );
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// T04 第二时点：入队后证据变化，外调阻断并转待重审，目的地零文件。
+    #[test]
+    fn http_dispatch_after_evidence_change_writes_no_dest_file() {
+        let dest = dest_dir();
+        let (server, port) = writable_dispatch_mount(&dest);
+        let intent = draft_then_send(&server);
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "INSERT INTO delivery_observations (
+                     observation_id, company_id, tracking_id, target_id, kind, source_kind,
+                     source_ref, revision, actor_id, authorized, observed_at, observed_at_ms,
+                     recorded_at_ms)
+                 VALUES ('obs-rollback', 'company-1', 'tracking-1', 'target-a', 'rollback',
+                         'connector', 'conn-a', '', 'user-dev', 1, '2026-11-29T13:00:00Z',
+                         3000, 3000);",
+            )
+        })
+        .expect("回滚观察应可追加");
+        let err = match dispatch_json(&server, &intent, dispatch_body()) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("证据变化后不得外调：{value}"),
+        };
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "SEND_BLOCKED");
+        assert!(
+            dest_names(&dest).is_empty(),
+            "证据变化后零写入：{:?}",
+            dest_names(&dest)
+        );
+        assert_eq!(
+            port.with_store_mut(|store| {
+                store
+                    .read_connection()
+                    .query_row(
+                        "SELECT status FROM delivery_send_intents WHERE send_intent_id = ?1",
+                        [&intent],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("意图应转为待重审"),
+            "pending-review"
+        );
+        assert_eq!(
+            port.with_store_mut(|store| {
+                store
+                    .read_connection()
+                    .query_row("SELECT status FROM delivery_drafts", [], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("草稿应转为待重审"),
+            "pending-review"
+        );
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// 已有回执重放不二写，外调计数不增加。
+    #[test]
+    fn http_dispatch_replays_an_existing_receipt_without_a_second_write() {
+        let dest = dest_dir();
+        let (server, port) = writable_dispatch_mount(&dest);
+        let intent = draft_then_send(&server);
+        let (_, first) = dispatch_json(&server, &intent, dispatch_body()).expect("首次外调应成功");
+        let path = dest.join(first["dest_file"].as_str().expect("回执带文件名"));
+        let before = std::fs::read(&path).expect("首次写出应可读");
+        let (status, second) =
+            dispatch_json(&server, &intent, dispatch_body()).expect("重放应成功");
+        assert_eq!(status, 200);
+        assert_eq!(second["replayed"], true);
+        assert_eq!(second["send_intent_id"], first["send_intent_id"]);
+        assert_eq!(second["content_sha256"], first["content_sha256"]);
+        assert_eq!(second["outbound_calls"], 1);
+        assert_eq!(std::fs::read(&path).expect("重放后应可读"), before);
+        assert_eq!(count_rows(&port, "file_upload_receipts"), 1);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// 结果未知或正在对账时拒绝外调，目的地零文件。
+    #[test]
+    fn http_dispatch_unknown_refuses_resend() {
+        let dest = dest_dir();
+        let (server, port) = writable_dispatch_mount(&dest);
+        let intent = draft_then_send(&server);
+        port.with_store_mut(|store| {
+            let uow = store.transaction()?;
+            uow.reconcile_send_intent(
+                "company-1",
+                &intent,
+                crate::delivery_send::ReconcileResult::Unknown,
+                "user-dev",
+                "corr-unknown",
+                "2026-11-29T13:00:00Z",
+                3_500,
+            )?;
+            uow.commit()?;
+            Ok(())
+        })
+        .expect("对账应可把结果标为未知");
+        let err = match dispatch_json(&server, &intent, dispatch_body()) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("未知状态不得重发：{value}"),
+        };
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "FILE_UPLOAD_UNKNOWN_NO_RESEND");
+        assert!(
+            dest_names(&dest).is_empty(),
+            "未知拒绝后零写入：{:?}",
+            dest_names(&dest)
+        );
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// 未装配写端口时 dispatch 与其他写操作同答 401。
+    #[test]
+    fn http_dispatch_unassembled_is_401() {
+        let descriptor = std::env::temp_dir().join(format!(
+            "bod-delivery-api-dispatch-unassembled-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let server = HostServer::bind("127.0.0.1:0", &descriptor, 0).expect("应可绑定");
+        let err = match dispatch_json(&server, "intent-1", dispatch_body()) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("未装配不得受理外调：{value}"),
+        };
+        assert_eq!(err.status, 401);
+        assert_eq!(err.code, "BOD_API_DENIED");
+    }
+
+    fn writable_correction_mount() -> (
+        HostServer,
+        std::sync::Arc<crate::store::read_port::StoreTrackingRead>,
+    ) {
+        let store = store_with_two_customers();
+        store
+            .execute_batch_for_test(
+                "INSERT INTO release_operators (
+                     company_id, principal_id, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'user-dev', 1, 1, 1000);",
+            )
+            .expect("发布操作人夹具应写入");
+        let descriptor = std::env::temp_dir().join(format!(
+            "bod-delivery-api-correct-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store));
+        let server = HostServer::bind("127.0.0.1:0", &descriptor, 0)
+            .expect("应可绑定")
+            .with_writable_delivery(port.clone(), port.clone(), actor("user-dev"));
+        (server, port)
+    }
+
+    fn draft_then_send_for(
+        server: &HostServer,
+        customer_id: &str,
+        text: &str,
+        send_key: &str,
+    ) -> (String, String) {
+        let (status, draft) = json_of(
+            create_tracking_draft(
+                server,
+                post_endpoint(
+                    "/api/v1/feedback-receipts/tracking-1/drafts",
+                    vec![("id", "tracking-1".to_string())],
+                    serde_json::json!({
+                        "target": {"customer_id": customer_id, "environment": "prod"},
+                        "purpose": "fixed-notice",
+                        "evidence_revision": "",
+                        "references": [],
+                        "gaps": [],
+                        "text": text
+                    }),
+                ),
+            )
+            .expect("草稿应可保存"),
+        );
+        assert_eq!(status, 200, "{draft}");
+        let draft_id = draft["draft_id"].as_str().expect("草稿 ID").to_string();
+        let revision = draft["revision"].as_u64().expect("草稿修订");
+        let evidence = draft["evidence_revision"]
+            .as_str()
+            .expect("证据修订")
+            .to_string();
+        let (status, sent) = json_of(
+            send_tracking_draft(
+                server,
+                post_endpoint(
+                    &format!("/api/v1/feedback-receipts/tracking-1/drafts/{draft_id}/send"),
+                    vec![
+                        ("id", "tracking-1".to_string()),
+                        ("draft_id", draft_id.clone()),
+                    ],
+                    serde_json::json!({
+                        "text_revision": revision,
+                        "evidence_revision": evidence,
+                        "target_channel": "channel-local",
+                        "idempotency_key": send_key
+                    }),
+                ),
+            )
+            .expect("发送应受理"),
+        );
+        assert_eq!(status, 200, "{sent}");
+        let intent = sent["send_intent_id"]
+            .as_str()
+            .expect("意图 ID")
+            .to_string();
+        (draft_id, intent)
+    }
+
+    fn correct_json(
+        server: &HostServer,
+        tracking_id: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), RouteError> {
+        create_tracking_correction(
+            server,
+            post_endpoint(
+                &format!("/api/v1/delivery-tracking/{tracking_id}/corrections"),
+                vec![("id", tracking_id.to_string())],
+                body,
+            ),
+        )
+        .map(json_of)
+    }
+
+    fn withdraw_body(previous: &str, customer_id: &str, key: &str) -> serde_json::Value {
+        serde_json::json!({
+            "previous_send_intent_id": previous,
+            "operation": "withdraw",
+            "reason": "唯一依据来源被撤回",
+            "affected": [{"customer_id": customer_id, "environment": "prod"}],
+            "idempotency_key": key
+        })
+    }
+
+    fn target_of(view: &serde_json::Value, customer_id: &str) -> serde_json::Value {
+        view["targets"]
+            .as_array()
+            .expect("视图带 targets")
+            .iter()
+            .find(|item| item["target"]["customer_id"] == customer_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("目标 {customer_id} 应在视图里：{view}"))
+    }
+
+    fn query_text(port: &crate::store::read_port::StoreTrackingRead, sql: &str) -> String {
+        port.with_store_mut(|store| {
+            store
+                .read_connection()
+                .query_row(sql, [], |row| row.get(0))
+                .map_err(crate::store::StoreError::Sql)
+        })
+        .expect("应能取值")
+    }
+
+    /// T05 / V01：甲撤回更正不改写原答复，乙的结论保持原值。
+    #[test]
+    fn http_correction_withdraws_a_without_changing_b() {
+        let (server, port) = writable_correction_mount();
+        let (draft_a, intent_a) =
+            draft_then_send_for(&server, "customer-a", "答复甲原文", "k-send-a");
+        let (draft_b, intent_b) =
+            draft_then_send_for(&server, "customer-b", "答复乙原文", "k-send-b");
+        let before = get_json(&server, "tracking-1");
+        let b_before = target_of(&before, "customer-b");
+
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "INSERT INTO delivery_observations (
+                     observation_id, company_id, tracking_id, target_id, kind, source_kind,
+                     source_ref, revision, actor_id, authorized, observed_at, observed_at_ms,
+                     recorded_at_ms)
+                 VALUES ('obs-rollback-a', 'company-1', 'tracking-1', 'target-a', 'rollback',
+                         'connector', 'conn-a', '', 'user-dev', 1, '2026-11-29T13:00:00Z',
+                         3000, 3000);",
+            )
+        })
+        .expect("甲的回滚观察应可追加");
+
+        let (status, first) = correct_json(
+            &server,
+            "tracking-1",
+            withdraw_body(&intent_a, "customer-a", "k-correct-a"),
+        )
+        .expect("甲的撤回更正应可追加");
+        assert_eq!(status, 200, "{first}");
+        assert_eq!(first["operation"], "withdraw");
+        assert_eq!(first["coverage"], "partial");
+        assert_eq!(first["status"], "open");
+        assert_eq!(first["recorded"], true);
+        assert_eq!(first["replayed"], false);
+        assert_eq!(first["affected_count"], 1);
+        assert_eq!(first["previous_send_intent_id"], intent_a);
+        assert_eq!(first["tracking_id"], "tracking-1");
+
+        assert_eq!(
+            query_text(
+                &port,
+                &format!("SELECT text FROM delivery_drafts WHERE draft_id = '{draft_a}'"),
+            ),
+            "答复甲原文",
+            "原答复必须逐字保留"
+        );
+        assert_eq!(
+            query_text(
+                &port,
+                &format!("SELECT text FROM delivery_drafts WHERE draft_id = '{draft_b}'"),
+            ),
+            "答复乙原文"
+        );
+        assert_eq!(
+            query_text(
+                &port,
+                &format!(
+                    "SELECT status FROM delivery_send_intents WHERE send_intent_id = '{intent_a}'"
+                ),
+            ),
+            "prepared"
+        );
+        assert_eq!(
+            query_text(
+                &port,
+                &format!(
+                    "SELECT status FROM delivery_send_intents WHERE send_intent_id = '{intent_b}'"
+                ),
+            ),
+            "prepared"
+        );
+
+        let after = get_json(&server, "tracking-1");
+        assert_eq!(
+            target_of(&after, "customer-b"),
+            b_before,
+            "乙的结论不得因甲的更正改写：{after}"
+        );
+        assert_eq!(
+            target_of(&after, "customer-a")["verdict"],
+            "pending-verification",
+            "甲当前结论待重评：{}",
+            target_of(&after, "customer-a")
+        );
+        assert_eq!(count_rows(&port, "delivery_corrections"), 1);
+        assert_eq!(
+            query_text(&port, "SELECT affected_json FROM delivery_corrections"),
+            serde_json::json!(["target-a"]).to_string()
+        );
+
+        let (status, replay) = correct_json(
+            &server,
+            "tracking-1",
+            withdraw_body(&intent_a, "customer-a", "k-correct-a"),
+        )
+        .expect("同键重放应成功");
+        assert_eq!(status, 200, "{replay}");
+        assert_eq!(replay["correction_id"], first["correction_id"]);
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["recorded"], false);
+        assert_eq!(count_rows(&port, "delivery_corrections"), 1);
+        assert_eq!(
+            query_text(
+                &port,
+                &format!("SELECT text FROM delivery_drafts WHERE draft_id = '{draft_a}'"),
+            ),
+            "答复甲原文"
+        );
+        assert_eq!(
+            target_of(&get_json(&server, "tracking-1"), "customer-b"),
+            b_before
+        );
+    }
+
+    /// CR-001 的同类第二处：观察端点的 `revision` 也不能拿对象 ID 或摘要顶替。
+    ///
+    /// `delivery_tracking::digest_conflict` 的判据是「同一版本两个摘要」。这条路径原先
+    /// 把 `source.object_id`（哪个对象）或 `source.digest`（内容什么样）写进 `revision`，
+    /// 于是每个版本号都自带唯一摘要——冲突永远判不出来，时间线上还显示一个假的版本号。
+    #[test]
+    fn http_observation_records_the_artifact_revision_not_the_object_id() {
+        let (server, port) = writable_mount();
+        let (_, imported) = import_json(&server, import_body()).expect("导入应成功");
+        // 导入只建跟踪项与来源，目标要另经关联追加——观察不替调用方建目标。
+        let tracking_id = imported["tracking_id"]
+            .as_str()
+            .expect("导入返回跟踪项")
+            .to_string();
+        let version = get_json(&server, &tracking_id)["version"]
+            .as_u64()
+            .expect("视图带当前版本");
+        append_tracking_link(
+            &server,
+            post_endpoint(
+                &format!("/api/v1/delivery-tracking/{tracking_id}/links"),
+                vec![("id", tracking_id.clone())],
+                serde_json::json!({
+                    "source": {
+                        "connection_id": "gh-1",
+                        "object_type": "pull-request",
+                        "object_id": "PR_kw318",
+                        "url": "acme/web#318",
+                        "observed_at": "2026-11-29T12:00:00Z"
+                    },
+                    "targets": [{"customer_id": "acme", "environment": "prod"}],
+                    "expected_version": version,
+                    "idempotency_key": "k-link-obs"
+                }),
+            ),
+        )
+        .map(json_of)
+        .expect("关联目标应成功");
+
+        let body = |sequence: u64, with_artifact: bool| {
+            let mut value = serde_json::json!({
+                "project_id": "project-1",
+                "targets": [{"customer_id": "acme", "environment": "prod"}],
+                "source": {
+                    "connection_id": "gh-1",
+                    "object_type": "pull-request",
+                    "object_id": "PR_kw318",
+                    "url": "acme/web#318",
+                    "digest": "sha256:source",
+                    "observed_at": format!("2026-11-29T1{sequence}:00:00Z")
+                },
+                "source_sequence": sequence,
+                "kind": "manual-evidence",
+                "note": "授权范围：验收条款；复验依据：现场核对",
+                "idempotency_key": format!("k-obs-{sequence}")
+            });
+            if with_artifact {
+                value["artifact"] = serde_json::json!({
+                    "artifact_revision": "art-7",
+                    "digest": "sha256:manual"
+                });
+            }
+            value
+        };
+
+        // 两条观察：一条带制品修订，一条不带。副本与它的差别只有版本号能否得知。
+        let mut seen_version: Option<u64> = None;
+        for (sequence, with_artifact) in [(2_u64, true), (3_u64, false)] {
+            let endpoint = post_endpoint(
+                "/api/v1/delivery-observations",
+                Vec::new(),
+                body(sequence, with_artifact),
+            );
+            let (status, value) =
+                json_of(record_observation(&server, endpoint).expect("观察应受理"));
+            assert_eq!(status, 200, "第 {sequence} 条观察应被受理");
+            // 回执要带写入事实：CLI 宿主化之后，「真写了一行没有、版本是多少」
+            // 只能从响应里拿——再读一次库拿到的是另一个时刻的版本。
+            assert_eq!(value["recorded"], serde_json::json!(true), "{value}");
+            assert_eq!(value["replayed"], serde_json::json!(false), "{value}");
+            assert_eq!(value["authorized"], serde_json::json!(false), "{value}");
+            assert!(
+                value["target_id"].as_str().is_some_and(|id| !id.is_empty()),
+                "回执要给写入的目标行：{value}"
+            );
+            let version = value["version"].as_u64().expect("回执要带版本");
+            assert_eq!(
+                seen_version.get_or_insert(version),
+                &version,
+                "追加事实不推进版本：两次写入的版本必须相同"
+            );
+        }
+
+        let rows: Vec<String> = port
+            .with_store_mut(|store| {
+                let mut statement = store
+                    .read_connection()
+                    .prepare(
+                        "SELECT revision || '|' || digest FROM delivery_observations
+                         ORDER BY observed_at_ms ASC, observation_id ASC",
+                    )
+                    .map_err(crate::store::StoreError::Sql)?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(crate::store::StoreError::Sql)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("观察应可读");
+        assert_eq!(
+            rows,
+            vec![
+                "art-7|sha256:manual".to_string(),
+                "|sha256:source".to_string(),
+            ],
+            "有制品修订就记修订，没有就留空；不得用对象 ID 或摘要冒充版本"
+        );
+    }
+
+    /// 宿主拒绝要留痕（P8 3.5）：CLI 宿主化之后，拒绝审计只可能在宿主侧产生。
+    ///
+    /// 三条断言各挡一种「看起来做了」：
+    /// - **业务行 0 行**：拒绝不是「先写再补」，事务此时已经回滚；
+    /// - **审计一行、`denied`**：零写入的拒绝也要能回答「谁被拒、因为什么」；
+    /// - **沿用命令自己的关联 ID 与判定时刻**：另起一个 ID 会把一次动作劈成两件。
+    #[test]
+    fn a_rejected_observation_leaves_a_denial_audit_in_the_host() {
+        let (server, port) = writable_mount();
+        let (_, imported) = import_json(&server, import_body()).expect("导入应成功");
+        let tracking_id = imported["tracking_id"]
+            .as_str()
+            .expect("导入返回跟踪项")
+            .to_string();
+        let endpoint = post_endpoint(
+            "/api/v1/delivery-observations",
+            Vec::new(),
+            serde_json::json!({
+                "tracking_id": tracking_id,
+                "project_id": "project-1",
+                "targets": [{"customer_id": "acme", "environment": "staging"}],
+                "source": {
+                    "connection_id": "gh-1",
+                    "object_type": "pull-request",
+                    "observed_at": "2026-11-29T12:00:00Z"
+                },
+                "source_sequence": 1,
+                "kind": "manual-evidence",
+                "note": "授权范围：验收条款；复验依据：现场核对",
+                "idempotency_key": "k-obs-rejected",
+                "correlation_id": "corr-obs-rejected",
+                "decided_at": "2026-11-29T12:00:01Z"
+            }),
+        );
+        let err = match record_observation(&server, endpoint) {
+            Err(err) => err,
+            Ok(_) => panic!("未挂目标必须拒绝"),
+        };
+        assert_eq!(err.code, "DELIVERY_TARGET_NOT_IN_TRACKING");
+        assert_eq!(
+            count_rows(&port, "delivery_observations"),
+            0,
+            "拒绝不写业务行"
+        );
+
+        let rows: Vec<String> = port
+            .with_store_mut(|store| {
+                let mut statement = store
+                    .read_connection()
+                    .prepare(
+                        "SELECT decision || '|' || action || '|' || basis || '|' || correlation_id
+                         FROM audit_events WHERE action = 'record-observation'",
+                    )
+                    .map_err(crate::store::StoreError::Sql)?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(crate::store::StoreError::Sql)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("审计应可读");
+        assert_eq!(
+            rows,
+            vec![
+                "denied|record-observation|record-observation:DELIVERY_TARGET_NOT_IN_TRACKING|\
+                 corr-obs-rejected"
+                    .to_string()
+            ],
+            "零写入的拒绝要留一行审计，并沿用命令自己的关联 ID"
+        );
+    }
+
+    /// 请求自报 coverage 是未知字段，422，零行更正。
+    #[test]
+    fn http_correction_rejects_caller_declared_coverage() {
+        let (server, port) = writable_correction_mount();
+        let (_, intent_a) = draft_then_send_for(&server, "customer-a", "答复甲原文", "k-send-a");
+        let mut body = withdraw_body(&intent_a, "customer-a", "k-correct-cov");
+        body["coverage"] = serde_json::json!("complete");
+        let err = match correct_json(&server, "tracking-1", body) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("不得受理自报覆盖：{value}"),
+        };
+        assert_eq!(err.status, 422);
+        assert_eq!(err.code, "BOD_INVALID_ARGUMENT");
+        assert_eq!(count_rows(&port, "delivery_corrections"), 0);
+    }
+
+    /// 未装配写端口时更正与其他写操作同答 401。
+    #[test]
+    fn http_correction_unassembled_is_401() {
+        let descriptor = std::env::temp_dir().join(format!(
+            "bod-delivery-api-correct-unassembled-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let server = HostServer::bind("127.0.0.1:0", &descriptor, 0).expect("应可绑定");
+        let err = match correct_json(
+            &server,
+            "tracking-1",
+            withdraw_body("si-1", "customer-a", "k-correct-1"),
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("未装配不得受理更正：{value}"),
+        };
+        assert_eq!(err.status, 401);
+        assert_eq!(err.code, "BOD_API_DENIED");
+    }
+
+    fn store_with_covered_target(release: bool) -> crate::store::SqliteStore {
+        let store = crate::store::SqliteStore::in_memory(&config()).expect("内存库应可打开");
+        let release_sql = if release {
+            "INSERT INTO release_operators (
+                 company_id, principal_id, revision, active, updated_at_ms)
+             VALUES ('company-1', 'user-dev', 1, 1, 1000);"
+        } else {
+            ""
+        };
+        store
+            .execute_batch_for_test(&format!(
+                "INSERT INTO delivery_tracking (
+                     tracking_id, company_id, project_id, title, resource_version,
+                     created_at_ms, updated_at_ms)
+                 VALUES ('tracking-1', 'company-1', 'project-1', '已覆盖的交付', 1, 1000, 1000);
+                 INSERT INTO delivery_targets (
+                     target_id, company_id, tracking_id, customer_id, environment,
+                     acceptance, switch_state, population_known, created_at_ms, updated_at_ms)
+                 VALUES ('target-a', 'company-1', 'tracking-1', 'customer-a', 'prod',
+                         '验收条款', 'synced', 1, 1000, 1000);
+                 INSERT INTO delivery_observations (
+                     observation_id, company_id, tracking_id, target_id, kind, source_kind,
+                     source_ref, revision, digest, artifact_revision, actor_id, authorized,
+                     observed_at, observed_at_ms, recorded_at_ms)
+                 VALUES ('obs-a', 'company-1', 'tracking-1', 'target-a', 'deployment', 'connector',
+                         'conn-a', 'rev-a', 'sha256:abc', 'rev-1', 'user-dev', 1,
+                         '2026-11-20T00:00:00Z', 1000, 1000);
+                 INSERT INTO verification_records (record_id, company_id, revision_id, state,
+                     actor_id, reason, evidence_refs, verification_rules, environment, observed_at_ms)
+                 VALUES ('vr-1', 'company-1', 'rev-1', 'verified', 'ci', '', '[]', 'smoke', 'prod', 1001);
+                 INSERT INTO project_members (
+                     company_id, project_id, principal_id, kind, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'project-1', 'user-dev', 'user', 1, 1, 1000);
+                 {release_sql}"
+            ))
+            .expect("已覆盖夹具应写入");
+        store
+    }
+
+    fn bind_host(label: &str) -> HostServer {
+        let descriptor = std::env::temp_dir().join(format!(
+            "bod-delivery-api-{label}-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        HostServer::bind("127.0.0.1:0", &descriptor, 0).expect("应可绑定")
+    }
+
+    fn covered_writable(
+        release: bool,
+    ) -> (
+        HostServer,
+        std::sync::Arc<crate::store::read_port::StoreTrackingRead>,
+    ) {
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(
+            store_with_covered_target(release),
+        ));
+        let server = bind_host("covered-wr").with_writable_delivery(
+            port.clone(),
+            port.clone(),
+            actor("user-dev"),
+        );
+        (server, port)
+    }
+
+    fn listed_actions(view: &serde_json::Value) -> Vec<&str> {
+        view["allowed_actions"]
+            .as_array()
+            .expect("allowed_actions 必有")
+            .iter()
+            .map(|item| item.as_str().expect("动作码是字符串"))
+            .collect()
+    }
+
+    fn save_draft(server: &HostServer) {
+        let (status, draft) = json_of(
+            create_tracking_draft(
+                server,
+                post_endpoint(
+                    "/api/v1/feedback-receipts/tracking-1/drafts",
+                    vec![("id", "tracking-1".to_string())],
+                    serde_json::json!({
+                        "target": {"customer_id": "customer-a", "environment": "prod"},
+                        "purpose": "fixed-notice",
+                        "evidence_revision": "",
+                        "references": [],
+                        "gaps": [],
+                        "text": "已修复"
+                    }),
+                ),
+            )
+            .expect("草稿应可保存"),
+        );
+        assert_eq!(status, 200, "{draft}");
+    }
+
+    /// 3.6：已覆盖目标上，成员看见 `link-source` 与 `draft`。
+    #[test]
+    fn http_member_sees_link_source_and_draft_when_a_target_is_covered() {
+        let (server, _port) = covered_writable(false);
+        let view = get_json(&server, "tracking-1");
+        assert_eq!(view["targets"][0]["verdict"], "covered");
+        let actions = listed_actions(&view);
+        assert_eq!(
+            actions,
+            vec![ACTION_LINK_SOURCE, ACTION_DRAFT],
+            "成员在已覆盖目标上应看到起草入口：{actions:?}"
+        );
+    }
+
+    /// 3.6：无草稿不列 `send`；`pending-review` 不算可发；可发草稿 + 发布操作人才列。
+    #[test]
+    fn http_lists_send_only_with_a_sendable_draft_and_release() {
+        let (server, port) = covered_writable(true);
+        let before = get_json(&server, "tracking-1");
+        assert!(
+            !listed_actions(&before).contains(&ACTION_SEND),
+            "无草稿时不得列出 send：{:?}",
+            listed_actions(&before)
+        );
+
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "INSERT INTO delivery_drafts (
+                     draft_id, company_id, tracking_id, target_id, purpose, status, revision,
+                     evidence_revision, recipients_json, references_json, gaps_json, text, summary,
+                     authored_by, created_at_ms, updated_at_ms)
+                 VALUES ('d-pending', 'company-1', 'tracking-1', 'target-a', 'fixed-notice',
+                         'pending-review', 1, 'rev-a', '[]', '[]', '[]', '已修复', '摘要',
+                         'user-dev', 1000, 1000);",
+            )
+        })
+        .expect("待重审草稿应可写入");
+        let pending = get_json(&server, "tracking-1");
+        assert!(
+            !listed_actions(&pending).contains(&ACTION_SEND),
+            "pending-review 不得冒充可发草稿：{:?}",
+            listed_actions(&pending)
+        );
+        let pending_view = port
+            .tracking_view("company-1", "tracking-1")
+            .expect("视图应可读")
+            .expect("跟踪项应在");
+        assert!(
+            !pending_view.has_sendable_draft,
+            "待重审不得把 has_sendable_draft 置真"
+        );
+
+        save_draft(&server);
+        let after = get_json(&server, "tracking-1");
+        let actions = listed_actions(&after);
+        assert!(
+            actions.contains(&ACTION_SEND),
+            "可发草稿 + 发布操作人应列出 send：{actions:?}"
+        );
+        assert!(
+            actions.contains(&ACTION_LINK_SOURCE) && actions.contains(&ACTION_DRAFT),
+            "列 send 不得挤掉成员动作：{actions:?}"
+        );
+    }
+
+    /// 3.6：成员有草稿也看不到 `send`——发送要 Release，资格不够就不列。
+    #[test]
+    fn http_does_not_list_send_to_a_member_without_release() {
+        let (server, _port) = covered_writable(false);
+        save_draft(&server);
+        let view = get_json(&server, "tracking-1");
+        let actions = listed_actions(&view);
+        assert!(
+            actions.contains(&ACTION_DRAFT),
+            "有草稿时成员仍应看到 draft：{actions:?}"
+        );
+        assert!(
+            !actions.contains(&ACTION_SEND),
+            "非发布操作人不得看到 send：{actions:?}"
+        );
+    }
+
+    /// 3.6：只读副本入口为空，即使同一份事实在写宿主上会列出动作。
+    #[test]
+    fn readonly_replica_lists_no_allowed_actions() {
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(
+            store_with_covered_target(true),
+        ));
+        let writer = bind_host("replica-wr").with_writable_delivery(
+            port.clone(),
+            port.clone(),
+            actor("user-dev"),
+        );
+        save_draft(&writer);
+        let writer_view = get_json(&writer, "tracking-1");
+        let writer_actions = listed_actions(&writer_view);
+        assert!(
+            writer_actions.contains(&ACTION_SEND),
+            "对照：写宿主在同一份事实上应列出 send：{writer_actions:?}"
+        );
+
+        let replica = bind_host("replica-ro").with_readonly_delivery(port, actor("user-dev"));
+        let view = get_json(&replica, "tracking-1");
+        assert_eq!(view["targets"][0]["verdict"], "covered");
+        assert!(
+            listed_actions(&view).is_empty(),
+            "只读副本不得列出写动作：{:?}",
+            listed_actions(&view)
+        );
+    }
+
+    fn store_with_two_projects() -> crate::store::SqliteStore {
+        let store = crate::store::SqliteStore::in_memory(&config()).expect("内存库应可打开");
+        store
+            .execute_batch_for_test(
+                "INSERT INTO delivery_tracking (
+                     tracking_id, company_id, project_id, title, resource_version,
+                     created_at_ms, updated_at_ms)
+                 VALUES
+                   ('trk-a', 'company-1', 'project-1', '甲项目交付', 1, 1000, 1000),
+                   ('trk-b', 'company-1', 'project-2', '乙项目交付', 1, 1100, 1100);
+                 INSERT INTO delivery_targets (
+                     target_id, company_id, tracking_id, customer_id, environment,
+                     acceptance, switch_state, population_known, created_at_ms, updated_at_ms)
+                 VALUES
+                   ('t-a', 'company-1', 'trk-a', 'customer-a', 'prod',
+                    '验收条款', 'synced', 1, 1000, 1000),
+                   ('t-b', 'company-1', 'trk-b', 'customer-b', 'prod',
+                    '验收条款', 'synced', 1, 1100, 1100);
+                 INSERT INTO delivery_observations (
+                     observation_id, company_id, tracking_id, target_id, kind, source_kind,
+                     source_ref, revision, actor_id, authorized, observed_at, observed_at_ms,
+                     recorded_at_ms)
+                 VALUES
+                   ('obs-a', 'company-1', 'trk-a', 't-a', 'deployment', 'connector',
+                    'conn-a', 'rev-a', 'user-dev', 1, '2026-11-20T00:00:00Z', 1000, 1000),
+                   ('obs-b', 'company-1', 'trk-b', 't-b', 'deployment', 'connector',
+                    'conn-b', 'rev-b', 'user-other', 1, '2026-11-20T00:00:00Z', 1100, 1100);
+                 INSERT INTO project_members (
+                     company_id, project_id, principal_id, kind, revision, active, updated_at_ms)
+                 VALUES
+                   ('company-1', 'project-1', 'user-dev', 'user', 1, 1, 1000),
+                   ('company-1', 'project-2', 'user-other', 'user', 1, 1, 1100);
+                 INSERT INTO customer_bindings (
+                     company_id, principal_id, customer_id, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'user-cust-a', 'customer-a', 1, 1, 1000);",
+            )
+            .expect("两项目夹具应写入");
+        store
+    }
+
+    fn list_mount(principal: &str) -> HostServer {
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(
+            store_with_two_projects(),
+        ));
+        bind_host("wb-list").with_delivery(port, actor(principal))
+    }
+
+    fn get_list(server: &HostServer, path: &str) -> serde_json::Value {
+        let endpoint = EndpointRequest {
+            request: crate::http_router::Request::new("GET", path),
+            params: Vec::new(),
+        };
+        let handler = if path.starts_with("/api/v1/workbench/assignments") {
+            read_workbench_assignments
+        } else if path.starts_with("/api/v1/workbench/decisions") {
+            read_workbench_decisions
+        } else {
+            read_workbench_deliverables
+        };
+        json_of(handler(server, endpoint).expect("列表应可读")).1
+    }
+
+    /// 4.1：成员只看见本项目交办，`total` 等于可见条数。
+    #[test]
+    fn workbench_assignments_total_equals_visible_items() {
+        let server = list_mount("user-dev");
+        let body = get_list(&server, "/api/v1/workbench/assignments");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["items"][0]["tracking_id"], "trk-a");
+        assert_eq!(body["items"][0]["project_id"], "project-1");
+        let rendered = body.to_string();
+        assert!(
+            !rendered.contains("project-2") && !rendered.contains("trk-b"),
+            "越权项目不得出现：{rendered}"
+        );
+    }
+
+    /// 4.1：指定无权项目时仍 200 空列表，不泄露乙的条目。
+    #[test]
+    fn workbench_lists_omit_unauthorized_projects() {
+        let server = list_mount("user-dev");
+        let assignments = get_list(
+            &server,
+            "/api/v1/workbench/assignments?project_id=project-2",
+        );
+        assert_eq!(assignments["total"], 0);
+        assert_eq!(assignments["items"].as_array().map(Vec::len), Some(0));
+        let deliverables = get_list(
+            &server,
+            "/api/v1/workbench/deliverables?project_id=project-2",
+        );
+        assert_eq!(deliverables["total"], 0);
+        let rendered = format!("{assignments}{deliverables}");
+        assert!(
+            !rendered.contains("trk-b") && !rendered.contains("乙项目"),
+            "指定无权项目不得带回条目：{rendered}"
+        );
+    }
+
+    /// 4.1：交付物按目标过滤；客户协作者只见本客户。
+    #[test]
+    fn workbench_deliverables_are_filtered_before_return() {
+        let member = list_mount("user-dev");
+        let body = get_list(&member, "/api/v1/workbench/deliverables");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["items"][0]["tracking_id"], "trk-a");
+        assert_eq!(body["items"][0]["customer_id"], "customer-a");
+        assert!(
+            !body.to_string().contains("project-2"),
+            "成员交付物不得含乙项目：{}",
+            body
+        );
+
+        let customer = list_mount("user-cust-a");
+        let own = get_list(&customer, "/api/v1/workbench/deliverables");
+        assert_eq!(own["total"], 1);
+        assert_eq!(own["items"][0]["customer_id"], "customer-a");
+        let assignments = get_list(&customer, "/api/v1/workbench/assignments");
+        assert_eq!(
+            assignments["total"], 0,
+            "客户协作者对交办没有整体可见：{assignments}"
+        );
+    }
+
+    /// 4.2：待核实覆盖进待决；越权项目与局外人看不到。
+    #[test]
+    fn workbench_decisions_project_pending_coverage() {
+        let server = list_mount("user-dev");
+        let body = get_list(&server, "/api/v1/workbench/decisions");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["items"][0]["kind"], "coverage");
+        assert_eq!(body["items"][0]["tracking_id"], "trk-a");
+        let actions = body["items"][0]["available_actions"]
+            .as_array()
+            .expect("可采取动作");
+        assert!(
+            actions.iter().any(|item| item == "observe"),
+            "待核实应列出已 served 的 observe：{actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|item| item == "confirm_stop"),
+            "不得列出未开放动作：{actions:?}"
+        );
+        let hidden = get_list(&server, "/api/v1/workbench/decisions?project_id=project-2");
+        assert_eq!(hidden["total"], 0);
+        let outsider = list_mount("user-outsider");
+        let empty = get_list(&outsider, "/api/v1/workbench/decisions");
+        assert_eq!(empty["total"], 0);
+    }
+
+    fn writable_list_mount(
+        principal: &str,
+    ) -> (
+        HostServer,
+        std::sync::Arc<crate::store::read_port::StoreTrackingRead>,
+    ) {
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(
+            store_with_two_projects(),
+        ));
+        let server = bind_host("wb-dec").with_writable_delivery(
+            port.clone(),
+            port.clone(),
+            actor(principal),
+        );
+        (server, port)
+    }
+
+    fn observe_decision_body(expected: &str, key: &str) -> serde_json::Value {
+        serde_json::json!({
+            "action": "observe",
+            "expected_revision": expected,
+            "idempotency_key": key,
+            "note": "授权范围：验收条款；复验依据：现场核对",
+            "observed_at": "2026-11-29T15:00:00Z",
+            "digest": "sha256:workbench"
+        })
+    }
+
+    fn post_decision(
+        server: &HostServer,
+        decision_id: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), RouteError> {
+        submit_workbench_decision(
+            server,
+            post_endpoint(
+                &format!("/api/v1/workbench/decisions/{decision_id}"),
+                vec![("id", decision_id.to_string())],
+                body,
+            ),
+        )
+        .map(json_of)
+    }
+
+    /// 4.3：预期修订过期回 409，观察与待决不改。
+    #[test]
+    fn workbench_decision_stale_revision_writes_nothing() {
+        let (server, port) = writable_list_mount("user-dev");
+        let before = get_list(&server, "/api/v1/workbench/decisions");
+        let decision_id = before["items"][0]["id"]
+            .as_str()
+            .expect("应有待决")
+            .to_string();
+        let observations = count_rows(&port, "delivery_observations");
+        let err = match post_decision(
+            &server,
+            &decision_id,
+            observe_decision_body("0", "k-stale-rev"),
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("过期修订不得受理：{value}"),
+        };
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "DECISION_REVISION_CONFLICT");
+        assert_eq!(count_rows(&port, "delivery_observations"), observations);
+        let after = get_list(&server, "/api/v1/workbench/decisions");
+        assert_eq!(after["items"][0]["id"], decision_id);
+        assert_eq!(after["items"][0]["summary"], before["items"][0]["summary"]);
+    }
+
+    /// 4.3：撤权后提交被拒，零写入。
+    #[test]
+    fn workbench_decision_after_revoke_is_rejected() {
+        let (server, port) = writable_list_mount("user-dev");
+        let before = get_list(&server, "/api/v1/workbench/decisions");
+        let decision_id = before["items"][0]["id"]
+            .as_str()
+            .expect("应有待决")
+            .to_string();
+        let revision = before["items"][0]["expected_revision"]
+            .as_str()
+            .expect("待决应带 expected_revision")
+            .to_string();
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "UPDATE project_members SET active = 0
+                 WHERE company_id = 'company-1' AND principal_id = 'user-dev';",
+            )
+        })
+        .expect("撤权应可写入");
+        let observations = count_rows(&port, "delivery_observations");
+        let err = match post_decision(
+            &server,
+            &decision_id,
+            observe_decision_body(&revision, "k-revoked"),
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("撤权后不得受理：{value}"),
+        };
+        assert_eq!(err.status, 404);
+        assert_eq!(err.code, "BOD_NOT_FOUND");
+        assert_eq!(count_rows(&port, "delivery_observations"), observations);
+    }
+
+    /// 4.3：同键重放返回首次结果，观察不二写。
+    #[test]
+    fn workbench_decision_replays_the_same_idempotency_key() {
+        let (server, port) = writable_list_mount("user-dev");
+        let before = get_list(&server, "/api/v1/workbench/decisions");
+        let decision_id = before["items"][0]["id"]
+            .as_str()
+            .expect("应有待决")
+            .to_string();
+        let revision = before["items"][0]["expected_revision"]
+            .as_str()
+            .expect("待决应带 expected_revision")
+            .to_string();
+        let observations = count_rows(&port, "delivery_observations");
+        let (status, first) = post_decision(
+            &server,
+            &decision_id,
+            observe_decision_body(&revision, "k-dec-1"),
+        )
+        .expect("首次提交应成功");
+        assert_eq!(status, 200);
+        assert_eq!(first["replayed"], false);
+        assert_eq!(first["dispatched"], true);
+        assert_eq!(count_rows(&port, "delivery_observations"), observations + 1);
+        let (status, replay) = post_decision(
+            &server,
+            &decision_id,
+            observe_decision_body(&revision, "k-dec-1"),
+        )
+        .expect("重放应成功");
+        assert_eq!(status, 200);
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(count_rows(&port, "delivery_observations"), observations + 1);
+    }
+
+    /// 评审 CR-001：经 HTTP 提交的补证必须把**版本**原样落库。
+    ///
+    /// 之前这一行把 `digest` 填进 `revision`，于是「同一版本两份摘要」这条判据
+    /// 永远造不出来：版本随摘要一起变，`digest_conflict` 每次都只看到一组唯一摘要，
+    /// 冲突再也报不出来。这条用例同时钉两件事——存储行里的版本是调用方给的值，
+    /// 且冲突真的让目标停在待核实（而不是停在「缺验证」这类别的原因上）。
+    #[test]
+    fn observe_decision_keeps_the_revision_so_digest_conflict_surfaces() {
+        let (server, port) = writable_list_mount("user-dev");
+        // 先种一条带摘要的连接器证据：两项目夹具只写了版本，摘要留空。
+        // 留空的摘要会被 `digest_conflict` 跳过（空摘要不构成「描述了内容」）。
+        // 观察表是 append-only（`UPDATE` 被触发器拒绝），所以这里只能追加，不能改 `obs-a`。
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "INSERT INTO delivery_observations (
+                     observation_id, company_id, tracking_id, target_id, kind, source_kind,
+                     source_ref, revision, digest, actor_id, authorized,
+                     observed_at, observed_at_ms, recorded_at_ms)
+                 VALUES ('obs-connector-digest', 'company-1', 'trk-a', 't-a', 'deployment',
+                         'connector', 'conn-a', 'rev-a', 'sha256:connector', 'user-dev', 1,
+                         '2026-11-20T00:00:00Z', 1000, 1000);",
+            )
+        })
+        .expect("连接器证据应可追加");
+
+        let before = get_list(&server, "/api/v1/workbench/decisions");
+        let decision_id = before["items"][0]["id"]
+            .as_str()
+            .expect("应有待决")
+            .to_string();
+        let expected = before["items"][0]["expected_revision"]
+            .as_str()
+            .expect("待决应带 expected_revision")
+            .to_string();
+
+        let mut body = observe_decision_body(&expected, "k-conflict");
+        // 同一个版本（rev-a），不同摘要：这正是要保留两者的那种冲突。
+        body["revision"] = serde_json::json!("rev-a");
+        let (status, _) = post_decision(&server, &decision_id, body).expect("补证应受理");
+        assert_eq!(status, 200);
+
+        let stored: String = port
+            .with_store_mut(|store| {
+                store
+                    .read_connection()
+                    .query_row(
+                        "SELECT revision || '|' || digest FROM delivery_observations
+                         WHERE source_ref LIKE 'workbench-decision:%'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("补证应落库");
+        assert_eq!(
+            stored, "rev-a|sha256:workbench",
+            "版本必须原样落库；拿摘要冒充版本会让冲突判据永不成立"
+        );
+
+        let view = get_json(&server, "trk-a");
+        assert_eq!(
+            view["targets"][0]["verdict"], "pending-verification",
+            "同版本双摘要必须停在待核实：{view}"
+        );
+        let reason = view["targets"][0]["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains("2 个不同摘要"),
+            "原因应指名冲突的版本与摘要，实际：{reason}"
+        );
+        assert!(
+            reason.contains("rev-a"),
+            "原因应带上冲突发生在哪个版本，实际：{reason}"
+        );
+    }
+
+    fn post_assignment(
+        server: &HostServer,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), RouteError> {
+        submit_workbench_assignment(
+            server,
+            post_endpoint("/api/v1/workbench/assignments", Vec::new(), body),
+        )
+        .map(json_of)
+    }
+
+    /// 4.4：需求/问题单等未开放类型稳定拒绝，零行。
+    #[test]
+    fn workbench_assignment_closed_types_write_nothing() {
+        let (server, port) = writable_mount();
+        let tracking = count_rows(&port, "delivery_tracking");
+        let drafts = count_rows(&port, "delivery_drafts");
+        let outbox = count_rows(&port, "outbox_deliveries");
+        for kind in ["requirement", "issue", "design", "test", "scene-pack"] {
+            let err = match post_assignment(
+                &server,
+                serde_json::json!({
+                    "kind": kind,
+                    "project_id": "project-1",
+                    "idempotency_key": format!("k-{kind}")
+                }),
+            ) {
+                Err(err) => err,
+                Ok((_, value)) => panic!("{kind} 不得写入：{value}"),
+            };
+            assert_eq!(err.status, 422, "{kind}");
+            assert_eq!(
+                err.code,
+                crate::workbench_ia::ASSIGNMENT_TYPE_NOT_OPEN,
+                "{kind}"
+            );
+        }
+        assert_eq!(count_rows(&port, "delivery_tracking"), tracking);
+        assert_eq!(count_rows(&port, "delivery_drafts"), drafts);
+        assert_eq!(count_rows(&port, "outbox_deliveries"), outbox);
+    }
+
+    /// 4.4：import-artifact 走既有导入，返回跟踪项与修订。
+    #[test]
+    fn workbench_assignment_import_artifact_creates_tracking() {
+        let (server, port) = writable_mount();
+        let (status, body) = post_assignment(
+            &server,
+            serde_json::json!({
+                "kind": "import-artifact",
+                "project_id": "project-1",
+                "idempotency_key": "k-assign-1",
+                "source": {
+                    "connection_id": "gh-1",
+                    "object_type": "pull-request",
+                    "object_id": "PR_kw318",
+                    "url": "acme/web#318",
+                    "observed_at": "2026-11-29T12:00:00Z"
+                },
+                "targets": [{"customer_id": "acme", "environment": "prod"}],
+                "acceptance": "登录偶发 500"
+            }),
+        )
+        .expect("已有成果导入应成功");
+        assert_eq!(status, 200);
+        assert_eq!(body["kind"], "import-artifact");
+        assert_eq!(body["created"], true);
+        let tracking_id = body["tracking_id"].as_str().expect("应有跟踪项");
+        assert_eq!(count_rows(&port, "delivery_tracking"), 1);
+        assert_eq!(count_rows(&port, "delivery_drafts"), 0);
+        assert_eq!(count_rows(&port, "outbox_deliveries"), 0);
+        let view = get_json(&server, tracking_id);
+        assert_eq!(view["version"], body["version"]);
+        let list = get_list(&server, "/api/v1/workbench/assignments");
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["items"][0]["tracking_id"], tracking_id);
+    }
 }
 
 #[cfg(test)]
@@ -1353,7 +5056,8 @@ mod action_rules {
     //! 所以「入口表里有什么」可以变，「四道关的顺序与判据」只有一份。
 
     use super::{
-        ACTION_DRAFT, ACTION_LINK_SOURCE, ActionSurface, CLI_ENTRIES, available_on, select_allowed,
+        ACTION_DRAFT, ACTION_LINK_SOURCE, ACTION_SEND, ActionSurface, CLI_ENTRIES, available_on,
+        select_allowed,
     };
     use crate::authorization::{Principal, PrincipalKind, StageFacts};
     use crate::domain::DomainId;
@@ -1500,16 +5204,34 @@ mod action_rules {
         assert_eq!(allowed, vec![ACTION_LINK_SOURCE]);
     }
 
-    /// HTTP 面目前也没有入口：两条动作路由都还是 planned。
-    ///
-    /// 与上面那条不同，这一条**转 served 时必须更新**：那时 `available_on(Http)`
-    /// 应当包含对应动作，本用例改成断言包含关系即证明「路由开了，视图就跟上」。
+    /// HTTP 面随路由 `served` 露出入口：`link-source` / `draft` / `send` 都在。
+    /// 成员仍看不到 `send`：发送要 Release，资格不够就不列。
     #[test]
-    fn http_surface_has_no_entry_while_both_action_routes_are_planned() {
-        assert_eq!(
-            available_on(ActionSurface::Http),
-            Vec::<&'static str>::new(),
-            "有动作路由转 served 了：请把本条改成断言对应动作出现，并补一条端到端"
+    fn http_surface_lists_served_actions() {
+        let http = available_on(ActionSurface::Http);
+        assert_eq!(http, vec![ACTION_LINK_SOURCE, ACTION_DRAFT, ACTION_SEND]);
+        let allowed = select_allowed(
+            &[ACTION_LINK_SOURCE, ACTION_DRAFT, ACTION_SEND],
+            &http,
+            &facts(),
+            &member(),
+            Some(&project()),
         );
+        assert_eq!(allowed, vec![ACTION_LINK_SOURCE, ACTION_DRAFT]);
+    }
+
+    /// 发布操作人同时满足 Membership 与 Release：HTTP 面三个已接线动作都出现。
+    #[test]
+    fn http_surface_lists_send_to_a_release_operator() {
+        let mut facts = facts();
+        facts.release_operators.push(DomainId::new("user-1"));
+        let allowed = select_allowed(
+            &[ACTION_LINK_SOURCE, ACTION_DRAFT, ACTION_SEND],
+            &available_on(ActionSurface::Http),
+            &facts,
+            &member(),
+            Some(&project()),
+        );
+        assert_eq!(allowed, vec![ACTION_LINK_SOURCE, ACTION_DRAFT, ACTION_SEND]);
     }
 }

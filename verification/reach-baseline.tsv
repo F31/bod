@@ -100,5 +100,6 @@ recovery_models	255	live
 wakeup	249	live
 budget_dispatch_gate	247	live
 host_api	187	live
+host_client	186	live
 telemetry	157	live
 json_text	123	live

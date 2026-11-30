@@ -30,6 +30,65 @@ fn db_path() -> PathBuf {
     ))
 }
 
+/// 测试里的写宿主。
+///
+/// 观察命令的写路径只有宿主（切片 1 / 5.1），所以这些用例必须给一个**真**宿主：
+/// 用库 API 假造「已写入」会把「CLI 到底有没有走宿主」这件事重新藏起来。
+struct Host {
+    child: std::process::Child,
+    descriptor: String,
+    dir: PathBuf,
+}
+
+impl Host {
+    /// 描述文件路径（给 `--descriptor`）。
+    fn descriptor(&self) -> &str {
+        &self.descriptor
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 起一个服务于该库的写宿主。主体用 `CLI_USER`，否则宿主侧的审计归属与 CLI 不一致。
+fn start_host(path: &Path) -> Host {
+    let dir = path.with_extension("host");
+    std::fs::create_dir_all(&dir).expect("建宿主目录");
+    let descriptor = dir.join("host.endpoint.json");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bod"));
+    command
+        .args(["serve", "--listen", "127.0.0.1:0", "--descriptor"])
+        .arg(&descriptor)
+        .arg("--db")
+        .arg(path)
+        .env("USERNAME", CLI_USER)
+        .env("USER", CLI_USER)
+        .env("LOGNAME", CLI_USER)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().expect("应能启动 bod serve");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
+        if descriptor.exists() {
+            return Host {
+                child,
+                descriptor: descriptor.to_string_lossy().to_string(),
+                dir,
+            };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("宿主未在 20 s 内写出描述文件");
+}
+
 /// 一个已覆盖的目标：部署被观察、验证通过、开关同步、人群已知、制品摘要齐全。
 fn seed(path: &Path) {
     let mut store = SqliteStore::open(path, &BodConfig::default()).expect("应可建库");
@@ -233,7 +292,7 @@ fn missing_db_flag_is_refused() {
 ///   于是一次读取会悄悄变成一次 schema 写入，还在错误的位置留下一份空库。
 #[test]
 fn read_commands_refuse_missing_db_instead_of_creating_it() {
-    for command in ["observe", "tracking", "sources"] {
+    for command in ["tracking", "sources"] {
         let path = db_path();
         assert!(!path.exists(), "{command}: 前置应为不存在的路径");
         let db = path.to_string_lossy().to_string();
@@ -246,6 +305,52 @@ fn read_commands_refuse_missing_db_instead_of_creating_it() {
         assert!(stderr.contains("不存在"), "{command}: {stderr}");
         assert!(!path.exists(), "{command} 不得创建库");
     }
+}
+
+/// 写命令没有宿主时必须拒绝，并且**不碰库**（切片 1 / 5.1 的验收判据）。
+///
+/// 三条断言各挡一件事：
+/// - **稳定码**：`BOD_HOST_UNAVAILABLE` 与「宿主拒绝了这次请求」分开，
+///   前者要人先把宿主起起来，后者是这次请求本身不成立；
+/// - **不存半份结果**：失败时 stdout 必须空；
+/// - **库没被创建**：这是「不再自己打开 SQLite」的硬证据。只断言退出码的话，
+///   「先建库再抱怨没有宿主」也能过——而那仍然是一次可写打开。
+#[test]
+fn observe_without_a_host_refuses_and_creates_nothing() {
+    let path = db_path();
+    assert!(!path.exists(), "前置应为不存在的路径");
+    let descriptor = path.with_extension("host").join("host.endpoint.json");
+    assert!(!descriptor.exists());
+
+    let (code, stdout, stderr) = run(&[
+        "tracking",
+        "observe",
+        "--descriptor",
+        &descriptor.to_string_lossy(),
+        "--id",
+        "dt-1",
+        "--key",
+        "k-obs-1",
+        "--kind",
+        "deployment",
+        "--target",
+        "acme:prod:web",
+        "--observed-at",
+        "2026-11-21T12:00:00Z",
+        "--source-kind",
+        "manual",
+    ]);
+    assert_ne!(code, 0, "没有宿主必须失败，实际 stdout：{stdout}");
+    assert!(stdout.is_empty(), "失败不该往 stdout 写半份结果：{stdout}");
+    assert!(
+        stderr.contains("BOD_HOST_UNAVAILABLE"),
+        "要带稳定码，调用方才能区分「去起宿主」与「请求不成立」：{stderr}"
+    );
+    assert!(
+        stderr.contains("bod serve"),
+        "提示要给出下一步（起宿主）：{stderr}"
+    );
+    assert!(!path.exists(), "没有宿主时不得打开/创建数据库");
 }
 
 // ---------------------------------------------------------------------------
@@ -422,8 +527,8 @@ fn sources_can_be_scoped_to_one_project() {
 // 写入入口（P8 7.5.3 第一条）：`bod tracking import`
 // ---------------------------------------------------------------------------
 //
-// ADR-0009 选 B（写入只走 CLI）之后，这是交付域**第一条真实的写入口**：
-// HTTP 的五条 POST 仍是 planned，`serve` 依旧只读挂载。所以这些用例跑真实二进制、
+// 这是交付域**第一条真实的写入口**：HTTP 的五条 POST 已 served（切片 1 / 3.1），
+// 生产装配在 3.2。本命令仍直连业务库（5.x 改为打宿主）。用例跑真实二进制、
 // 跑真实库——参数解析、退出码、幂等语义与「写进去读得到」都是契约的一部分。
 
 /// 用例里的本机账户。真实部署读的是同一个环境变量，改不了，也不需要改。
@@ -965,12 +1070,12 @@ fn link_creates_missing_targets_by_identity() {
 // 「照着旧状态做决定」这层关系，硬加一个闸门只会让并发记录互相把对方判过期。
 // 这一组用例钉的是入口语义，不是 3.1 的写入原语（后者在 store 用例里）。
 
-fn observe_args<'a>(db: &'a str, key: &'a str, kind: &'a str, at: &'a str) -> Vec<&'a str> {
+fn observe_args<'a>(descriptor: &'a str, key: &'a str, kind: &'a str, at: &'a str) -> Vec<&'a str> {
     vec![
         "tracking",
         "observe",
-        "--db",
-        db,
+        "--descriptor",
+        descriptor,
         "--id",
         "dt-1",
         "--key",
@@ -1009,12 +1114,15 @@ fn evidence_len(db: &str) -> usize {
 fn observe_records_a_deployment_without_bumping_the_version() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
     let db = path.to_string_lossy().to_string();
+    let desc = host.descriptor();
     let before = evidence_len(&db);
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &observe_args(&db, "k-obs-1", "deployment", "2026-11-21T12:00:00Z"),
+        &observe_args(desc, "k-obs-1", "deployment", "2026-11-21T12:00:00Z"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -1063,15 +1171,12 @@ fn observe_records_a_deployment_without_bumping_the_version() {
 fn observe_requires_the_business_time() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "observe",
-            "--db",
-            &db,
             "--id",
             "dt-1",
             "--key",
@@ -1097,11 +1202,25 @@ fn observe_requires_the_business_time() {
 fn observe_refuses_a_time_it_cannot_read() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &observe_args(&db, "k-obs-1", "deployment", "2026-11-21 12:00"),
+        &[
+            "tracking",
+            "observe",
+            "--id",
+            "dt-1",
+            "--key",
+            "k-obs-1",
+            "--kind",
+            "deployment",
+            "--target",
+            "acme:prod:web",
+            "--observed-at",
+            "2026-11-21 12:00",
+            "--source-kind",
+            "manual",
+        ],
     );
     assert_ne!(code, 0, "坏时间必须失败，实际 stdout：{stdout}");
     assert!(stderr.contains("RFC 3339"), "错误要指向正确形态：{stderr}");
@@ -1119,7 +1238,10 @@ fn observe_refuses_a_time_it_cannot_read() {
 fn observe_refuses_a_connector_claim_without_a_source_revision() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
     let db = path.to_string_lossy().to_string();
+    let desc = host.descriptor();
     let before = evidence_len(&db);
 
     let (code, stdout, stderr) = run_as(
@@ -1127,8 +1249,8 @@ fn observe_refuses_a_connector_claim_without_a_source_revision() {
         &[
             "tracking",
             "observe",
-            "--db",
-            &db,
+            "--descriptor",
+            desc,
             "--id",
             "dt-1",
             "--key",
@@ -1161,15 +1283,17 @@ fn observe_refuses_a_connector_claim_without_a_source_revision() {
 fn observe_refuses_an_unlinked_target_and_names_the_fix() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
+    let desc = host.descriptor();
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "observe",
-            "--db",
-            &db,
+            "--descriptor",
+            desc,
             "--id",
             "dt-1",
             "--key",
@@ -1203,15 +1327,12 @@ fn observe_refuses_an_unlinked_target_and_names_the_fix() {
 fn observe_takes_exactly_one_target() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "observe",
-            "--db",
-            &db,
             "--id",
             "dt-1",
             "--key",
@@ -1240,12 +1361,15 @@ fn observe_takes_exactly_one_target() {
 fn observe_manual_evidence_needs_a_note() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
     let db = path.to_string_lossy().to_string();
+    let desc = host.descriptor();
     let before = evidence_len(&db);
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &observe_args(&db, "k-obs-1", "manual-evidence", "2026-11-21T12:00:00Z"),
+        &observe_args(desc, "k-obs-1", "manual-evidence", "2026-11-21T12:00:00Z"),
     );
     assert_ne!(code, 0, "空备注必须失败，实际 stdout：{stdout}");
     assert!(
@@ -1261,8 +1385,11 @@ fn observe_manual_evidence_needs_a_note() {
 fn observe_replays_without_duplicating_the_timeline() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
     let db = path.to_string_lossy().to_string();
-    let args = observe_args(&db, "k-obs-1", "rollback", "2026-11-21T13:00:00Z");
+    let desc = host.descriptor();
+    let args = observe_args(desc, "k-obs-1", "rollback", "2026-11-21T13:00:00Z");
 
     let (code, stdout, stderr) = run_as(CLI_USER, &args);
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -1282,7 +1409,7 @@ fn observe_replays_without_duplicating_the_timeline() {
     // 换一个键、同样的内容：同一事实，仍然只有一行（连接器轮询是常态）。
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &observe_args(&db, "k-obs-2", "rollback", "2026-11-21T13:00:00Z"),
+        &observe_args(desc, "k-obs-2", "rollback", "2026-11-21T13:00:00Z"),
     );
     assert_eq!(code, 0, "重复上报不是错误，stderr: {stderr}");
     let repeated: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -2181,12 +2308,16 @@ fn delegate_args<'a>(db: &'a str, key: &'a str, expiry: &'a str) -> Vec<&'a str>
     ]
 }
 
-fn observe_with_delegation<'a>(db: &'a str, key: &'a str, delegation: &'a str) -> Vec<&'a str> {
+fn observe_with_delegation<'a>(
+    descriptor: &'a str,
+    key: &'a str,
+    delegation: &'a str,
+) -> Vec<&'a str> {
     vec![
         "tracking",
         "observe",
-        "--db",
-        db,
+        "--descriptor",
+        descriptor,
         "--id",
         "dt-1",
         "--key",
@@ -2209,12 +2340,15 @@ fn observe_with_delegation<'a>(db: &'a str, key: &'a str, delegation: &'a str) -
 fn delegation_gates_a_continuous_observation_on_the_real_cli() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
     let db = path.to_string_lossy().to_string();
+    let desc = host.descriptor();
 
     // 没有委任就带 --delegation：拒绝，且不建任何关联。
     let (code, _, stderr) = run_as(
         CLI_USER,
-        &observe_with_delegation(&db, "k-no-delegation", "del-missing"),
+        &observe_with_delegation(desc, "k-no-delegation", "del-missing"),
     );
     assert_ne!(code, 0);
     assert!(stderr.contains("DELEGATION_NOT_FOUND"), "stderr: {stderr}");
@@ -2230,7 +2364,7 @@ fn delegation_gates_a_continuous_observation_on_the_real_cli() {
         .expect("应给出委任 ID")
         .to_string();
 
-    let (code, stdout, stderr) = run_as(CLI_USER, &observe_with_delegation(&db, "k-obs", &id));
+    let (code, stdout, stderr) = run_as(CLI_USER, &observe_with_delegation(desc, "k-obs", &id));
     assert_eq!(code, 0, "stderr: {stderr}");
     let observed: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
     assert_eq!(observed["recorded"], true);
@@ -2240,8 +2374,8 @@ fn delegation_gates_a_continuous_observation_on_the_real_cli() {
     let one_off = vec![
         "tracking",
         "observe",
-        "--db",
-        db.as_str(),
+        "--descriptor",
+        desc,
         "--id",
         "dt-1",
         "--key",
@@ -2263,7 +2397,10 @@ fn delegation_gates_a_continuous_observation_on_the_real_cli() {
 fn expired_delegation_shows_stale_and_refuses_new_observations() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
     let db = path.to_string_lossy().to_string();
+    let desc = host.descriptor();
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &delegate_args(&db, "k-past", "2020-01-01T00:00:00Z"),
@@ -2273,7 +2410,10 @@ fn expired_delegation_shows_stale_and_refuses_new_observations() {
     let id = outcome["delegation_id"].as_str().expect("应有 ID");
     assert_eq!(outcome["state"], "expired");
 
-    let (code, _, stderr) = run_as(CLI_USER, &observe_with_delegation(&db, "k-expired-obs", id));
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &observe_with_delegation(desc, "k-expired-obs", id),
+    );
     assert_ne!(code, 0);
     assert!(stderr.contains("DELEGATION_NOT_ACTIVE"), "stderr: {stderr}");
     assert!(
@@ -2295,7 +2435,10 @@ fn expired_delegation_shows_stale_and_refuses_new_observations() {
 fn revoked_delegation_shows_unknown_on_the_cli() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
     let db = path.to_string_lossy().to_string();
+    let desc = host.descriptor();
     let (code, stdout, stderr) = run_as(
         CLI_USER,
         &delegate_args(&db, "k-live", "2030-01-01T00:00:00Z"),
@@ -2327,7 +2470,7 @@ fn revoked_delegation_shows_unknown_on_the_cli() {
 
     let (code, _, stderr) = run_as(
         CLI_USER,
-        &observe_with_delegation(&db, "k-after-revoke", &id),
+        &observe_with_delegation(desc, "k-after-revoke", &id),
     );
     assert_ne!(code, 0);
     assert!(stderr.contains("DELEGATION_NOT_ACTIVE"), "stderr: {stderr}");
@@ -3043,8 +3186,11 @@ fn a_rejected_link_still_leaves_a_denial_audit() {
 fn a_rollback_after_an_unknown_dispatch_reports_the_appended_correction() {
     let path = db_path();
     seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
+    let host = start_host(&path);
     let db = path.to_string_lossy().to_string();
+    let desc = host.descriptor();
     let (draft, revision, evidence) = create_draft_via_cli(&db, "k-send-draft-rb", "原答复正文");
     let (code, stdout, stderr) = run_as(
         CLI_USER,
@@ -3073,7 +3219,7 @@ fn a_rollback_after_an_unknown_dispatch_reports_the_appended_correction() {
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &observe_args(&db, "k-rollback-cli", "rollback", "2026-11-21T13:00:00Z"),
+        &observe_args(desc, "k-rollback-cli", "rollback", "2026-11-21T13:00:00Z"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let observed: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");

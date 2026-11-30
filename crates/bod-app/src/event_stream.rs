@@ -10,8 +10,12 @@
 //!
 //! 为什么"要求重订阅"而不是"从最新继续"：后者会让客户端以为连续，实际中间缺一段，
 //! 控制命令会基于错误状态给出"成功"回执——这正是 RM06 要禁止的假象。
+//!
+//! 并发订阅数由 [`SubscriberGauge`] 记录（ADR-0013 条件 A）。传输仍走独立线程，
+//! 不引入 tokio / axum。
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// SSE 响应内容类型。
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
@@ -19,6 +23,60 @@ pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
 pub const DEFAULT_RETRY_MS: u64 = 2_000;
 /// 单次补齐最多推送多少条，避免一次订阅把积压全塞进内存。
 pub const DEFAULT_BACKLOG_LIMIT: usize = 256;
+/// ADR-0013 条件 A：单进程并发 SSE 订阅超过该值即重评同步栈。
+pub const ASYNC_REVIEW_SUBSCRIBER_THRESHOLD: usize = 50;
+
+/// 单进程当前占用线程的 SSE 订阅数。ADR-0013 条件 A 读这个数，不读线程总数。
+///
+/// 计数只覆盖**已经开始推 SSE 帧**的连接：鉴权失败的 401 不占订阅。
+/// `Clone` 共享同一计数，宿主在 `run` 之前把一份交给测试或观测。
+#[derive(Debug, Clone, Default)]
+pub struct SubscriberGauge {
+    live: Arc<AtomicUsize>,
+}
+
+impl SubscriberGauge {
+    pub fn new() -> Self {
+        Self {
+            live: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// 当前并发订阅数。条件 A 的输入就是这个值。
+    pub fn live(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
+    }
+
+    /// 条件 A 是否成立。阈值写在常量里，避免各处手写 `> 50`。
+    pub fn exceeds_async_review_threshold(&self) -> bool {
+        self.live() > ASYNC_REVIEW_SUBSCRIBER_THRESHOLD
+    }
+
+    /// 登记一个正在服务的订阅。`Drop`（含 panic 展开）时减一。
+    #[must_use = "丢掉租约会立刻把订阅从并发计数里去掉"]
+    pub fn enter(&self) -> SubscriberLease {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        SubscriberLease {
+            live: Arc::clone(&self.live),
+        }
+    }
+}
+
+/// 一次 SSE 订阅的计数租约。连接结束或线程展开时自动归还。
+#[derive(Debug)]
+pub struct SubscriberLease {
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for SubscriberLease {
+    fn drop(&mut self) {
+        let _ = self
+            .live
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+}
 
 /// 一条持久事件。`sequence` 由事件源单调分配，客户端游标就是它。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,6 +774,121 @@ mod tests {
             CursorRequest::resolve(None, None, None),
             CursorRequest::FromStart
         );
+    }
+
+    #[test]
+    fn live_subscriber_count_is_the_condition_a_input() {
+        let gauge = SubscriberGauge::new();
+        assert_eq!(gauge.live(), 0);
+        assert!(!gauge.exceeds_async_review_threshold());
+
+        let first = gauge.enter();
+        let second = gauge.enter();
+        assert_eq!(gauge.live(), 2, "两份租约必须同时可见");
+        drop(first);
+        assert_eq!(gauge.live(), 1);
+        drop(second);
+        assert_eq!(gauge.live(), 0);
+
+        let leases: Vec<_> = (0..=ASYNC_REVIEW_SUBSCRIBER_THRESHOLD)
+            .map(|_| gauge.enter())
+            .collect();
+        assert_eq!(gauge.live(), ASYNC_REVIEW_SUBSCRIBER_THRESHOLD + 1);
+        assert!(
+            gauge.exceeds_async_review_threshold(),
+            "条件 A 是 live > {ASYNC_REVIEW_SUBSCRIBER_THRESHOLD}"
+        );
+        drop(leases);
+        assert_eq!(gauge.live(), 0);
+        assert!(!gauge.exceeds_async_review_threshold());
+    }
+
+    #[test]
+    fn subscriber_lease_returns_the_count_on_unwind() {
+        let gauge = SubscriberGauge::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lease = gauge.enter();
+            assert_eq!(gauge.live(), 1);
+            panic!("订阅线程展开");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(
+            gauge.live(),
+            0,
+            "线程展开必须归还计数，否则条件 A 会永远被卡在高位"
+        );
+    }
+
+    #[test]
+    fn cloned_gauges_share_the_same_live_count() {
+        let gauge = SubscriberGauge::new();
+        let clone = gauge.clone();
+        let _lease = gauge.enter();
+        assert_eq!(
+            clone.live(),
+            1,
+            "HostServer::run 之前交给观测的那份必须读到同一计数"
+        );
+        drop(_lease);
+        assert_eq!(clone.live(), 0);
+    }
+
+    #[test]
+    fn production_manifests_do_not_depend_on_tokio_or_axum() {
+        let workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("工作区根目录");
+        let manifests = [
+            workspace.join("Cargo.toml"),
+            workspace.join("crates/bod-core/Cargo.toml"),
+            workspace.join("crates/bod-app/Cargo.toml"),
+            workspace.join("crates/bod/Cargo.toml"),
+            workspace.join("apps/desktop/src-tauri/Cargo.toml"),
+            workspace.join("xtask/Cargo.toml"),
+        ];
+        let mut hits = Vec::new();
+        for path in &manifests {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|err| panic!("读 {} 失败：{err}", path.display()));
+            for name in dependency_crate_names(&text) {
+                if name == "tokio"
+                    || name == "axum"
+                    || name.starts_with("tokio-")
+                    || name.starts_with("axum-")
+                {
+                    hits.push(format!("{}: {name}", path.display()));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "ADR-0013：本切片不得引入 tokio/axum，命中 {hits:?}"
+        );
+    }
+
+    fn dependency_crate_names(manifest: &str) -> Vec<String> {
+        let mut in_deps = false;
+        let mut names = Vec::new();
+        for raw in manifest.lines() {
+            let line = raw.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                in_deps = line.contains("dependencies");
+                continue;
+            }
+            if !in_deps || line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, _)) = line.split_once('=') else {
+                continue;
+            };
+            let name = key.trim().trim_matches('"');
+            let name = name.split('.').next().unwrap_or(name);
+            if !name.is_empty() {
+                names.push(name.to_string());
+            }
+        }
+        names
     }
 
     #[test]

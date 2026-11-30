@@ -178,6 +178,7 @@ impl From<AcceptanceStoreError> for ApiError {
                 "重新读取当前接受指针后重试",
             ),
             AcceptanceStoreError::NotFound(what) => Self::not_found("", what),
+            AcceptanceStoreError::ScopeMismatch => Self::not_found("", "成果"),
         }
     }
 }

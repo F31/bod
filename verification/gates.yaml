@@ -377,10 +377,10 @@
 - id: I-13
   kind: invariant
   requirement: 共享任务清单由单一协调入口更新，手工勾选不绕过验收
-  module: bod-app::merge_queue
+  module: bod-app::openspec_integration
   status: planned
-  evidence: cargo test -p bod-app merge_queue
-  note: P3 出口 2.6 的真实接口变化样本未取得；现有串行合并用例只作支撑证据，不升 implemented
+  evidence: cargo test -p bod-app openspec_integration
+  note: 手工勾选仅作为观察已有模块用例；共享任务清单的实际协调入口与验收联动尚未贯通，保持 planned。真实接口变化样本已取得，但不能替代该入口证据
 - id: I-14
   kind: invariant
   requirement: 任务恢复不会自动将原始输出晋升为知识
@@ -575,10 +575,10 @@
 - id: G-7
   kind: gate
   requirement: 多 Agent 仓库闭环
-  module: bod-app::coding_integration
+  module: bod-app::store::merge_binding
   status: planned
-  evidence: cargo test -p bod-app coding_integration
-  note: P3 出口 2.6 真实接口样本未取得，门禁保持 planned
+  evidence: cargo test -p bod-app two_attempts_close_the_repository_loop && cargo test -p bod --test repository_cli queue_cli_two_attempts
+  note: 双 Attempt 真实 Git 候选已走生产入队/认领/树核对/D5 组合证据/核销/expected-old 更新/消费；共享契约冲突、FIFO、已接受占用与主干前进重建有命名用例。6.2 归档协调已接通。6.3 生产合并队列已接通。6.4 终评已勾选。P3 仓库闭环写入口是 bod repository。交付 HTTP 写入口已改由 ADR-0011（控制面唯一写者）与 s1-zero-agent-workbench 承接，不是 P3 缺口。跨宿主身份归 P6。仍缺两个 Agent 执行进程真实并发，门禁保持 planned
 - id: G-13
   kind: gate
   requirement: 反馈污染/冲突/回滚测试

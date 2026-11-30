@@ -198,4 +198,13 @@ fn latest_verification_record_decides() {
         "较新的 verified 应覆盖较早的 waived：{:?}",
         view.targets[2]
     );
+    insert_verification(&store, "vr-3c", "rev-3", "waived", 50);
+    let view = store
+        .delivery_tracking_view("company-default", "dt-1")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !view.targets[2].verdict.is_covered(),
+        "后写入的豁免不能被更早写入但时间戳较新的验证覆盖"
+    );
 }

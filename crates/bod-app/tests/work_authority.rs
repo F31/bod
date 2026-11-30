@@ -135,6 +135,7 @@ fn direct_without_manager() {
         &facts,
         &AcceptanceRequest {
             actor: DomainId::new(acceptor),
+            scope: scope.clone(),
             role: ActorRole::Acceptor,
             revision,
             current_revision: revision,
@@ -582,6 +583,7 @@ fn separate_release() {
         &facts,
         &AcceptanceRequest {
             actor: DomainId::new(acceptor),
+            scope: scope.clone(),
             role: ActorRole::Acceptor,
             revision,
             current_revision: revision,
@@ -600,6 +602,7 @@ fn separate_release() {
         &facts,
         &AcceptanceRequest {
             actor: DomainId::new(tester),
+            scope: scope.clone(),
             role: ActorRole::Tester,
             revision,
             current_revision: revision,

@@ -928,16 +928,15 @@ mod tests {
             eprintln!("跳过：本机没有 python/node");
             return;
         };
-        first.set_args(
-            script(
-                &first,
-                // 第二行之后留足存活时间：本测试要跨「宿主退出 → 新宿主接管」两个时刻，
-                // 进程若在 inspect 之前退出，会被正确判成 Unknown，测试就测不到接管。
-                "import time\nprint('a', flush=True)\ntime.sleep(0.6)\nprint('b', flush=True)\ntime.sleep(5)",
-                "console.log('a'); setTimeout(()=>{console.log('b')},600); setTimeout(()=>{},5600);",
-            ),
-            now_ms(),
+        let mut args = script(
+            &first,
+            // 等待测试侧信号后再输出第二行；超时仍退出，避免失败时遗留永久子进程。
+            "import os,sys,time\nprint('a', flush=True)\nend=time.monotonic()+120\nwhile not os.path.exists(sys.argv[1]) and time.monotonic()<end: time.sleep(0.02)\nif os.path.exists(sys.argv[1]): print('b', flush=True)\ntime.sleep(10)",
+            "const fs=require('fs'); console.log('a'); let end=Date.now()+120000; let t=setInterval(()=>{if(fs.existsSync(process.argv[1])){clearInterval(t); console.log('b'); setTimeout(()=>{},10000)}else if(Date.now()>=end){clearInterval(t)}},20);",
         );
+        let continue_signal = root.join("continue-replay");
+        args.push(continue_signal.to_string_lossy().into_owned());
+        first.set_args(args, now_ms());
         assert!(matches!(
             first.start(&request("inv-restart")),
             StartOutcome::Accepted { .. }
@@ -956,6 +955,7 @@ mod tests {
             Some(ExecutionState::Running),
             "新适配器必须能对同一会话回答 Running"
         );
+        std::fs::write(&continue_signal, b"continue").expect("允许子进程输出第二行");
         let replayed = collect_until(&mut second, "inv-restart", 2, Duration::from_secs(5));
         let sequences: Vec<u64> = replayed.iter().map(|e| e.source_sequence).collect();
         assert_eq!(

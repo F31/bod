@@ -169,9 +169,24 @@ pub struct StageFacts {
 }
 
 impl StageFacts {
+    /// 仅用于事实查询；需要授权判定时必须使用带目标范围的方法。
     pub fn has_active_grant(&self, principal: &DomainId, permission: Permission) -> bool {
         self.grants.iter().any(|grant| {
             grant.principal_id == *principal && grant.permission == permission && grant.active
+        })
+    }
+
+    pub fn has_active_grant_in_scope(
+        &self,
+        principal: &DomainId,
+        permission: Permission,
+        requested: &Scope,
+    ) -> bool {
+        self.grants.iter().any(|grant| {
+            grant.principal_id == *principal
+                && grant.permission == permission
+                && grant.active
+                && grant.scope.contains(requested)
         })
     }
 
@@ -230,6 +245,7 @@ pub enum StageDenial {
     NotReleaseOperator,
     ExecutorCannotAccept,
     StaleRevision,
+    ScopeMismatch,
 }
 
 impl StageDenial {
@@ -241,6 +257,7 @@ impl StageDenial {
             Self::NotReleaseOperator => "not_release_operator",
             Self::ExecutorCannotAccept => "executor_cannot_accept",
             Self::StaleRevision => "stale_revision",
+            Self::ScopeMismatch => "scope_mismatch",
         }
     }
 }
@@ -318,7 +335,7 @@ pub fn authorize_stage(
             }
         }
         StageRequirement::ScopeApproval => {
-            if facts.has_active_grant(&actor.id, Permission::ManageScope) {
+            if facts.has_active_grant_in_scope(&actor.id, Permission::ManageScope, &target.scope) {
                 StageDecision::Allowed {
                     basis: "grant:manage_scope".to_string(),
                     audit: audit("范围批准权".to_string()),
@@ -331,7 +348,7 @@ pub fn authorize_stage(
             }
         }
         StageRequirement::Dispatch => {
-            if facts.has_active_grant(&actor.id, Permission::Dispatch) {
+            if facts.has_active_grant_in_scope(&actor.id, Permission::Dispatch, &target.scope) {
                 StageDecision::Allowed {
                     basis: "grant:dispatch".to_string(),
                     audit: audit("分派权".to_string()),
@@ -363,7 +380,7 @@ pub fn authorize_stage(
                     audit: audit("执行者本人不能接受自己的成果".to_string()),
                 };
             }
-            if facts.has_active_grant(&actor.id, Permission::Accept) {
+            if facts.has_active_grant_in_scope(&actor.id, Permission::Accept, &target.scope) {
                 StageDecision::Allowed {
                     basis: "grant:accept".to_string(),
                     audit: audit("接受权且非执行者".to_string()),
@@ -392,8 +409,8 @@ pub fn authorize_stage(
 }
 
 /// 预算权单列：范围批准权、分派权都不派生它（AZ03 的另一半）。
-pub fn may_manage_budget(facts: &StageFacts, actor: &Principal) -> bool {
-    facts.has_active_grant(&actor.id, Permission::ManageBudget)
+pub fn may_manage_budget(facts: &StageFacts, actor: &Principal, scope: &Scope) -> bool {
+    facts.has_active_grant_in_scope(&actor.id, Permission::ManageBudget, scope)
 }
 
 // ---------------------------------------------------------------------------
@@ -664,6 +681,18 @@ pub fn access_record(
     if !record_visible(facts, actor, record) {
         return RecordAccess::Invisible;
     }
+    if record.scope != target.scope {
+        return RecordAccess::Allowed(StageDecision::Denied {
+            reason: StageDenial::ScopeMismatch,
+            audit: StageAudit {
+                actor: actor.id.clone(),
+                action,
+                scope: record.scope.clone(),
+                basis: "记录范围与动作目标不一致".to_string(),
+                at: at.to_string(),
+            },
+        });
+    }
     RecordAccess::Allowed(authorize_stage(facts, actor, action, target, at))
 }
 
@@ -798,6 +827,7 @@ pub enum EvidenceKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptanceRequest {
     pub actor: DomainId,
+    pub scope: Scope,
     pub role: ActorRole,
     pub revision: u64,
     pub current_revision: u64,
@@ -839,7 +869,7 @@ pub fn check_acceptance(
     if assignee == Some(&request.actor) {
         return AcceptanceVerdict::Refused(AcceptanceRefusal::ExecutorCannotAccept);
     }
-    if !facts.has_active_grant(&request.actor, Permission::Accept) {
+    if !facts.has_active_grant_in_scope(&request.actor, Permission::Accept, &request.scope) {
         return AcceptanceVerdict::Refused(AcceptanceRefusal::MissingAcceptanceRight);
     }
     if request.evidence.is_empty() {
@@ -1288,6 +1318,64 @@ mod stage_permission_tests {
 
     const AT: &str = "2026-11-21T10:00:00Z";
 
+    #[test]
+    fn stage_and_acceptance_grants_must_cover_the_requested_scope() {
+        let actor = user("user-owner");
+        let mut facts = facts();
+        for permission in [
+            Permission::ManageScope,
+            Permission::Dispatch,
+            Permission::Accept,
+            Permission::ManageBudget,
+        ] {
+            facts.grants.push(grant("user-owner", permission, true));
+        }
+        let foreign_project = StageTarget::new(scope("project-2", "issue-2"), 5);
+        for action in [
+            StageAction::ManageScope,
+            StageAction::Dispatch,
+            StageAction::Accept,
+        ] {
+            assert!(matches!(
+                authorize_stage(&facts, &actor, action, &foreign_project, AT),
+                StageDecision::Denied {
+                    reason: StageDenial::MissingGrant,
+                    ..
+                }
+            ));
+            assert!(authorize_stage(&facts, &actor, action, &target(), AT).is_allowed());
+        }
+        assert!(!may_manage_budget(&facts, &actor, &foreign_project.scope));
+        assert!(may_manage_budget(&facts, &actor, &target().scope));
+        let request = AcceptanceRequest {
+            actor: actor.id.clone(),
+            scope: foreign_project.scope.clone(),
+            role: ActorRole::Acceptor,
+            revision: 5,
+            current_revision: 5,
+            evidence: vec![EvidenceKind::TestReport],
+        };
+        assert_eq!(
+            check_acceptance(&facts, &request, None),
+            AcceptanceVerdict::Refused(AcceptanceRefusal::MissingAcceptanceRight)
+        );
+        let mut company_grant = grant("user-owner", Permission::Dispatch, true);
+        company_grant.scope.project_id = None;
+        company_grant.scope.issue_id = None;
+        facts.grants.push(company_grant.clone());
+        assert!(
+            authorize_stage(&facts, &actor, StageAction::Dispatch, &foreign_project, AT)
+                .is_allowed()
+        );
+        company_grant.scope.company_id = DomainId::new("foreign-company");
+        facts.grants.pop();
+        facts.grants.push(company_grant);
+        assert!(
+            !authorize_stage(&facts, &actor, StageAction::Dispatch, &foreign_project, AT)
+                .is_allowed()
+        );
+    }
+
     /// 审计表存的是 `as_str`，读回必须还原；漏一个会导致审计只能看不能算。
     #[test]
     fn stage_action_text_round_trips() {
@@ -1335,7 +1423,10 @@ mod stage_permission_tests {
             }
             other => panic!("只有范围批准权不得分派，实得 {other:?}"),
         }
-        assert!(!may_manage_budget(&facts, &actor), "范围批准权不派生预算权");
+        assert!(
+            !may_manage_budget(&facts, &actor, &target().scope),
+            "范围批准权不派生预算权"
+        );
 
         // 补上分派权才放行，且依据写明用的是哪一项。
         facts
@@ -1347,7 +1438,10 @@ mod stage_permission_tests {
             StageDecision::Allowed { basis, .. } => assert_eq!(basis, "grant:dispatch"),
             _ => unreachable!(),
         }
-        assert!(!may_manage_budget(&facts, &actor), "分派权同样不派生预算权");
+        assert!(
+            !may_manage_budget(&facts, &actor, &target().scope),
+            "分派权同样不派生预算权"
+        );
     }
 
     /// 2.1：接受权与发布权互不派生；一人兼任时逐项写出依据。
@@ -1813,6 +1907,7 @@ mod stage_permission_tests {
             .push(grant("user-dev", Permission::Accept, true));
         let request = AcceptanceRequest {
             actor: DomainId::new("user-dev"),
+            scope: scope("project-1", "issue-1"),
             role: ActorRole::Executor,
             revision: 5,
             current_revision: 5,
@@ -1833,6 +1928,7 @@ mod stage_permission_tests {
             .push(grant("user-tester", Permission::Accept, true));
         let request = AcceptanceRequest {
             actor: DomainId::new("user-tester"),
+            scope: scope("project-1", "issue-1"),
             role: ActorRole::Tester,
             revision: 5,
             current_revision: 5,
@@ -1878,6 +1974,7 @@ mod stage_permission_tests {
             .push(grant("user-owner", Permission::Accept, true));
         let stale = AcceptanceRequest {
             actor: DomainId::new("user-owner"),
+            scope: scope("project-1", "issue-1"),
             role: ActorRole::Acceptor,
             revision: 4,
             current_revision: 5,
@@ -2042,7 +2139,11 @@ mod stage_permission_tests {
                 ..
             }
         ));
-        assert!(!may_manage_budget(&facts, &user("user-dev")));
+        assert!(!may_manage_budget(
+            &facts,
+            &user("user-dev"),
+            &target().scope
+        ));
     }
 
     /// 2.6：无法撤销的外部凭据进对账，不假装已处理。

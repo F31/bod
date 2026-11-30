@@ -15,6 +15,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod archive_admit;
+mod archive_commit;
+mod archive_plan;
+mod archive_stage;
 mod cross_check;
 mod impact_sample;
 mod reach;
@@ -467,6 +471,88 @@ const MIGRATION_TABLES: &[(&str, &[&str])] = &[
     ),
     ("034_budget_outbox_scope.sql", &["budget_outbox_scopes"]),
     ("035_cleanup_outbox_scope.sql", &["cleanup_outbox_scopes"]),
+    ("036_merge_queue.sql", &["merge_queue_items"]),
+    ("037_merge_queue_claims.sql", &["merge_queue_claims"]),
+    (
+        "038_merge_queue_observations.sql",
+        &["merge_queue_target_observations"],
+    ),
+    (
+        "039_delivery_candidate_bindings.sql",
+        &["delivery_candidate_bindings"],
+    ),
+    (
+        "040_verification_record_order.sql",
+        &["verification_record_order"],
+    ),
+    ("041_verification_scope_guard.sql", &[]),
+    (
+        "042_repository_registry.sql",
+        &["repository_registrations", "repository_revocations"],
+    ),
+    (
+        "043_merge_repository_bindings.sql",
+        &["merge_repository_bindings"],
+    ),
+    (
+        "044_file_upload_channel.sql",
+        &[
+            "file_upload_channels",
+            "file_upload_channel_revocations",
+            "file_upload_receipts",
+        ],
+    ),
+    (
+        "045_merge_queue_git_inspections.sql",
+        &["merge_queue_git_inspections"],
+    ),
+    (
+        "046_merge_queue_tree_checks.sql",
+        &["merge_queue_tree_checks"],
+    ),
+    (
+        "047_merge_queue_host_checks.sql",
+        &["merge_queue_host_checks"],
+    ),
+    (
+        "048_merge_queue_ref_updates.sql",
+        &["merge_queue_ref_updates"],
+    ),
+    (
+        "049_merge_queue_acceptances.sql",
+        &["merge_queue_acceptances"],
+    ),
+    (
+        "050_merge_queue_legacy_withdrawals.sql",
+        &["merge_queue_legacy_withdrawals"],
+    ),
+    (
+        "051_plan_revisions.sql",
+        &[
+            "plan_revisions",
+            "plan_revision_items",
+            "plan_revision_claims",
+            "merge_queue_plan_sources",
+        ],
+    ),
+    (
+        "052_merge_queue_consumptions.sql",
+        &["merge_queue_consumptions"],
+    ),
+    ("053_merge_queue_rebuilds.sql", &["merge_queue_rebuilds"]),
+    (
+        "054_merge_queue_verifications.sql",
+        &["merge_queue_verifications"],
+    ),
+    (
+        "055_merge_queue_artifact_acceptances.sql",
+        &["merge_queue_artifact_acceptances"],
+    ),
+    (
+        "056_merge_queue_ticket_redemptions.sql",
+        &["merge_queue_ticket_redemptions"],
+    ),
+    ("057_host_runtime.sql", &["host_runtime"]),
 ];
 
 fn inspect_migration_tables<'a>(sql: &str, required: &'a [&str]) -> (Vec<&'a str>, Vec<String>) {
@@ -1110,6 +1196,13 @@ fn print_help() {
     println!("usage: xtask <command> [options]");
     println!("  verify --stage P0   G-1 依赖方向与 AGENTS.md 声明校验");
     println!("  migration-check     全部迁移表覆盖与破坏性 DDL 检查");
+    println!("  archive-plan CHANGE...  只读预览共享需求与串行顺序，不执行归档");
+    println!(
+        "  archive-admit CHANGE --evidence PATH --consistency PATH  登记集成/一致性证据并准入，不执行归档"
+    );
+    println!("  archive-stage CHANGE  在跨进程锁下隔离暂存完整候选树，不写入现行规格");
+    println!("  archive-commit CHANGE  按可恢复日志写入现行规格并把 Change 迁入 archive/");
+    println!("  merge-inspect REPO TARGET CANDIDATE MERGE 只读核对 Git 提交双亲，不执行合并或验收");
     println!("  bench [--out PATH]  P7 容量基线实测（Markdown 报告）");
     println!("  freeze [--out-dir DIR] 连跑两轮同一测量集并对比（4.1 预算冻结）");
     println!("  drill --list        P2—P6 真实演练案件清单");
@@ -1523,6 +1616,38 @@ fn main() -> ExitCode {
         [cmd, rest @ ..] if cmd == "reach" => return reach_command(rest),
         [cmd, rest @ ..] if cmd == "impact" => impact(rest),
         [cmd, rest @ ..] if cmd == "revalidate" => revalidate(rest),
+        [cmd, rest @ ..] if cmd == "archive-plan" => archive_plan::run(&root, rest),
+        [cmd, rest @ ..] if cmd == "archive-admit" => archive_admit::run(&root, rest),
+        [cmd, rest @ ..] if cmd == "archive-stage" => archive_stage::run(&root, rest),
+        [cmd, rest @ ..] if cmd == "archive-commit" => archive_commit::run(&root, rest),
+        [cmd, repo, target, candidate, merge] if cmd == "merge-inspect" => {
+            use bod_app::merge_queue::{MergeCandidate, MergeQueue, MergeRequest};
+            let mut queue = MergeQueue::new("inspection-only");
+            queue.enqueue(MergeRequest {
+                request_id: "inspection".into(),
+                candidate: MergeCandidate {
+                    candidate_id: "inspection".into(),
+                    branch: "inspection".into(),
+                    head_commit: candidate.clone(),
+                    base_target: target.clone(),
+                    claims: vec![],
+                },
+                target_ref: "inspection-only".into(),
+            });
+            match queue.begin_git_verification(Path::new(repo), target, merge) {
+                Ok(ticket) => {
+                    println!(
+                        "[merge-inspect] 双亲匹配，提交 {}；未执行内容验证、ref 更新或验收",
+                        ticket.combination
+                    );
+                    true
+                }
+                Err(err) => {
+                    eprintln!("[merge-inspect] FAIL {err}");
+                    false
+                }
+            }
+        }
         [cmd, opt, stage] if cmd == "verify" && opt == "--stage" && stage == "P0" => {
             verify_stage_p0(&root)
         }

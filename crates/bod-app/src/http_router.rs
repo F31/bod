@@ -195,11 +195,24 @@ impl EndpointRequest {
 pub struct RouteError {
     pub status: u16,
     pub code: &'static str,
+    /// 可选的补充说明。只放**稳定事实**（例如「拒绝已留痕失败」），不放内部错误文本：
+    /// 路由层看不到调用方是谁，把 SQL/路径写进去就是泄漏。
+    /// 用 `&'static str` 是为了保住 `Copy`——它是 `map_err(|_| deny(..))` 里到处在用的类型。
+    pub reason: Option<&'static str>,
 }
 
 impl RouteError {
-    pub fn new(status: u16, code: &'static str) -> Self {
-        Self { status, code }
+    pub const fn new(status: u16, code: &'static str) -> Self {
+        Self {
+            status,
+            code,
+            reason: None,
+        }
+    }
+
+    pub const fn with_reason(mut self, reason: &'static str) -> Self {
+        self.reason = Some(reason);
+        self
     }
 }
 

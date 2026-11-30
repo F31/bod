@@ -44,6 +44,20 @@ impl StoreTrackingRead {
         })?;
         read(&guard)
     }
+
+    /// 在同一把锁里执行一次写入。handler 是 `&HostServer`，连接靠 Mutex 给出 `&mut`。
+    pub fn with_store_mut<T>(
+        &self,
+        write: impl FnOnce(&mut SqliteStore) -> Result<T, super::StoreError>,
+    ) -> Result<T, super::StoreError> {
+        let mut guard = self.store.lock().map_err(|_| {
+            super::StoreError::Facts(StageFactsError::Unreadable {
+                group: "connection",
+                detail: "写连接互斥量中毒：上一次持锁期间发生 panic".to_string(),
+            })
+        })?;
+        write(&mut guard)
+    }
 }
 
 impl TrackingRead for StoreTrackingRead {
@@ -132,6 +146,49 @@ impl TrackingRead for StoreTrackingRead {
                 .delivery_tracking_view(company_id, tracking_id)
                 .map_err(|err| StageFactsError::Unreadable {
                     group: "delivery_tracking",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
+    fn list_tracking(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<crate::delivery_tracking::TrackingRow>, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .list_delivery_tracking(company_id, crate::workbench_ia::LIST_BOUND)
+                .map(|rows| rows.into_iter().map(|(row, _)| row).collect())
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "delivery_tracking",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
+    fn list_send_intents(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<crate::delivery_send::SendIntentSnapshot>, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .list_delivery_send_intents(company_id, crate::workbench_ia::LIST_BOUND)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "delivery_send_intents",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
+    fn list_reconciliation_cases(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<crate::recovery_models::ReconciliationCase>, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .list_reconciliation_cases(company_id, true)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "reconciliation_cases",
                     detail: err.to_string(),
                 })
         })

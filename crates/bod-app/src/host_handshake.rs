@@ -38,6 +38,8 @@ use crate::http_router::{
 pub const PROTOCOL: &str = "bod-host/v1";
 /// 描述文件名（位于 `BOD_HOME` 下）。
 pub const DESCRIPTOR_FILE: &str = "host.endpoint.json";
+/// 显式只读副本拒绝产品写请求（切片 1 任务 1.4）。
+pub const PRODUCT_WRITE_DENIED: &str = "BOD_HOST_READ_ONLY";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostError {
@@ -215,19 +217,31 @@ pub struct HostServer {
     /// `run` 每轮检查。用原子而非 `handle` 返回值，是因为停服属于传输层的
     /// 循环控制，不该由路由层的 `Reply` 表达。
     stopping: AtomicBool,
-    /// 产品接口（`/api/v1/*`）的只读端口 + 请求主体（P8 3.6 B3/B5）。
+    /// 产品接口（`/api/v1/*`）的端口 + 请求主体（P8 3.6 B3/B5；切片 1 / 3.1 写端口）。
     ///
-    /// **两者合成一个 `Option`**：有数据源却没有主体、或有主体却没有数据源，
+    /// **合成一个 `Option`**：有数据源却没有主体、或有主体却没有数据源，
     /// 都是「装配没完成」。拆成两个字段会让「半配置」在类型上合法，
     /// 于是要在一堆 handler 里各判一次。
     ///
     /// `None` 时产品接口一律 401。这不是占位，是刻意的安全默认：装配缺失时
     /// 不回退成「匿名用户」——匿名主体会让权限判定与审计归属同时失真，
     /// 而失真后的记录比没有记录更难查。
-    delivery: Option<(
-        std::sync::Arc<dyn crate::delivery_api::TrackingRead>,
-        crate::delivery_api::DeliveryActor,
-    )>,
+    /// 写端口缺省为 `None`：`with_delivery` 只装配读取；生产写宿主走 `with_writable_delivery`。
+    delivery: Option<DeliveryMount>,
+    /// 产品写请求（`POST`/`PATCH`/`DELETE /api/v1/*`）是否由本进程受理。
+    ///
+    /// 写宿主为 `true`；显式只读副本为 `false`。未装配产品接口时保持 `false`，
+    /// 写请求仍走路由表（401），不冒充「只读副本拒绝」。
+    accepts_product_writes: bool,
+    /// 当前占用线程的 SSE 订阅数（ADR-0013 条件 A）。
+    subscribers: crate::event_stream::SubscriberGauge,
+}
+
+/// 产品接口装配：读端口必有，写端口只在可写宿主上出现。
+struct DeliveryMount {
+    read: std::sync::Arc<dyn crate::delivery_api::TrackingRead>,
+    write: Option<std::sync::Arc<dyn crate::delivery_api::TrackingWrite>>,
+    actor: crate::delivery_api::DeliveryActor,
 }
 
 impl HostServer {
@@ -274,6 +288,8 @@ impl HostServer {
             policy,
             stopping: AtomicBool::new(false),
             delivery: None,
+            accepts_product_writes: false,
+            subscribers: crate::event_stream::SubscriberGauge::new(),
         };
         write_descriptor(descriptor_path, &server.descriptor)?;
         Ok(server)
@@ -299,18 +315,76 @@ impl HostServer {
         tracking: std::sync::Arc<dyn crate::delivery_api::TrackingRead>,
         actor: crate::delivery_api::DeliveryActor,
     ) -> Self {
-        self.delivery = Some((tracking, actor));
+        self.delivery = Some(DeliveryMount {
+            read: tracking,
+            write: None,
+            actor,
+        });
+        self.accepts_product_writes = true;
         self
+    }
+
+    /// 装配只读副本：可以查询，产品写请求在分发前被拒，不进入写 handler。
+    pub fn with_readonly_delivery(
+        mut self,
+        tracking: std::sync::Arc<dyn crate::delivery_api::TrackingRead>,
+        actor: crate::delivery_api::DeliveryActor,
+    ) -> Self {
+        self.delivery = Some(DeliveryMount {
+            read: tracking,
+            write: None,
+            actor,
+        });
+        self.accepts_product_writes = false;
+        self
+    }
+
+    /// 装配可写产品接口。读与写必须指向同一把库锁。生产 `bod serve --db` 走这里。
+    pub fn with_writable_delivery(
+        mut self,
+        tracking: std::sync::Arc<dyn crate::delivery_api::TrackingRead>,
+        writing: std::sync::Arc<dyn crate::delivery_api::TrackingWrite>,
+        actor: crate::delivery_api::DeliveryActor,
+    ) -> Self {
+        self.delivery = Some(DeliveryMount {
+            read: tracking,
+            write: Some(writing),
+            actor,
+        });
+        self.accepts_product_writes = true;
+        self
+    }
+
+    /// 本进程是否受理产品写请求。只读副本为 `false`。
+    pub fn accepts_product_writes(&self) -> bool {
+        self.accepts_product_writes
+    }
+
+    /// 并发 SSE 订阅计数。`run` 会消耗 `self`，观测方在启动前 `clone` 这一份。
+    pub fn sse_subscribers(&self) -> crate::event_stream::SubscriberGauge {
+        self.subscribers.clone()
+    }
+
+    /// 当前占用线程的 SSE 订阅数。条件 A 的输入。
+    pub fn live_sse_subscribers(&self) -> usize {
+        self.subscribers.live()
     }
 
     /// 产品接口的只读端口。未装配时为 `None`。
     pub fn tracking_read(&self) -> Option<&dyn crate::delivery_api::TrackingRead> {
-        self.delivery.as_ref().map(|(read, _)| read.as_ref())
+        self.delivery.as_ref().map(|mount| mount.read.as_ref())
+    }
+
+    /// 产品接口的写端口。只读副本与未接线的写宿主为 `None`。
+    pub fn tracking_write(&self) -> Option<&dyn crate::delivery_api::TrackingWrite> {
+        self.delivery
+            .as_ref()
+            .and_then(|mount| mount.write.as_deref())
     }
 
     /// 产品接口使用的请求主体。未装配时为 `None`。
     pub fn delivery_actor(&self) -> Option<&crate::delivery_api::DeliveryActor> {
-        self.delivery.as_ref().map(|(_, actor)| actor)
+        self.delivery.as_ref().map(|mount| &mount.actor)
     }
 
     /// 当前 Host/Origin 白名单，供测试与诊断读取。
@@ -379,6 +453,28 @@ impl HostServer {
             return Ok(!self.stopping.load(Ordering::SeqCst));
         }
 
+        // 只读副本的产品写请求在分发前拒绝：不进 planned 的 501，也不进 3.x 的写 handler。
+        // 按前缀 + 方法判断，不按路径逐条分支。控制面 `/_bod/*` 仍可握手与停止。
+        if self.delivery.is_some()
+            && !self.accepts_product_writes
+            && path.starts_with(crate::delivery_api::PREFIX)
+            && matches!(
+                Method::parse(&method),
+                Some(Method::Post | Method::Patch | Method::Delete)
+            )
+        {
+            log_request(
+                &correlation_id,
+                &method,
+                &path,
+                403,
+                RequestOutcome::ReadOnly,
+                started.elapsed(),
+            );
+            respond_dto(&mut stream, 403, &ErrorResponse::code(PRODUCT_WRITE_DENIED))?;
+            return Ok(!self.stopping.load(Ordering::SeqCst));
+        }
+
         // CR-003：匹配与鉴权交给 http_router，本函数只剩读请求与写响应。
         //
         // 两张路由表按前缀分流，而不是「先查控制面再查产品接口」：后者要把
@@ -422,7 +518,14 @@ impl HostServer {
                     RequestOutcome::Failed,
                     started.elapsed(),
                 );
-                respond_dto(&mut stream, err.status, &ErrorResponse::code(err.code))?;
+                respond_dto(
+                    &mut stream,
+                    err.status,
+                    &match err.reason {
+                        Some(reason) => ErrorResponse::with_reason(err.code, reason),
+                        None => ErrorResponse::code(err.code),
+                    },
+                )?;
             }
             Outcome::Unauthorized(code) => {
                 log_request(
@@ -461,6 +564,8 @@ pub enum RequestOutcome {
     Upgraded,
     DeniedAuth,
     RejectedHost,
+    /// 显式只读副本拒绝产品写请求。
+    ReadOnly,
     Failed,
     NotFound,
 }
@@ -472,6 +577,7 @@ impl RequestOutcome {
             Self::Upgraded => "upgraded",
             Self::DeniedAuth => "denied_auth",
             Self::RejectedHost => "rejected_host",
+            Self::ReadOnly => "read_only",
             Self::Failed => "failed",
             Self::NotFound => "not_found",
         }
@@ -518,7 +624,8 @@ fn log_request(
     let elapsed_ms = elapsed.as_millis() as u64;
     match outcome {
         // 拒绝是安全事件：留给 warn，默认级别下也能看到。
-        RequestOutcome::DeniedAuth | RequestOutcome::RejectedHost => tracing::warn!(
+        RequestOutcome::DeniedAuth | RequestOutcome::RejectedHost | RequestOutcome::ReadOnly => {
+            tracing::warn!(
             target: "bod.control_plane",
             correlation_id,
             method,
@@ -527,7 +634,8 @@ fn log_request(
             outcome = outcome.as_str(),
             elapsed_ms,
             "控制面请求被拒绝"
-        ),
+            );
+        }
         _ => tracing::info!(
             target: "bod.control_plane",
             correlation_id,
@@ -705,9 +813,10 @@ fn route_health(state: &HostServer, _endpoint: EndpointRequest) -> Result<Reply,
 fn route_events(state: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
     let feed = std::sync::Arc::clone(&state.feed);
     let session_key = state.session_key.clone();
+    let subscribers = state.subscribers.clone();
     let request = endpoint.request;
     Ok(Reply::upgrade(Box::new(move |stream| {
-        if let Err(err) = stream_events(feed, &session_key, stream, &request) {
+        if let Err(err) = stream_events(feed, &session_key, subscribers, stream, &request) {
             // 客户端断开是正常结束，但其它错误要留痕；错误里不含凭据。
             eprintln!("订阅结束：{err}");
         }
@@ -749,6 +858,7 @@ fn route_shutdown(state: &HostServer, _endpoint: EndpointRequest) -> Result<Repl
 fn stream_events(
     feed: std::sync::Arc<dyn crate::event_stream::EventFeed>,
     session_key: &str,
+    subscribers: crate::event_stream::SubscriberGauge,
     mut stream: TcpStream,
     request: &Request,
 ) -> Result<(), HostError> {
@@ -791,6 +901,8 @@ fn stream_events(
         .clamp(20, 10_000);
 
     begin_stream(&mut stream)?;
+    // 鉴权通过并写出 SSE 头之后才算一则并发订阅。401 不占条件 A 的计数。
+    let _lease = subscribers.enter();
     let mut stats = StreamStats::default();
     for frame in render_plan(&plan, DEFAULT_RETRY_MS) {
         write_frame(&mut stream, &frame)?;
@@ -959,7 +1071,15 @@ fn respond(stream: &mut TcpStream, status: u16, body: &str) -> Result<(), HostEr
     Ok(())
 }
 
-fn roundtrip(address: &str, timeout: Duration, request: &str) -> Result<(u16, String), HostError> {
+/// 发一个请求并读回状态码与响应体。
+///
+/// `pub(crate)`：CLI 侧的宿主客户端（`host_client`）要用同一套连接与超时语义。
+/// 另起一份实现会让「探活成功但请求超时」这类现象在两处给出不同答案。
+pub(crate) fn roundtrip(
+    address: &str,
+    timeout: Duration,
+    request: &str,
+) -> Result<(u16, String), HostError> {
     let socket: SocketAddr = address
         .parse()
         .map_err(|err| HostError::Unreachable(format!("{address}: {err}")))?;
@@ -1113,6 +1233,7 @@ mod tests {
             (RequestOutcome::Upgraded, "upgraded"),
             (RequestOutcome::DeniedAuth, "denied_auth"),
             (RequestOutcome::RejectedHost, "rejected_host"),
+            (RequestOutcome::ReadOnly, "read_only"),
             (RequestOutcome::Failed, "failed"),
             (RequestOutcome::NotFound, "not_found"),
         ] {
@@ -1148,6 +1269,83 @@ mod tests {
         let attached = probe(&path, Duration::from_secs(2)).unwrap();
         assert_eq!(attached.descriptor.instance_id, instance);
         (path, address, attached)
+    }
+
+    fn start_host_with_gauge(
+        tag: &str,
+    ) -> (
+        PathBuf,
+        String,
+        AttachedHost,
+        crate::event_stream::SubscriberGauge,
+    ) {
+        let path = temp_descriptor(tag);
+        let server = HostServer::bind("127.0.0.1:0", &path, 1_763_500_000_000).unwrap();
+        let address = server.address();
+        let instance = server.instance_id_for_test();
+        assert_eq!(server.live_sse_subscribers(), 0);
+        let gauge = server.sse_subscribers();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let _ = server.run();
+        });
+        ready_rx.recv().unwrap();
+        let attached = probe(&path, Duration::from_secs(2)).unwrap();
+        assert_eq!(attached.descriptor.instance_id, instance);
+        (path, address, attached, gauge)
+    }
+
+    fn open_follow(address: &str, session_key: &str) -> TcpStream {
+        let socket: SocketAddr = address.parse().expect("地址");
+        let mut stream =
+            TcpStream::connect_timeout(&socket, Duration::from_secs(2)).expect("连接宿主");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let request = format!(
+            "GET /_bod/events?follow=1&max_ms=30000&heartbeat_ms=50 HTTP/1.1\r\n\
+             Host: {address}\r\n\
+             Authorization: Bearer {session_key}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).expect("写订阅请求");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let text = String::from_utf8_lossy(&buf);
+                        assert!(
+                            text.starts_with("HTTP/1.1 200"),
+                            "跟随订阅必须是 SSE 200：{text}"
+                        );
+                        return stream;
+                    }
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("读 SSE 头失败：{err}"),
+            }
+        }
+        panic!("未读到 SSE 响应头：{}", String::from_utf8_lossy(&buf));
+    }
+
+    fn wait_live(gauge: &crate::event_stream::SubscriberGauge, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if gauge.live() == expected {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("并发订阅数未到 {expected}，实际 {}", gauge.live());
     }
 
     impl HostServer {
@@ -1224,12 +1422,12 @@ mod tests {
         request_shutdown(&address, &attached.session_key, Duration::from_secs(2)).unwrap();
     }
 
-    /// §11 冻结的路径必须真的可路由：先过会话关，再如实回 501。
+    /// §11 冻结的路径必须真的可路由：先过会话关；未装配写端口回 401，不是 501。
     ///
     /// 这条测的是**分发**，不是契约：如果前缀分流写错，请求会落到控制面表上，
     /// 结果是 404——客户端会把「契约冻结了」理解成「路径拼错了」。
     #[test]
-    fn frozen_product_paths_are_routed_and_answer_501() {
+    fn frozen_product_paths_are_routed_and_unassembled_writes_are_denied() {
         let (_path, address, attached) = start_host("product-stub");
         let body = r#"{"project_id":"p1"}"#;
 
@@ -1241,25 +1439,75 @@ mod tests {
             Duration::from_secs(2),
         )
         .unwrap();
-        assert_eq!(denied, 401, "没有会话密钥时必须拒绝，而不是泄露 501");
+        assert_eq!(denied, 401, "没有会话密钥时必须拒绝，而不是泄露实现细节");
 
-        let (status, response) = post_json(
-            &address,
+        for path in [
+            "/api/v1/workbench/assignments",
+            "/api/v1/workbench/decisions",
+            "/api/v1/workbench/deliverables",
+        ] {
+            let (status, response) = roundtrip(
+                &address,
+                Duration::from_secs(2),
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: {address}\r\n\
+                     Authorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                    attached.session_key
+                ),
+            )
+            .unwrap();
+            assert_eq!(status, 401, "{path} {response}");
+            assert!(
+                response.contains("BOD_API_DENIED"),
+                "未装配列表必须 401：{path} {response}"
+            );
+            assert!(
+                !response.contains("BOD_NOT_IMPLEMENTED"),
+                "served 列表不得再回 501：{path} {response}"
+            );
+            assert!(
+                !response.contains("BOD_NOT_FOUND"),
+                "工作台 GET 必须走产品路由表：{path} {response}"
+            );
+        }
+
+        for path in [
+            "/api/v1/workbench/assignments",
+            "/api/v1/workbench/decisions/d-1",
             "/api/v1/delivery-tracking/imports",
-            body,
-            Some(&attached.session_key),
-            Duration::from_secs(2),
-        )
-        .unwrap();
-        assert_eq!(status, 501, "{response}");
-        assert!(
-            response.contains("BOD_NOT_IMPLEMENTED"),
-            "计划中操作必须明确说自己未实现：{response}"
-        );
+            "/api/v1/delivery-tracking/t-1/links",
+            "/api/v1/delivery-observations",
+            "/api/v1/feedback-receipts/t-1/drafts",
+            "/api/v1/feedback-receipts/t-1/drafts/d-1/send",
+            "/api/v1/delivery-send-intents/si-1/dispatch",
+            "/api/v1/delivery-tracking/t-1/corrections",
+        ] {
+            let (status, response) = post_json(
+                &address,
+                path,
+                body,
+                Some(&attached.session_key),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(status, 401, "{path} {response}");
+            assert!(
+                response.contains("BOD_API_DENIED"),
+                "未装配写端口必须与 GET 同答 401：{path} {response}"
+            );
+            assert!(
+                !response.contains("BOD_NOT_IMPLEMENTED"),
+                "served 写操作不得再回 501：{path} {response}"
+            );
+            assert!(
+                !response.contains("BOD_NOT_FOUND"),
+                "新 POST 必须走产品路由表，不能落到控制面 404：{path} {response}"
+            );
+        }
 
         // 静态段优先于参数段：`imports` 不能被 `/delivery-tracking/{id}` 吃掉。
         // 用 GET 验证方法不符（GET 只在 {id} 上注册），对外仍答 404。
-        let (wrong_method, _) = roundtrip(
+        let (wrong_method, response) = roundtrip(
             &address,
             Duration::from_secs(2),
             &format!(
@@ -1269,7 +1517,196 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(wrong_method, 404);
+        assert_eq!(wrong_method, 404, "{response}");
+        assert!(
+            response.contains("BOD_NOT_FOUND"),
+            "方法不符对外仍是 404，不得回一段跟踪项：{response}"
+        );
+        assert!(
+            !response.contains("\"tracking_id\""),
+            "GET imports 不得被解析成 id=imports 的跟踪项：{response}"
+        );
+
+        request_shutdown(&address, &attached.session_key, Duration::from_secs(2)).unwrap();
+    }
+
+    /// 3.7：Host/Origin 在路由之前。没有 Origin 不等于跳过 Host 白名单；
+    /// `null` Origin 一律拒。
+    #[test]
+    fn product_writes_without_origin_still_reject_unlisted_hosts() {
+        let (_path, address, attached) = start_host("host-origin-write");
+        let body = "{}";
+        let path = "/api/v1/delivery-tracking/imports";
+
+        let (status, response) = roundtrip(
+            &address,
+            Duration::from_secs(2),
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: evil.example:1\r\n\
+                 Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                attached.session_key,
+                body.len()
+            ),
+        )
+        .unwrap();
+        assert_eq!(status, 403, "{response}");
+        assert!(
+            response.contains("BOD_HOST_NOT_ALLOWED"),
+            "无 Origin 的非白名单 Host 必须仍拒：{response}"
+        );
+
+        let (status, response) = roundtrip(
+            &address,
+            Duration::from_secs(2),
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: {address}\r\nOrigin: null\r\n\
+                 Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                attached.session_key,
+                body.len()
+            ),
+        )
+        .unwrap();
+        assert_eq!(status, 403, "{response}");
+        assert!(
+            response.contains("BOD_ORIGIN_NOT_ALLOWED"),
+            "null Origin 必须拒：{response}"
+        );
+
+        let (status, response) = post_json(
+            &address,
+            path,
+            body,
+            Some(&attached.session_key),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(status, 401, "{response}");
+        assert!(
+            response.contains("BOD_API_DENIED"),
+            "合法 Host、无 Origin 应过校验再走装配：{response}"
+        );
+
+        request_shutdown(&address, &attached.session_key, Duration::from_secs(2)).unwrap();
+    }
+
+    /// 3.7：加产品 POST 只改路由表。`handle` 按前缀分流，不得出现具体路径。
+    #[test]
+    fn handle_does_not_branch_on_product_paths() {
+        let src = include_str!("host_handshake.rs");
+        let start = src
+            .find("fn handle(&self, mut stream: TcpStream)")
+            .expect("handle 应存在");
+        let rest = &src[start..];
+        let end = rest
+            .find("\n/// 请求结局")
+            .expect("handle 之后应是请求结局注释");
+        let handle = &rest[..end];
+        for needle in [
+            "/delivery-tracking/",
+            "/delivery-observations",
+            "/feedback-receipts/",
+            "/delivery-send-intents/",
+            "/workbench/",
+        ] {
+            assert!(
+                !handle.contains(needle),
+                "handle 不得按产品路径分支（出现 {needle}）。新 POST 只能进 delivery_api::ROUTES"
+            );
+        }
+    }
+
+    #[test]
+    fn replica_rejects_product_writes_and_keeps_control_plane() {
+        let path = temp_descriptor("replica-writes");
+        let store = crate::store::SqliteStore::in_memory(&crate::config::BodConfig::default())
+            .expect("内存库");
+        let actor = crate::delivery_api::DeliveryActor {
+            company_id: "company-default".to_string(),
+            principal: crate::authorization::Principal {
+                id: crate::domain::DomainId::new("replica-user"),
+                kind: crate::authorization::PrincipalKind::User,
+                claimed_roles: Vec::new(),
+            },
+        };
+        let server = HostServer::bind("127.0.0.1:0", &path, 1_763_500_000_000)
+            .unwrap()
+            .with_readonly_delivery(
+                std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store)),
+                actor,
+            );
+        assert!(!server.accepts_product_writes(), "只读副本不得受理产品写入");
+        let address = server.address();
+        let instance = server.instance_id_for_test();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let _ = server.run();
+        });
+        ready_rx.recv().unwrap();
+        let attached = probe(&path, Duration::from_secs(2)).unwrap();
+        assert_eq!(attached.descriptor.instance_id, instance);
+
+        let (status, response) = post_json(
+            &address,
+            "/api/v1/delivery-tracking/imports",
+            r#"{"project_id":"p1"}"#,
+            Some(&attached.session_key),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(status, 403, "{response}");
+        assert!(
+            response.contains(PRODUCT_WRITE_DENIED),
+            "只读副本的产品 POST 必须是稳定码：{response}"
+        );
+        assert!(
+            !response.contains("BOD_NOT_IMPLEMENTED"),
+            "不得落到 planned 的 501：{response}"
+        );
+
+        let (health, _) = roundtrip(
+            &address,
+            Duration::from_secs(2),
+            &format!("GET /_bod/health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+        )
+        .unwrap();
+        assert_eq!(health, 200, "只读不得关掉控制面");
+
+        request_shutdown(&address, &attached.session_key, Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn live_sse_subscribers_tracks_follow_connections() {
+        let (_path, address, attached, gauge) = start_host_with_gauge("sse-count");
+        assert_eq!(gauge.live(), 0);
+        assert!(!gauge.exceeds_async_review_threshold());
+
+        let (status, _) = roundtrip(
+            &address,
+            Duration::from_secs(2),
+            &format!(
+                "GET /_bod/events?follow=1 HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(status, 401, "缺密钥不得算作订阅");
+        assert_eq!(gauge.live(), 0, "401 不得进入条件 A 的计数");
+
+        let first = open_follow(&address, &attached.session_key);
+        wait_live(&gauge, 1);
+        let second = open_follow(&address, &attached.session_key);
+        wait_live(&gauge, 2);
+        assert!(
+            !gauge.exceeds_async_review_threshold(),
+            "两路跟随远低于阈值 50"
+        );
+
+        drop(first);
+        wait_live(&gauge, 1);
+        drop(second);
+        wait_live(&gauge, 0);
 
         request_shutdown(&address, &attached.session_key, Duration::from_secs(2)).unwrap();
     }

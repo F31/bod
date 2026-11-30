@@ -1,0 +1,359 @@
+//! 真实二进制：`bod channel register` + `bod tracking upload` 写出站文件。
+use bod_app::config::BodConfig;
+use bod_app::coverage_receipt::SwitchState;
+use bod_app::delivery_tracking::{
+    ObservationKind, ObservationRow, TargetRow, TrackingRow, TrackingState,
+};
+use bod_app::domain::DomainId;
+use bod_app::domain::artifact::{VerificationRecord, VerificationState};
+use bod_app::store::SqliteStore;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const CLI_USER: &str = "cli-actor";
+
+struct Fixture {
+    root: PathBuf,
+    db: PathBuf,
+    dest: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "bod-upload-cli-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let f = Self {
+            db: root.join("host.sqlite"),
+            dest: root.join("dest"),
+            root,
+        };
+        std::fs::create_dir(&f.dest).unwrap();
+        seed(&f.db);
+        f
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_bod"))
+            .args(args)
+            .env("USERNAME", CLI_USER)
+            .env("USER", CLI_USER)
+            .env("LOGNAME", CLI_USER)
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    }
+
+    fn prepare_send(&self) -> String {
+        let db = self.db.to_str().unwrap();
+        let dest = self.dest.to_str().unwrap();
+        let (code, stdout, stderr) = self.run(&[
+            "channel",
+            "register",
+            "--db",
+            db,
+            "--company",
+            "company-default",
+            "--project",
+            "project-1",
+            "--channel-id",
+            "channel-acme",
+            "--path",
+            dest,
+            "--json",
+        ]);
+        assert_eq!(code, 0, "stderr: {stderr} stdout: {stdout}");
+        let (code, stdout, stderr) = self.run(&[
+            "tracking",
+            "draft",
+            "--db",
+            db,
+            "--id",
+            "dt-1",
+            "--key",
+            "k-draft",
+            "--purpose",
+            "fixed-notice",
+            "--target",
+            "acme:prod:web",
+            "--recipient",
+            "ops@acme",
+            "--text",
+            "已修复",
+            "--json",
+        ]);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let draft: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let draft_id = draft["draft_id"].as_str().unwrap();
+        let revision = draft["revision"].as_u64().unwrap().to_string();
+        let evidence = draft["evidence_revision"].as_str().unwrap();
+        let (code, stdout, stderr) = self.run(&[
+            "tracking",
+            "send",
+            "--db",
+            db,
+            "--id",
+            "dt-1",
+            "--draft",
+            draft_id,
+            "--key",
+            "k-send",
+            "--text-revision",
+            &revision,
+            "--evidence-revision",
+            evidence,
+            "--target-channel",
+            "channel-acme",
+            "--json",
+        ]);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let sent: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        sent["send_intent_id"].as_str().unwrap().to_string()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn seed(path: &Path) {
+    let mut store = SqliteStore::open(path, &BodConfig::default()).unwrap();
+    {
+        let uow = store.transaction().unwrap();
+        uow.insert_delivery_tracking(&TrackingRow {
+            tracking_id: "dt-1".to_string(),
+            company_id: "company-default".to_string(),
+            project_id: "project-1".to_string(),
+            title: "客户 A 登录失败".to_string(),
+            requirement: "登录偶发 500".to_string(),
+            owner_id: "alice".to_string(),
+            state: TrackingState::Open,
+            issue_uid: None,
+            run_uid: None,
+            attempt_id: None,
+            resource_version: 1,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .unwrap();
+        uow.insert_delivery_target(&TargetRow {
+            target_id: "t-1".to_string(),
+            company_id: "company-default".to_string(),
+            tracking_id: "dt-1".to_string(),
+            customer_id: "acme".to_string(),
+            environment: "prod".to_string(),
+            deployment_unit: "web".to_string(),
+            acceptance: "冒烟通过".to_string(),
+            switch_state: SwitchState::Synced,
+            population_known: true,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .unwrap();
+        uow.append_delivery_observation(&ObservationRow {
+            observation_id: "o-1".to_string(),
+            company_id: "company-default".to_string(),
+            tracking_id: "dt-1".to_string(),
+            target_id: "t-1".to_string(),
+            kind: ObservationKind::Deployment,
+            source_kind: "connector",
+            source_ref: "acme/web#318".to_string(),
+            source_revision_id: None,
+            artifact_revision: Some("rev-1".to_string()),
+            digest: "sha256:abc".to_string(),
+            revision: "deploy-2026-11-21".to_string(),
+            note: "部署到客户生产环境".to_string(),
+            actor_id: "ci".to_string(),
+            authorized: false,
+            observed_at: "2026-11-21T10:00:00Z".to_string(),
+            observed_at_ms: 1_763_715_600_000,
+            recorded_at_ms: 1_763_715_600_500,
+        })
+        .unwrap();
+        uow.insert_verification_record(
+            "vr-1",
+            "company-default",
+            &VerificationRecord {
+                revision_id: DomainId::new("rev-1"),
+                state: VerificationState::Verified,
+                actor: DomainId::new("ci"),
+                reason: String::new(),
+                evidence_refs: Vec::new(),
+                verification_rules: DomainId::new("rules-1"),
+                environment: DomainId::new("prod"),
+                observed_at_ms: 1_763_715_600_100,
+            },
+        )
+        .unwrap();
+        uow.commit().unwrap();
+    }
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO project_members(company_id,project_id,principal_id,kind,revision,active,updated_at_ms) \
+             VALUES('company-default','project-1','{CLI_USER}','user',1,1,1);
+             INSERT INTO grants(principal_id,company_id,project_id,permission,revision,active) \
+             VALUES('{CLI_USER}','company-default','project-1','ManageScope',1,1);
+             INSERT INTO release_operators(company_id,principal_id,revision,active,updated_at_ms) \
+             VALUES('company-default','{CLI_USER}',1,1,1);"
+        ))
+        .unwrap();
+}
+
+fn table_count(path: &Path, table: &str) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn upload_writes_the_draft_and_records_a_receipt() {
+    let fx = Fixture::new();
+    let db = fx.db.to_str().unwrap();
+    let dest = fx.dest.to_str().unwrap();
+    let intent = fx.prepare_send();
+
+    let (code, stdout, stderr) = fx.run(&[
+        "tracking",
+        "upload",
+        "--db",
+        db,
+        "--project",
+        "project-1",
+        "--connection",
+        "channel-acme",
+        "--path",
+        dest,
+        "--intent",
+        &intent,
+        "--json",
+    ]);
+    assert_eq!(code, 0, "stderr: {stderr} stdout: {stdout}");
+    let receipt: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(receipt["replayed"], false);
+    assert_eq!(receipt["outbound_calls"], 1);
+    assert_eq!(receipt["delivery_status"], "confirmed");
+    let body =
+        std::fs::read_to_string(fx.dest.join(receipt["dest_file"].as_str().unwrap())).unwrap();
+    assert_eq!(body, "已修复");
+    assert_eq!(table_count(&fx.db, "file_upload_receipts"), 1);
+    assert_eq!(table_count(&fx.db, "outbox_deliveries"), 1);
+}
+
+#[test]
+fn upload_refuses_claimed_digest() {
+    let fx = Fixture::new();
+    let (code, _, stderr) = fx.run(&[
+        "tracking",
+        "upload",
+        "--db",
+        fx.db.to_str().unwrap(),
+        "--project",
+        "project-1",
+        "--connection",
+        "channel-acme",
+        "--path",
+        fx.dest.to_str().unwrap(),
+        "--intent",
+        "send-x",
+        "--digest",
+        "abc",
+    ]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("摘要"), "{stderr}");
+}
+
+#[test]
+fn unauthorized_member_cannot_upload() {
+    let fx = Fixture::new();
+    rusqlite::Connection::open(&fx.db)
+        .unwrap()
+        .execute_batch("UPDATE release_operators SET active = 0")
+        .unwrap();
+    let db = fx.db.to_str().unwrap();
+    let dest = fx.dest.to_str().unwrap();
+    let (code, stdout, stderr) = fx.run(&[
+        "channel",
+        "register",
+        "--db",
+        db,
+        "--company",
+        "company-default",
+        "--project",
+        "project-1",
+        "--channel-id",
+        "channel-acme",
+        "--path",
+        dest,
+        "--json",
+    ]);
+    assert_eq!(code, 0, "stderr: {stderr} stdout: {stdout}");
+    let (code, _, stderr) = fx.run(&[
+        "tracking",
+        "upload",
+        "--db",
+        db,
+        "--project",
+        "project-1",
+        "--connection",
+        "channel-acme",
+        "--path",
+        dest,
+        "--intent",
+        "send-missing",
+    ]);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("FILE_UPLOAD_UNAUTHORIZED") || stderr.contains("发布操作人"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn upload_recovers_after_host_reopen_when_file_already_written() {
+    let fx = Fixture::new();
+    let db = fx.db.to_str().unwrap();
+    let dest = fx.dest.to_str().unwrap();
+    let intent = fx.prepare_send();
+    let path = fx.dest.join(format!("{intent}.txt"));
+    std::fs::write(&path, "已修复").unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(table_count(&fx.db, "file_upload_receipts"), 0);
+
+    let (code, stdout, stderr) = fx.run(&[
+        "tracking",
+        "upload",
+        "--db",
+        db,
+        "--project",
+        "project-1",
+        "--connection",
+        "channel-acme",
+        "--path",
+        dest,
+        "--intent",
+        &intent,
+        "--json",
+    ]);
+    assert_eq!(code, 0, "stderr: {stderr} stdout: {stdout}");
+    let receipt: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(receipt["replayed"], false);
+    assert_eq!(receipt["outbound_calls"], 1);
+    assert_eq!(receipt["delivery_status"], "confirmed");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(table_count(&fx.db, "file_upload_receipts"), 1);
+}

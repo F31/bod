@@ -329,6 +329,22 @@ pub fn run_doctor(
         &format!("未结对账案件 {} 个", open_cases.len()),
     ));
 
+    let scope_anomalies = store.count_verification_scope_anomalies(company_id)?;
+    if scope_anomalies == 0 {
+        checks.push(ok(
+            "verification_scope_integrity",
+            "未发现已登记修订的跨公司验证异常",
+        ));
+    } else {
+        checks.push(DoctorCheck {
+            name: "verification_scope_integrity",
+            status: CheckStatus::Warn,
+            detail: format!("发现 {scope_anomalies} 条验证记录与成果或修订公司不一致"),
+            next_step: "由获授权人员查询异常清单并建立对账；保留原记录，不自动改写或删除"
+                .to_string(),
+        });
+    }
+
     // 6. 风险占用：Unknown 的费用占用保留，不按 TTL 回收。
     let reservations = store.list_reservations(company_id)?;
     let risk_count = reservations

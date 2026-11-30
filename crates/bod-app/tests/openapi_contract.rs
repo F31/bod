@@ -236,9 +236,9 @@ fn planned_operations_are_marked_and_explain_the_501() {
         }
     }
     assert_eq!(
-        planned, 5,
-        "§11 的 6 个操作里，只有 GET /delivery-tracking/{{id}} 已落地（P8 3.6 B5）；\
-         其余 5 个仍须如实标 planned。数字变了就要回头读 tasks.md，别直接改这里"
+        planned, 0,
+        "切片 1 / 3.4：§11 写操作与 dispatch 均已 served；\
+         本范围内 planned 写操作为零。数字变了就要回头读 tasks.md，别直接改这里"
     );
 }
 
@@ -436,6 +436,12 @@ fn product_schemas_match_what_the_types_serialize() {
             observation_id: "obs-1".to_string(),
             applied: true,
             affected_targets: vec![coverage.clone()],
+            target_id: "t-1".to_string(),
+            recorded: true,
+            replayed: false,
+            authorized: false,
+            version: 3,
+            correction_id: None,
         }),
         &doc,
     );
@@ -535,6 +541,104 @@ fn product_schemas_match_what_the_types_serialize() {
             "evidence_revision": "rev-9",
             "target_channel": "chan-1",
             "idempotency_key": "key-4"
+        }),
+        &doc,
+    );
+
+    use bod_app::workbench_ia::{
+        AssignmentItem, AssignmentKind, AssignmentList, DecisionItem, DecisionKind, DecisionList,
+        DeliverableItem, DeliverableList, DeliverableVerdict,
+    };
+    assert_shape_matches(
+        "AssignmentList",
+        &to_value(&AssignmentList {
+            items: vec![AssignmentItem {
+                id: "trk-1".to_string(),
+                kind: AssignmentKind::Tracking,
+                project_id: "proj-1".to_string(),
+                tracking_id: "trk-1".to_string(),
+                title: "登录偶发 500".to_string(),
+            }],
+            total: 1,
+        }),
+        &doc,
+    );
+    assert_shape_matches(
+        "DecisionList",
+        &to_value(&DecisionList {
+            items: vec![DecisionItem {
+                id: "coverage:trk-1:t-1".to_string(),
+                kind: DecisionKind::Coverage,
+                project_id: "proj-1".to_string(),
+                subject: "cust-a/prod".to_string(),
+                summary: "缺部署观察".to_string(),
+                blocking_actor: "unassigned".to_string(),
+                required_decision: "补齐观察或验收证据后重新判定覆盖".to_string(),
+                available_actions: vec!["observe".to_string()],
+                expected_revision: "1".to_string(),
+                tracking_id: Some("trk-1".to_string()),
+                customer_id: Some("cust-a".to_string()),
+                environment: Some("prod".to_string()),
+                revision: None,
+            }],
+            total: 1,
+        }),
+        &doc,
+    );
+    assert_shape_matches(
+        "WorkbenchAssignmentRequest",
+        &json!({
+            "kind": "import-artifact",
+            "project_id": "proj-1",
+            "idempotency_key": "k-assign-1",
+            "acceptance": "登录偶发 500"
+        }),
+        &doc,
+    );
+    assert_shape_matches(
+        "WorkbenchAssignmentResponse",
+        &to_value(&bod_app::delivery_api::WorkbenchAssignmentResponse {
+            kind: bod_app::workbench_ia::AssignmentFormKind::ImportArtifact,
+            tracking_id: "trk-1".to_string(),
+            created: true,
+            version: 1,
+        }),
+        &doc,
+    );
+    assert_shape_matches(
+        "WorkbenchDecisionRequest",
+        &json!({
+            "action": "observe",
+            "expected_revision": "1",
+            "idempotency_key": "k-dec-1",
+            "note": "授权范围：验收条款；复验依据：现场核对",
+            "observed_at": "2026-11-29T15:00:00Z"
+        }),
+        &doc,
+    );
+    assert_shape_matches(
+        "WorkbenchDecisionResponse",
+        &to_value(&bod_app::delivery_api::WorkbenchDecisionResponse {
+            decision_id: "coverage:trk-1:t-1".to_string(),
+            action: "observe".to_string(),
+            replayed: false,
+            dispatched: true,
+        }),
+        &doc,
+    );
+    assert_shape_matches(
+        "DeliverableList",
+        &to_value(&DeliverableList {
+            items: vec![DeliverableItem {
+                tracking_id: "trk-1".to_string(),
+                project_id: "proj-1".to_string(),
+                customer_id: "cust-a".to_string(),
+                environment: "prod".to_string(),
+                deployment_unit: None,
+                verdict: DeliverableVerdict::PendingVerification,
+                reason: Some("缺部署观察".to_string()),
+            }],
+            total: 1,
         }),
         &doc,
     );

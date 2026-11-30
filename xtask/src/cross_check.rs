@@ -748,7 +748,7 @@ mod tests {
         assert_eq!(normalize(&path, root), "crates/bod-app/src/cas.rs");
     }
 
-    /// 真实仓库的自检：扫描结果必须覆盖到已知的 4 个分叉文件。
+    /// 真实仓库的自检：扫描结果必须覆盖到已知的平台分叉文件。
     ///
     /// 这条用例同时防两种退化——扫描器坏掉返回 0 个文件，或误把注释算进去。
     #[test]
@@ -767,6 +767,7 @@ mod tests {
             "crates/bod-app/src/cas.rs",
             "crates/bod-app/src/durable_process.rs",
             "crates/bod-app/src/host_handshake.rs",
+            "crates/bod-app/src/host_lease.rs",
             "crates/bod-app/src/workspace_safety.rs",
         ] {
             assert!(
@@ -780,6 +781,16 @@ mod tests {
         assert!(
             safety.iter().all(|h| !h.text.starts_with("///")),
             "文档注释被误判：{safety:?}"
+        );
+
+        let lease = &scan.hits["crates/bod-app/src/host_lease.rs"];
+        assert!(
+            lease.iter().any(|h| h.text.contains("cfg(unix)")),
+            "host_lease 必须有 Unix 锁路径：{lease:?}"
+        );
+        assert!(
+            lease.iter().any(|h| h.text.contains("cfg(windows)")),
+            "host_lease 必须有 Windows 锁路径：{lease:?}"
         );
     }
 }
