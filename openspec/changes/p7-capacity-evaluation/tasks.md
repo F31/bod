@@ -45,11 +45,17 @@
 ## 4. 预算冻结与出口
 
 - [x] 4.1 连续两个可比较阶段执行同一测量集，验证差异在记录范围内，达标项才从 Target 转 Measured。
-      → `xtask freeze [--out-dir DIR]` 连跑两轮同一测量集 → `capacity_evaluation::compare_phases`/`ItemDrift`/`PhaseComparison`（容差 `PHASE_TOLERANCE_PCT=25.0`，只有「两阶段都测到 + 在容差内」才进 `promotable()`）；真实结果：两平台两轮均可比（环境与规模一致），Windows 可转 10 项 / 超差 4 项，Linux 可转 7 项 / 超差 7 项，两平台都超差的 3 项为 `queue_selection_1000`、`recovery_rto_100k_events`、`idle_tick_cost`；报告 `docs/reports/p7-phase{1,2}-{windows,linux}.md` 与 `p7-two-phase-{windows,linux}.md`；用例 `tests/p7_freeze.rs` 六条（含容差闭区间、不可比两轮不转、无标量项不转、零基线不判稳）与 `tests/p7_exit.rs::task_4_1_*` 四条（表格判定与结论行一致、计数加总等于清单、每个数字能在阶段报告里找到）。
+      → `xtask freeze [--out-dir DIR]` 连跑两轮同一测量集 → `capacity_evaluation::compare_phases`/`ItemDrift`/`PhaseComparison`（容差 `PHASE_TOLERANCE_PCT=25.0`）；2026-11-25 复核当前 A2 报告：Windows 可转 10 项、6 项超差；Linux 可转 14 项、3 项超差；两平台均超差项为 `idle_tick_cost`。依据 `docs/reports/p7-two-phase-{windows,linux}.md`；旧任务文字曾引用此前口径，不能与 A2 混用。用例 `tests/p7_freeze.rs` 与 `tests/p7_exit.rs::task_4_1_*`。
 - [x] 4.2 冻结正式预算并记录版本/适用范围，验证超标项先定位默认依赖与结构，且没有通过降低 SQLite 同步、事务、授权或接受门禁达标。
-      → `BudgetScope`（版本/形态/环境/规模/容差）、`DriftCause`（`DefaultDependency`/`Structure`/`Unknown`）、`DriftAttribution`、`freeze_with_attribution`（未定位即拒绝冻结、`relaxations` 非空即阻断）、`FrozenBudget`/`render_frozen_budget`；产出 `docs/reports/p7-budget.md`：**判定未冻结**（8 项排除，逐项给出默认依赖/结构定位 + 证据 + 复测条件），两平台都稳定的 6 项只记「可转 Measured / 可作预算输入」而不记「已生效」；未改任何正确性参数（`synchronous=Full`、`BEGIN IMMEDIATE`、`busy_timeout_ms=500` 均保持默认，`relaxations: []`）；用例 `tests/p7_freeze.rs::task_4_2_*` 五条 + `tests/p7_exit.rs::task_4_2_*` 两条。
+      → `BudgetScope`、`DriftCause`、`DriftAttribution`、`freeze_with_attribution` 与 `FrozenBudget`；当前 A2 `docs/reports/p7-budget.md` 判定**未冻结**，两平台超差并集 8 项、两平台都稳定 8 项，仅作预算输入、不记为已生效；未降低 SQLite 同步、事务、授权或接受门禁；用例 `tests/p7_freeze.rs::task_4_2_*` 与 `tests/p7_exit.rs::task_4_2_*`。
 - [x] 4.3 汇总 P7 出口证据，验证「明确瓶颈及方案对比」「不按日事件数机械迁移」有可核对报告，未测项保留 Target/Unverified 与复测条件。
-      → `docs/reports/p7-exit-evidence.md`：结论 `done-with-unverified-items`；瓶颈表（单写 p99 5.31/1.68 ms、8 写者 182.37/338.57 ms、批量 58359—60619 events/s vs 逐条 377—1100 events/s、RTO 80 ms、库 14.4 MiB、重建 229—390 ms、多写者收益 −19%/−50%）逐行标注报告来源；四类候选对比指向 `p7-decision.md`；`graduation(&[], Some(n))` → `RejectedByEventCount` 与多机信号恒 `unknown` 写进 §2；9 项 `Unverified` 逐条给复测条件；并写明决定记录的 80 ms 出自基线轮、两阶段该项不稳定（57.669—125.842 ms），故只作结论依据不作预算数字；用例 `tests/p7_exit.rs::task_4_3_*` 四条。
+      → `docs/reports/p7-exit-evidence.md`：结论 `done-with-unverified-items`；当前 A2 瓶颈读数与限制逐项指向对应报告。`p7-decision.md` 的 80 ms 与当前基线不一致，其原始记录保留并列出待核实的来源；不能用于当前预算或声称已完成重新评审。用例 `tests/p7_exit.rs::task_4_3_*`。
+
+## 5. 归档评审后续
+
+- [ ] 5.1 追溯首轮 Linux 的实际 CPU、内存与存储证据，核对 8 核 / 16 GiB / NVMe 规格条件；缺证据保持未知。若不能取得匹配环境，以独立项目范围裁决明确调整条件，不能用当前主机配置追认历史环境。
+- [ ] 5.2 为历史决定中与当前基线不一致的读数定位原始报告，或基于当前证据追加新决定版本；保留旧 JSON 与历史记录，预算在条件满足前保持未冻结。已准备 `reviews/p7-capacity-decision-v1-proposal.md` 候选；现有 `DecisionLog` 仅进程内，候选尚未经独立评审或持久追加，不能记为正式修订。
+- [ ] 5.3 完成环境和决定证据后重新评审，不把 headless 数据扩展到桌面、移动或远程支持。
 
 ## Workflow follow-up
 

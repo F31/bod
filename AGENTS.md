@@ -6,22 +6,27 @@
 > `openspec/changes/archive/2026-11-20-p1-single-executor-delivery/tasks.md`；
 > 后续切片由 `openspec/changes/` 下对应 Change 驱动。修改本声明需同步现行规格。
 
-## 现行规格版本（2026-11-25 起）
+## 现行规格版本（2026-11-29 起）
 
-**产品与架构规格以 v1.5.1 为准**：`docs/智能体协作与可验证交付规范-v1.5.1.md`、
-`docs/bod智能体协作与可验证交付技术架构规格-v1.5.1.md`。V2.9.9 是承接基线；
-v1.0–v1.3.4 是演进记录。技术规格仍要求**复用** `authorization::access_record` 与
-`coverage_receipt::judge_coverage`。架构图中的 Tokio/Axum/Vue 是拟实施，
-ADR-0001/0002 未撤销前不得引入。
+**产品与架构规格以 v1.5.3 为准**：`docs/智能体协作与可验证交付规范-v1.5.3.md`、
+`docs/bod智能体协作与可验证交付技术架构规格-v1.5.3.md`。客户端设计切片 1 · v0.3
+约束桌面入口。V2.9.9 是承接基线；v1.0–v1.5.1 是演进记录。技术规格仍要求**复用**
+`authorization::access_record` 与 `coverage_receipt::judge_coverage`。
+架构图中的 Tokio/Axum 是拟实施：ADR-0001 保持 `accepted`，撤销条件见 ADR-0013
+（条件 A：单进程并发 SSE > 50；条件 B：第三类长连客户端进入生产）。未满足前
+不得引入 Tokio/Axum。Vue 3 由 ADR-0012 `accepted` 允许，屏幕排在写路由 `served` 之后。
+控制面是唯一业务写者（ADR-0011 `accepted`，取代 0009）。
 
-切片对应关系（v1.5.1 架构 §9）：
+切片对应关系（v1.5.3 架构 §9；产品切片 1 为现行主线）：
 
 | 切片 | 载体 | 状态 |
 |---|---|---|
-| 1 交付基线 | `openspec/changes/archive/2026-11-25-p8-delivery-tracking` | **已归档（2026-11-25，70 / 70 全勾）**：`delivery-tracking` 9 条 + `delivery-draft` 8 条需求、32 个场景进 `openspec/specs/`；三条做不出的要求收窄进 Non-Goals（`adr/0010`：写命令判成员资格 / 第三方只读凭据 / 更正投递失败）；写端点按 ADR-0009-B 保持 planned；归档前置四问见 design D8，支持矩阵 §16 记 0 Supported |
+| 切片 1 零 Agent 工作台 | `openspec/changes/s1-zero-agent-workbench` | **当前推进（2026-11-29）**：宿主唯一写者 + Vue 桌面三入口；ADR-0011/0012/0013 已签署。写路由 `served`、成员生产写入、CLI 改宿主客户端按该 Change `tasks.md` 1.x–6.x。本 Change 不升 Supported |
+| 1 交付基线 | `openspec/changes/archive/2026-11-25-p8-delivery-tracking` | **已归档（2026-11-25，70 / 70 全勾）**：`delivery-tracking` 9 条 + `delivery-draft` 8 条需求、32 个场景进 `openspec/specs/`；三条做不出的要求收窄进 Non-Goals（`adr/0010`：写命令判成员资格 / 第三方只读凭据 / 更正投递失败）；归档时写端点按当时 ADR-0009-B 保持 planned（已被 ADR-0011 取代）；归档前置四问见 design D8，支持矩阵 §16 记 0 Supported |
 | 2 在线协作 | `openspec/changes/archive/2026-11-25-p9-adaptive-collaboration` | **已归档（2026-11-25，48 / 53 勾、5 项未勾均经 D27 定性不阻塞）**：缺口五态 + 组织代次 + 协调运行六项记录 + 计算档位；3 处做不到的 MUST 归档前收窄进 Non-Goals（D25 ①③④⑦）；8 条需求进 `openspec/specs/adaptive-collaboration/`；归档前置四问见 design D28，支持矩阵 §15 记 0 Supported（观察器与执行者入口未接） |
 | MP 分发 | `openspec/changes/archive/2026-11-25-p10-multi-project-delivery` | **已归档（2026-11-25，15 / 15 全勾）**：031 / 027 / 033 + `dispatch` + `dispatch-check` + `versions` + 拒绝留痕；4 条需求进 `openspec/specs/delivery-dispatch/`；归档前置四问见 `design.md` D14，支持矩阵 §13 记 0 Supported（无渠道适配器） |
 | 长程接续 | `openspec/changes/archive/2026-11-25-p11-recoverable-delivery` | **已归档（2026-11-25，10 / 10 全勾）**：`resume_inspect` + `coordination resume`；031→032 部署纠正（五项绑定 + 五触发器 + `bod tracking deploy-correct`，unknown 判据查 outbox 见 D8）；MP-T6 五分支三条真用例、两条如实记不可达（D9）；3 条需求进 `openspec/specs/recoverable-delivery/`；归档前置四问见 design D10，支持矩阵 §14 记 0 Supported |
+| 接续范围 | `openspec/changes/resume-scope-and-delivery` | **进行中（1.1–2.3 已勾）**：公司级/项目级未知动作归属与预算/清理绑定已落地；2.1 本地 Git 提交来源已接线；2.2 本地目录文件上传（`bod channel register` + `bod tracking upload`，回执/失败/unknown 不重发）已接线；2.3 同一链路目标独立、failed 重试、supersede 原回执保留、宿主关开补记回执。3.1 观察器/移交与 V05/V06 未写 |
 | 3 离线核验 | 未立（V05 无实现；`evidence_publication` 不是它） | 计划 |
 | 4 离线校准 | 未立（`feedback_knowledge` 仅测试） | 计划 |
 
@@ -31,7 +36,16 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
 
 ## 当前切片
 
-- **阶段**：P0 最小可信核心，D0—D7 全部完成并**已归档**（任务 1.1—1.4、2.1—2.7、3.1—3.5、4.1—4.6、5.1—5.6、6.1—6.6、7.1—7.6、8.1—8.4；44/44 勾选，`openspec archive` 于 2026-11-19 将 9 份 spec delta 的 57 条需求、66 个场景同步进 `openspec/specs/`）。P1 单执行者交付全部完成并**已归档**（1.x—5.x 全部勾选，`openspec archive` 于 2026-11-20 将 4 份 delta 的 21 条需求、21 个场景同步进 `openspec/specs/`）；P10 多项目交付 MP04 已完成并**已归档**（15/15 勾选，`openspec archive` 于 2026-11-25 将 `delivery-dispatch` 的 4 条需求、10 个场景同步进 `openspec/specs/`；至 P10 归档时合计 15 个 capability / 85 条需求 / 102 个场景）；P11 可恢复交付（LR01 接续 + 部署纠正）已完成并**已归档**（10/10 勾选，`openspec archive` 于 2026-11-25 将 `recoverable-delivery` 的 3 条需求、5 个场景同步进 `openspec/specs/`，支持矩阵 §14 记 0 Supported）；P8 双入口交付已完成并**已归档**（70/70 勾选，原 66 勾 / 4 未勾按 `adr/0010` 三条收窄、一条登记后勾满；`openspec archive` 于 2026-11-25 将 `delivery-tracking` 的 9 条与 `delivery-draft` 的 8 条需求、32 个场景同步进 `openspec/specs/`，支持矩阵 §16 记 0 Supported）；P9 组织代次与缺口驱动的改组已完成并**已归档**（48/53 勾选，5 项未勾按 design D27 逐条定性不阻塞；`openspec archive` 于 2026-11-25 将 `adaptive-collaboration` 的 8 条需求、18 个场景同步进 `openspec/specs/`；至 P9 归档时合计 16 个 capability / 93 条需求 / 120 个场景，支持矩阵 §15 记 0 Supported）；现行合计 **18 个 capability / 110 条需求 / 152 个场景**。
+- **阶段**：现行主线是切片 1 零 Agent 工作台，Change `openspec/changes/s1-zero-agent-workbench`
+  （产品/架构 v1.5.3；客户端设计切片 1 · v0.3）。P0 已归档（2026-11-19，44/44）、P1 已归档
+  （2026-11-20）、P8/P9/P10/P11 已归档（2026-11-25）；现行合计 **18 个 capability / 110 条需求 / 152 个场景**
+  在 `openspec/specs/`。P2–P7 与 `resume-scope-and-delivery` 未归档，其缺口不阻塞切片 1，
+  也不因切片 1 升 Supported。P0–P11 归档细目见下「已归档与并行未归档 Change」。
+- **当前推进**：`s1-zero-agent-workbench`。ADR-0011/0012/0013 已于 2026-11-29 `accepted`。
+  0.1 已勾选。本文件与 `openspec/config.yaml` 按 0.2 改为 v1.5.3：允许 Vue 3（0012）与宿主写 API（0011）；
+  禁止 Tokio/Axum（0001 + 0013）。实现顺序见该 Change `tasks.md`：宿主单实例 → 成员生产写入 →
+  交付写路由 `served` → 列表读 → CLI 改宿主客户端 → Vue 桌面三入口（交办 / 待我决定 / 交付物）。
+  屏幕排在写路由 `served` 且 OpenAPI 黄金比对通过之后。本 Change 出口不升支持矩阵 Supported。
 - **已落地**：五 crate workspace（`bod-core` / `bod-app` / `bod` / `bod-desktop` / `xtask`）、
   最小 headless 启动、依赖方向守卫（`xtask verify --stage P0`）、工具链兼容记录、
   §37.14 配置 schema 与 `config explain` / `config validate`（保留来源与语义）、
@@ -62,7 +76,7 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
   图标为占位、未断言页面渲染内容；Tauri 窗口只覆盖关窗与进程退出，未覆盖系统关机/崩溃路径；
   前端证据仅 headless 与窗口启动，不含页面 DOM 断言。详见 `docs/spec-notes/p0-desktop.md` §2.4 与
   `docs/spec-notes/p0-support-matrix.md`。
-- **当前推进**：P1 单执行者交付，已完成切片 1「工作区与 Git 基线」（任务 1.1—1.5）与切片 2「Context 与 Profile」（任务 2.1—2.5）——
+- **已归档与并行未归档 Change**（非本轮主线）：P1 单执行者交付，已完成切片 1「工作区与 Git 基线」（任务 1.1—1.5）与切片 2「Context 与 Profile」（任务 2.1—2.5）——
   `bod-app::workspace_safety` 提供每 Attempt 独立 worktree/分支、`write_scope` diff 门禁、
   共享资源（migration/API/公共类型等）登记与合并门禁、脏现场保留登记、端口与目录隔离（G-29 implemented）；
   `bod-app::context_handoff` 提供确定装配的 ContextBundle（I-17）、按 revision/digest 的不可变片段缓存与撤权复核、
@@ -321,6 +335,13 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
   这类失败记为 `build-failed`（工具环境），与用例 `failed` 分开统计、不改判。
   出口结论「任务完成，支持等级未升级」（`docs/reports/p3-exit-evidence.md`）：`G-7`
   （多 Agent 并行合并）保持 `planned`，支持矩阵 §9 仍无 Supported 行。
+  **6.4 出口终评（2026-11-29）**：1.x–5.x 于 2026-11-21 勾满 26/26；其后归档评审追加
+  6.1–6.4，现已全部勾选。本 Change 仍未归档。P3 仓库闭环的写入口是 `bod repository`；
+  当时交付 HTTP 写按 ADR-0009-B 走 CLI。现行写入口见 ADR-0011 与 `s1-zero-agent-workbench`。
+  跨宿主身份归 P6。G-7 保持 planned（仍缺两个 Agent 执行进程真实并发）。
+  多 Agent 并行、跨语言与强隔离不得因归档或 6.x 勾选升为 Supported。评审见
+  `reviews/p3-six-four-final.md`、`reviews/p3-six-four-rereview.md`、
+  `reviews/p3-six-three-narrowing.md`。
   CI 见 `.github/workflows/ci.yml`（Linux + Windows + workbench + openspec）。
 - **P4 进行中（2026-11-21）**：`openspec/changes/p4-runtime-delivery` 任务 1.1—1.6、2.1—2.6 已勾选。
   `bod-app::runtime_verification` 把运行验收拆成五件事：计划必须覆盖五个面且 API/浏览器/Agent
@@ -513,8 +534,10 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
   记录字段统一（case/phase/commit/operator/environment/steps/readings/gaps），`DrillRecord`
   **没有结论字段**、JSON 夹带 `conclusion`/`passed` 会被拒；`--check` 只报缺什么，全部填完也只写
   「记录完整」并固定输出「未结论」，判定留给出口评审。演练记录本身不解除任何门禁。
-- **唯一权威来源**：`docs/bod-V2.9.6-智能体协作开放平台完整产品与开发方案.md`；
-  架构规范见 `openspec/config.yaml`。冲突时以方案文档为准并同步修订配置。
+- **现行权威来源**：产品与架构分别为 `docs/智能体协作与可验证交付规范-v1.5.3.md`、
+  `docs/bod智能体协作与可验证交付技术架构规格-v1.5.3.md`；客户端设计切片 1 · v0.3
+  约束桌面入口。V2.9.9 是承接基线，有效 ADR 与 `openspec/config.yaml` 记录实现裁决及约束。
+  引用版本有冲突时按本文件顶部的现行规格版本执行。
 
 ## 禁止行为
 
@@ -523,7 +546,7 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
 1. **禁止自研模型工具推理循环 / mini harness**：智能任务由外部 Agent 执行端完成，宿主只做控制面。
 2. **禁止内存-only 可靠队列**：派发意图与 outbox 必须持久化，进程内通知只能加速。
 3. **禁止默认外部 MQ / DB 硬依赖**：默认单宿主 + SQLite + 文件存储，外部服务按需启用。
-4. **禁止第二业务写入者**：业务状态写入单一 UnitOfWork；执行端反馈不能写 Attempt/Accept 状态。
+4. **禁止第二业务写入者**：业务状态只由控制面（`bod serve` 持写锁的进程）经单一 UnitOfWork 写入（ADR-0011）。CLI 与工作台是该写者的客户端，不得另开可写 SQLite。执行端反馈不能写 Attempt/Accept 状态。
 5. **禁止全权管理 Token**：权限按当前 scope/epoch 复核，不因 Profile/Skill/反馈扩权。
 6. **禁止假测试报告**：planned 不等于通过；Unknown、跳过、过期报告如实记录，不把设计当证据。
 7. **禁止破坏依赖方向（G-1）**：`bod-core` 不依赖 DB/Web/Tauri/Agent SDK 或上层 crate；
@@ -762,6 +785,10 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
       绿可以通过删断言达成——而是**测试名集合前后逐字相同**（本次 50 → 50，
       缺 0 多 0），加上总数不变。重构的 diff 只应包含移动、`use` 与模块声明。
 
+32. **禁止在 ADR-0013 撤销条件成立前引入 Tokio/Axum**：生产 `Cargo.toml` 不得出现
+    `tokio` / `axum`；业务 handler 不得写成 `async fn`。Vue 3 由 ADR-0012 允许，仅进入
+    `apps/workbench`，且排在写路由 `served` 之后；Rust crate 不得出现 vue/vite。
+
 ## 验证与完成规则
 
 - 每个切片自带实现、测试与验证索引；不把测试路径存在当作测试通过。
@@ -769,11 +796,14 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
 - 编译检查：`cargo check --workspace --all-targets`，测试：`cargo test --workspace`。
 - 里程碑出口：相关 I/G 门禁有真实证据后才勾选 tasks.md；每个阶段 Change 在自己出口证据齐全后归档，P0 已于 2026-11-19 归档，后续阶段不回溯修改 P0 历史约定。
 - 工具链调用前先 `export PATH="$CARGO_HOME/bin:$PATH"`（详见 `docs/compat/toolchain.md`）。
-- **架构决策必须落地**：实现与 V2.9.6 规格冲突（尤其 §3 技术栈）时，要么改代码，
-  要么在 `adr/` 新增 ADR 记录「为什么推翻 + 代价 + 可机械判断的撤销条件」，
-  两者必有其一。当前已记录：ADR-0001（保留同步传输栈，不引 Tokio/Axum）、
-  ADR-0002（工作台暂不引前端框架）、ADR-0003（依赖方向用机械守卫）、ADR-0004（OpenAPI 单源：schemars 派生 + 从 `ROUTES` 投影）、
-  ADR-0005（分层判据是「零外部依赖」）、ADR-0006（日志与审计分工）。
+- **架构决策必须落地**：实现与现行 v1.5.3 规格或有效 ADR 不一致时，应先核对已记录的裁决；
+  需要改变现行约束时，在 `adr/` 记录理由、代价与可机械判断的撤销条件，并同步规格。
+  当前已记录：ADR-0001（保留同步传输栈，不引 Tokio/Axum；撤销条件经 0013 修订为 A/B 表）、
+  ADR-0002（已由 0012 取代：工作台采用 Vue 3）、ADR-0003（依赖方向用机械守卫）、ADR-0004（OpenAPI 单源：schemars 派生 + 从 `ROUTES` 投影）、
+  ADR-0005（分层判据是「零外部依赖」）、ADR-0006（日志与审计分工）、
+  ADR-0009（已由 0011 取代：控制面是唯一业务写者）、
+  ADR-0010（P8 出口收窄；第一节成员资格由切片 1 经宿主 API 回访）、
+  ADR-0011（控制面唯一写者）、ADR-0012（Vue 3 工作台）、ADR-0013（切片 1 仍用同步传输）。
   `docs/` 被 gitignore，决策记录不得放在那里。
 - **跨平台验证触发条件**：改完代码跑 `cargo run -p xtask -- cross`（默认比较 `HEAD~1..HEAD`；
   提交前用 `--worktree` 或 `--staged`）。退出码即结论：
