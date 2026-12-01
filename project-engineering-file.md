@@ -1559,3 +1559,20 @@ revoke，没有 list**（`channel_commands::run` 对其它子命令直接报「�
   补任一处都是**行为变更**，不是宿主化的必然结果。
 - 回访触发条件：准备提交时回来（那时需要把七批拆开并逐批跑门禁）；或进 6.x 之前回来修 CR-004/005。
 
+
+**九、提交落点（2026-12-01）。** 上一张卡建议"拆七个提交"，**这条建议当场被自己否掉了**：
+七个批次在 `delivery_api.rs` / `tracking_writes.rs` / `main.rs` 里是**逐 hunk 交错**的
+（例：`TrackingWrite` trait 里委任、对账、分发三段新增挨着写），按批切必须对同一文件做
+hunk 手术；而这类中间态我**不会去跑门禁**——那等于交六个"没人见过它绿"的提交，
+其中几个还会因为 trait 方法有了、impl 没跟上而编译不过。拆分的意义是"每个提交都能被单独
+验证"，做不到这一点时，拆得越细越假。故改为**两个可按路径切分、各自可验证**的提交：
+
+- `e3c48c8` feat: 切片 1 §5 闭合——九条写命令与七条读命令全部走本机宿主（12 文件，
+  +5500/−2109；含 `verification/openapi.json` 重生成与新增 `tests/read_only_cli.rs`）。
+  提交前在同一棵树上实跑：workspace **2232/0（66 套件）**、fmt 0、clippy 0。
+- `fea4258` docs: 5.1 / 5.2 收尾记录、三处更正与两处待定事项（2 文件，+472/−4）。
+  提交后跑 openspec **26 passed**、`verify-index` **G-50 PASS**。
+
+已推 `34154f2..fea4258` 到 `origin/main`（`ssh://git@140.82.113.36:443`，`HostKeyAlias=github.com`），
+`api.github.com/repos/F31/bod/commits/main` 核到远端 sha 与本地一致，`refs/remotes/origin/main`
+已随手动更新（推到 URL 不会自动更新跟踪引用）。
