@@ -1,6 +1,14 @@
 {
   "components": {
     "schemas": {
+      "Applicability": {
+        "description": "`superseded` 的含义是「有更晚的更正动了同一批目标」，不是「这条写错了」。",
+        "enum": [
+          "current",
+          "superseded"
+        ],
+        "type": "string"
+      },
       "ArtifactRef": {
         "additionalProperties": false,
         "description": "制品引用。只有摘要、没有修订时也能登记——但覆盖结论会因此停在待补证。",
@@ -97,6 +105,70 @@
         "description": "覆盖范围。取值只有 `partial`：没有渠道登记表时任何下游列表都不能证明穷举。\n\n调用方**没有** coverage 字段；这个枚举只出现在响应里。",
         "enum": [
           "partial"
+        ],
+        "type": "string"
+      },
+      "CorrectionEntry": {
+        "additionalProperties": false,
+        "description": "一条更正的时间线条目。\n\n「当时版本」不是今天的跟踪项版本：被更正的是某条已受理的发送意图，\n它受理时依据的文本修订与证据修订才是这条更正的上下文。两者都取自落库值。",
+        "properties": {
+          "affected": {
+            "description": "已按可见性过滤：只留调用者能看的目标。",
+            "items": {
+              "$ref": "#/components/schemas/TargetRef"
+            },
+            "type": "array"
+          },
+          "applicability": {
+            "$ref": "#/components/schemas/Applicability"
+          },
+          "correction_id": {
+            "type": "string"
+          },
+          "decided_at": {
+            "type": "string"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/CorrectionOperation"
+          },
+          "previous_evidence_revision": {
+            "type": "string"
+          },
+          "previous_send_intent_id": {
+            "type": "string"
+          },
+          "previous_text_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "replacement_draft_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "correction_id",
+          "operation",
+          "reason",
+          "decided_at",
+          "previous_send_intent_id",
+          "previous_text_revision",
+          "previous_evidence_revision",
+          "affected",
+          "applicability"
+        ],
+        "type": "object"
+      },
+      "CorrectionOperation": {
+        "enum": [
+          "withdraw",
+          "supersede"
         ],
         "type": "string"
       },
@@ -400,6 +472,59 @@
           "revoked_at"
         ],
         "title": "DelegationRevokeResponse",
+        "type": "object"
+      },
+      "DeliverableDetail": {
+        "additionalProperties": false,
+        "description": "交付物详情。",
+        "properties": {
+          "corrections": {
+            "description": "更正时间线，按判定时刻从早到晚。空数组表示没有更正，不表示「查不到」。",
+            "items": {
+              "$ref": "#/components/schemas/CorrectionEntry"
+            },
+            "type": "array"
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_reconciliation": {
+            "description": "待对账：发送意图停在评审/对账态，或分发评审被阻。按跟踪项聚合，因为意图不分目标。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/TargetDetail"
+            },
+            "type": "array"
+          },
+          "tracking_id": {
+            "type": "string"
+          },
+          "version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tracking_id",
+          "project_id",
+          "version",
+          "targets",
+          "corrections",
+          "pending_reconciliation"
+        ],
+        "title": "DeliverableDetail",
         "type": "object"
       },
       "DeliverableItem": {
@@ -1198,6 +1323,14 @@
         "title": "DeployCorrectionResponse",
         "type": "object"
       },
+      "DeploymentCode": {
+        "enum": [
+          "observed",
+          "rolled-back",
+          "not-observed"
+        ],
+        "type": "string"
+      },
       "DispatchAcceptRequest": {
         "additionalProperties": false,
         "description": "`POST /api/v1/delivery-tracking/{id}/dispatches` 的请求。\n\n跟踪项走路径而不是请求体：分发意图挂在一条具体跟踪项上，路径里写清楚，\n体里就不用再重复一遍、也不会出现「路径一个 ID、体里另一个」的歧义。\n\n其余八项是 P10 2.1 的绑定，缺任何一项都不落行。`actor_id` 不在体里：\n受理由本机主体发起，自报会让对外动作的归属可改写。",
@@ -1447,6 +1580,13 @@
         ],
         "title": "DispatchSendResponse",
         "type": "object"
+      },
+      "DistributionReview": {
+        "enum": [
+          "prepared",
+          "pending-review"
+        ],
+        "type": "string"
       },
       "DraftCitation": {
         "additionalProperties": false,
@@ -1882,6 +2022,27 @@
         "title": "HealthResponse",
         "type": "object"
       },
+      "InstallationReceiptView": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "authorized": {
+            "description": "未授权的补证不构成证据，但仍是「有人这么说过」——照实输出，由界面标为不计入。",
+            "type": "boolean"
+          },
+          "by": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "by",
+          "at",
+          "authorized"
+        ],
+        "type": "object"
+      },
       "ObservationKind": {
         "description": "观察类别。回滚是**新的观察**，不是把部署观察改成失败。\n\n`manual-evidence` 指授权实施人提交的补证（离线安装、现场核对）；\n与连接器证据冲突时两份都保留，并进待核实。",
         "enum": [
@@ -2280,6 +2441,24 @@
         ],
         "type": "object"
       },
+      "TargetArtifact": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "digest"
+        ],
+        "type": "object"
+      },
       "TargetCoverage": {
         "additionalProperties": false,
         "description": "单个目标上的覆盖状态。",
@@ -2318,6 +2497,133 @@
         ],
         "type": "object"
       },
+      "TargetDetail": {
+        "additionalProperties": false,
+        "description": "目标详情。四项分开：制品 / 分发 / 验证 / 现场。\n\n合成一个「状态」会丢掉最关键的信息——外部执行完成、测试通过、现场仍是旧版，\n这三件事同时成立时，任何单一状态码都会说谎。",
+        "properties": {
+          "artifact": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetArtifact"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "制品：最近一条带摘要的观察。没有观察时不出现——空串不是「没有制品」的表达。"
+          },
+          "distribution": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetDistribution"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "分发：最近一次已受理的分发。"
+          },
+          "field": {
+            "$ref": "#/components/schemas/TargetField"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetRef"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/CoverageVerdictCode"
+          },
+          "verification": {
+            "$ref": "#/components/schemas/TargetVerification"
+          }
+        },
+        "required": [
+          "target",
+          "verdict",
+          "verification",
+          "field"
+        ],
+        "type": "object"
+      },
+      "TargetDistribution": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted_at": {
+            "description": "受理时刻（RFC 3339）。表里存的是毫秒，这里换算后输出。",
+            "type": "string"
+          },
+          "accepted_by": {
+            "type": "string"
+          },
+          "artifact_revision": {
+            "type": "string"
+          },
+          "block_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "channel": {
+            "type": "string"
+          },
+          "dispatch_id": {
+            "type": "string"
+          },
+          "review": {
+            "$ref": "#/components/schemas/DistributionReview"
+          }
+        },
+        "required": [
+          "dispatch_id",
+          "channel",
+          "artifact_revision",
+          "accepted_by",
+          "accepted_at",
+          "review"
+        ],
+        "type": "object"
+      },
+      "TargetField": {
+        "additionalProperties": false,
+        "description": "现场：部署观察 + 离线安装回执。两者不是一件事：回执说明「谁装的」，观察说明「装上了」。",
+        "properties": {
+          "deployment": {
+            "$ref": "#/components/schemas/DeploymentCode"
+          },
+          "installation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InstallationReceiptView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "deployment"
+        ],
+        "type": "object"
+      },
       "TargetRef": {
         "additionalProperties": false,
         "description": "客户目标：客户 × 环境 ×（可选）部署单元。\n\n没有 `company_id`：Company 由主体解析得出，不由请求体声明——请求体声明归属\n等于允许调用者指定别人的公司。",
@@ -2343,6 +2649,33 @@
           "environment"
         ],
         "type": "object"
+      },
+      "TargetVerification": {
+        "additionalProperties": false,
+        "description": "验证结论。`unknown` 包含「待验证」与「已豁免」——豁免是「不要求验」，不是「验过了」。",
+        "properties": {
+          "conclusion": {
+            "$ref": "#/components/schemas/VerificationCode"
+          },
+          "evidence_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "conclusion"
+        ],
+        "type": "object"
+      },
+      "VerificationCode": {
+        "enum": [
+          "passed",
+          "failed",
+          "unknown"
+        ],
+        "type": "string"
       },
       "WorkbenchAssignmentRequest": {
         "additionalProperties": false,
@@ -4554,6 +4887,69 @@
           }
         ],
         "summary": "读取当前主体可见的交付物列表",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/workbench/deliverables/{id}": {
+      "get": {
+        "description": "会话密钥 + 会话主体（6.5 屏幕 3.3–3.4）。按当前授权过滤：客户协作者只见本客户的目标，一条都不可见时回 BOD_NOT_FOUND（与不存在同答）。三件事分列输出——分发受理、验证结论、现场观察，不合成单一状态码；更正时间线保留每条当时的证据版本。不提供「客户已使用」的验收回执：本仓没有该来源，缺字段好过恒 false 的字段",
+        "operationId": "get_api_v1_workbench_deliverables_id",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliverableDetail"
+                }
+              }
+            },
+            "description": "每个可见目标：制品、分发受理、验证结论、现场观察与安装回执；另有更正时间线与待对账条目"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "读取一个跟踪项按目标分列的交付详情与更正时间线",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }

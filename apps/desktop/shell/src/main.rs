@@ -21,6 +21,8 @@ use bod_desktop::connection::{
     StdHostSpawner, close_connection, connect_or_spawn,
 };
 
+mod smoke;
+
 /// 窗口生命周期里需要跨事件保留的状态。
 struct ShellState {
     close_action: CloseAction,
@@ -54,10 +56,19 @@ fn descriptor_path() -> PathBuf {
 
 fn main() {
     connect_at_startup();
-    let app = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![connection_status])
-        .build(tauri::generate_context!())
-        .expect("Tauri 应用构建失败");
+    // 冒烟模式（只有设了 `BOD_SMOKE_REPORT` 才生效）：把会话密钥交给驱动，
+    // 只用于「DOM 里有没有泄漏」的比对。密钥不进日志、不回页面。
+    let session_key = state()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.attached.as_ref().map(|a| a.session_key.clone()));
+    let app = smoke::install(
+        tauri::Builder::default()
+            .invoke_handler(tauri::generate_handler![connection_status, host_session]),
+        session_key,
+    )
+    .build(tauri::generate_context!())
+    .expect("Tauri 应用构建失败");
 
     // 关窗事件与进程退出都收敛到同一个出口：`finish` 只认第一次调用，
     // 因此同一次退出不会既 detach 又 stop，也不会重复记录。
@@ -99,6 +110,37 @@ fn connection_status() -> Result<ConnectionStatus, String> {
         instance_id: attached.descriptor.instance_id.clone(),
         spawned_by_desktop: attached.spawned_by_desktop,
         close_action: guard.close_action.as_str().to_string(),
+    })
+}
+
+/// 工作台 HTTP 调用要用的地址与会话密钥。
+///
+/// 与 `connection_status` 分开是刻意的：那条只回可公开事实、可以随便显示；
+/// 这条回的是凭据，只该进请求头。合成一条会让「展示」与「凭据」再也分不开，
+/// 而分不开之后第一个事故就是把密钥渲染到界面上。
+///
+/// 边界（如实记录）：WebView 里的脚本能拿到这个值，所以 CSP 与前端依赖的可信度
+/// 就是这一层的实际边界。`tauri.conf.json` 的 `csp` 已从 `null` 收紧为
+/// 「`script-src 'self'` + `connect-src` 白名单（IPC 与宿主 127.0.0.1/localhost）」，
+/// 于是注入脚本既不能内联执行、也不能把密钥发去别的主机。
+/// **尚未在真窗口验证**（本轮只到「配置被接受且能构建」），因此这条仍列在
+/// 已知限制里，直到 6.7 的真窗口 DOM 断言跑过。
+#[derive(serde::Serialize)]
+struct HostSession {
+    address: String,
+    session_key: String,
+}
+
+#[tauri::command]
+fn host_session() -> Result<HostSession, String> {
+    let guard = state().lock().map_err(|_| "状态锁不可用".to_string())?;
+    let attached = guard
+        .attached
+        .as_ref()
+        .ok_or_else(|| "尚未连接到宿主".to_string())?;
+    Ok(HostSession {
+        address: attached.descriptor.address.clone(),
+        session_key: attached.session_key.clone(),
     })
 }
 

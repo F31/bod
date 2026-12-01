@@ -151,6 +151,21 @@ impl TrackingRead for StoreTrackingRead {
         })
     }
 
+    fn deliverable_detail(
+        &self,
+        company_id: &str,
+        tracking_id: &str,
+    ) -> Result<Option<crate::deliverable_detail::DetailRows>, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .delivery_detail_rows(company_id, tracking_id)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "delivery_detail",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
     fn list_tracking(
         &self,
         company_id: &str,

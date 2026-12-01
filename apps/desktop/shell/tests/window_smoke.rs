@@ -1,0 +1,408 @@
+//! 真窗口冒烟（P0 出口 5 的后一半）：开一个真 Tauri 窗口，由宿主侧驱动 DOM。
+//!
+//! 为什么不并入 `cargo test --workspace`：`apps/desktop/shell` 是独立 workspace
+//! （tauri 依赖图约 427 个包），而且这条用例需要真 WebView2 与真窗口——无显示环境
+//! 或容器里会挂。**它明确不是 CI 门禁**，跑法：
+//!
+//! ```text
+//! cargo test --manifest-path apps/desktop/shell/Cargo.toml --test window_smoke -- --nocapture
+//! ```
+//!
+//! 夹具与 `crates/bod/tests/delivery_read_e2e.rs` 同法：真库、真宿主、真 CLI 写入。
+//! 唯一在进程内做的是「先建库」——宿主拒绝替不存在的库建 schema，而这一句与其它
+//! e2e 用的是同一个入口（`SqliteStore::open`）。
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use bod_app::config::BodConfig;
+use bod_app::store::SqliteStore;
+use serde_json::{Value, json};
+
+const COMPANY: &str = "company-default";
+const PROJECT: &str = "project-1";
+const CHANNEL: &str = "channel-local";
+
+/// 真窗口跑完一次要多久：页面加载 + 四五个交互 + 轮询余量。
+const REPORT_WAIT: Duration = Duration::from_secs(240);
+
+#[test]
+fn real_window_renders_three_screens_and_imports_an_assignment() {
+    let fixture = Fixture::start("view");
+    fixture.seed_deliverable();
+    let report = fixture.run_window("view");
+
+    assert_eq!(
+        report["ok"],
+        json!(true),
+        "冒烟未通过：{}",
+        report["failure"]
+    );
+
+    let steps = report["steps"].as_array().expect("报告里必须有步骤");
+    let find = |name: &str| {
+        steps
+            .iter()
+            .find(|step| step["name"] == json!(name))
+            .unwrap_or_else(|| panic!("报告里缺步骤 {name}：{steps:?}"))
+    };
+
+    // 交办：真输入框、真按钮、真回执。回执里的跟踪项 ID 是宿主发的，不是页面编的。
+    let import = find("assign_import");
+    assert_eq!(import["ok"], json!(true), "{import}");
+    let receipt = import["detail"]["receipt"]
+        .as_array()
+        .expect("导入回执应为数组");
+    assert!(
+        receipt
+            .iter()
+            .any(|line| line.as_str().unwrap_or_default().contains("宿主引用 dt-")),
+        "回执里没有宿主发的跟踪项 ID：{receipt:?}"
+    );
+
+    // 交付物：夹具预置了一条挂了目标的事实，所以这一屏必须真有行、且点开有详情。
+    let deliverables = find("deliverables_view");
+    assert_eq!(deliverables["ok"], json!(true), "{deliverables}");
+    assert!(
+        deliverables["detail"]["rows"].as_u64().unwrap_or(0) >= 1,
+        "交付物一屏没有行，等于没验证到列表接线：{deliverables}"
+    );
+    assert_eq!(
+        deliverables["detail"]["has_detail"],
+        json!(true),
+        "点开交付物没有详情卡片：{deliverables}"
+    );
+
+    // 待我决定：今天允许是空列表，但不允许「一直停在读取中」。
+    let decisions = find("decisions_view");
+    assert_eq!(decisions["ok"], json!(true), "{decisions}");
+
+    // CSP 在真窗口里真的挡住了页面里的内联脚本（此前只到「配置被接受」）。
+    let csp = find("csp_blocks_inline_script");
+    assert_eq!(csp["ok"], json!(true), "{csp}");
+    assert_eq!(
+        csp["detail"]["inline_script"],
+        json!("blocked"),
+        "内联脚本没有被拦住，等于 `script-src 'self'` 在真窗口里没生效：{csp}"
+    );
+
+    // 会话密钥不得出现在 DOM 里。
+    let leak = find("session_key_not_in_dom");
+    assert_eq!(leak["ok"], json!(true), "{leak}");
+    assert_eq!(leak["detail"]["key_present"], json!(false), "{leak}");
+}
+
+/// 切片 1 的完整提交链：导入 → 草稿 → 提交意图。
+///
+/// **当前必红**，原因不是断言写错，而是产品代码少了一件事：`import_artifact` 收下
+/// 了请求里的 `targets` 却从不写目标行（`crates/bod-app/src/delivery_api.rs:1408`），
+/// 所以交办表单里填的「客户目标」在库里不存在，紧接着的保存草稿回
+/// `DELIVERY_TARGET_NOT_IN_TRACKING`。修法有两档（导入即建目标 / 工作台补「挂目标」入口），
+/// 都要改产品口径，等定夺后启用这条。
+#[test]
+#[ignore = "切片 1 缺口：导入不写目标行，草稿必 422（DELIVERY_TARGET_NOT_IN_TRACKING），待定夺"]
+fn full_submit_chain_from_the_window() {
+    let fixture = Fixture::start("full");
+    fixture.seed_deliverable();
+    let report = fixture.run_window("full");
+    assert_eq!(
+        report["ok"],
+        json!(true),
+        "完整提交链未通过：{}",
+        report["failure"]
+    );
+}
+
+struct Fixture {
+    root: PathBuf,
+    descriptor: PathBuf,
+    address: String,
+    session_key: String,
+    host: Child,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.host.kill();
+        let _ = self.host.wait();
+    }
+}
+
+impl Fixture {
+    fn start(tag: &str) -> Fixture {
+        let root = temp_dir(tag);
+        let db = root.join("bod.db");
+        let descriptor = root.join("host.endpoint.json");
+        let dest = root.join("dest");
+        fs::create_dir_all(&dest).expect("建目的地目录");
+
+        // 宿主不替不存在的库建 schema；这一句与 `delivery_read_e2e.rs` 用的是同一个入口。
+        drop(SqliteStore::open(&db, &BodConfig::default()).expect("建库应成功"));
+
+        let mut host = Command::new(bod_bin())
+            .args(["serve", "--db"])
+            .arg(&db)
+            .args(["--descriptor"])
+            .arg(&descriptor)
+            .args(["--listen", "127.0.0.1:0", "--bootstrap-admin"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("应能启动 bod serve");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&descriptor)
+                && let Ok(value) = serde_json::from_str::<Value>(&text)
+                && let (Some(address), Some(token)) =
+                    (value["address"].as_str(), value["handshake_token"].as_str())
+            {
+                // 描述文件里的 `handshake_token` 不是会话密钥：业务接口只认握手下发的
+                // `session_key`。直接拿它当 Bearer 会得到 401 BOD_API_DENIED——
+                // 这跟「没挂载」是同一个码，所以这里必须握一次手，不能靠猜。
+                let (status, body) = post_json(
+                    address,
+                    "/_bod/handshake",
+                    &json!({"handshake_token": token}),
+                    None,
+                );
+                // 从这里到 Fixture 建好之间不能裸 panic：那个窗口里没人回收子进程。
+                if status != 200 {
+                    let _ = host.kill();
+                    let _ = host.wait();
+                    panic!("握手应成功：{body}");
+                }
+                let Some(session_key) = body["session_key"].as_str().map(str::to_string) else {
+                    let _ = host.kill();
+                    let _ = host.wait();
+                    panic!("握手没有下发会话密钥：{body}");
+                };
+                let fixture = Fixture {
+                    root: root.clone(),
+                    descriptor: descriptor.clone(),
+                    address: address.to_string(),
+                    session_key,
+                    host,
+                };
+                fixture.provision(&dest);
+                return fixture;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = host.kill();
+        let _ = host.wait();
+        panic!("宿主 30 秒内没有写出描述文件：{}", descriptor.display());
+    }
+
+    /// 成员、发布操作人、本地渠道：三件事都必须经产品入口写，不在库里手抠。
+    fn provision(&self, dest: &Path) {
+        let principal = bod_app::host_handshake::local_principal_id()
+            .expect("本机必须有可识别的主体（USERNAME / USER / LOGNAME）");
+        let member = self.bod(&[
+            "member",
+            "add",
+            "--project",
+            PROJECT,
+            "--principal",
+            &principal,
+            "--descriptor",
+            self.descriptor.to_str().expect("描述文件路径"),
+            "--json",
+        ]);
+        assert!(
+            member.status.success(),
+            "登记项目成员失败：{}",
+            String::from_utf8_lossy(&member.stderr)
+        );
+        let operator = self.bod(&[
+            "operator",
+            "add",
+            "--principal",
+            &principal,
+            "--descriptor",
+            self.descriptor.to_str().expect("描述文件路径"),
+            "--json",
+        ]);
+        assert!(
+            operator.status.success(),
+            "登记发布操作人失败：{}",
+            String::from_utf8_lossy(&operator.stderr)
+        );
+        // 渠道登记只认 `--db`（没有 HTTP 入口）。宿主运行期这条写仍然能过——
+        // 实测如此，但它与 ADR-0011「宿主唯一写者」的关系需要单独定夺，见报告第七节。
+        let channel = self.bod(&[
+            "channel",
+            "register",
+            "--db",
+            self.root.join("bod.db").to_str().expect("库路径"),
+            "--company",
+            COMPANY,
+            "--project",
+            PROJECT,
+            "--channel-id",
+            CHANNEL,
+            "--path",
+            dest.to_str().expect("目的地路径"),
+            "--json",
+        ]);
+        assert!(
+            channel.status.success(),
+            "登记本地渠道失败：{}",
+            String::from_utf8_lossy(&channel.stderr)
+        );
+    }
+
+    /// 预置一条「跟踪项 + 一个客户目标」：交付物与详情的接线要有真事实才验得出来。
+    ///
+    /// 走的是产品写入口（导入 + 挂目标），不是直接写库——这条路径也是 V01 用的那条。
+    fn seed_deliverable(&self) {
+        let (status, body) = self.post(
+            "/api/v1/delivery-tracking/imports",
+            json!({
+                "project_id": PROJECT,
+                "source": {
+                    "connection_id": "gh-1",
+                    "object_type": "pull-request",
+                    "object_id": "PR-seed",
+                    "url": "acme/web#1",
+                    "observed_at": "2026-12-01T00:00:00Z"
+                },
+                "targets": [{"customer_id": "acme", "environment": "prod"}],
+                "acceptance": "登录偶发 500",
+                "idempotency_key": "k-smoke-seed"
+            }),
+        );
+        assert_eq!(status, 200, "预置导入失败：{body}");
+        let tracking = body["tracking_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("导入没有跟踪项 ID：{body}"))
+            .to_string();
+        // 挂目标必须说明「挂的是哪条关系」：`LINK_REFERENCE_MISSING` 就是漏了这一格。
+        let source_id = body["source_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("导入没有来源 ID：{body}"))
+            .to_string();
+        let (status, body) = self.post(
+            &format!("/api/v1/delivery-tracking/{tracking}/links"),
+            json!({
+                "source_id": source_id,
+                "targets": [{"customer_id": "acme", "environment": "prod"}],
+                "expected_version": 1,
+                "idempotency_key": "k-smoke-link"
+            }),
+        );
+        assert_eq!(status, 200, "挂目标失败：{body}");
+    }
+
+    fn bod(&self, args: &[&str]) -> Output {
+        Command::new(bod_bin())
+            .args(args)
+            .output()
+            .expect("应能运行 bod CLI")
+    }
+
+    fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        post_json(&self.address, path, &body, Some(&self.session_key))
+    }
+
+    fn run_window(&self, mode: &str) -> Value {
+        let report = self.root.join(format!("report-{mode}.json"));
+        let _ = fs::remove_file(&report);
+        let mut shell = Command::new(env!("CARGO_BIN_EXE_bod-desktop-shell"))
+            .env("BOD_DESCRIPTOR", &self.descriptor)
+            .env("BOD_SMOKE_REPORT", &report)
+            .env("BOD_SMOKE_STEPS", mode)
+            .env("BOD_SMOKE_TIMEOUT_MS", "180000")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("应能启动桌面壳");
+
+        let deadline = Instant::now() + REPORT_WAIT;
+        while Instant::now() < deadline {
+            if report.exists() {
+                // 文件可能刚建还没写完：读到能解析为止。
+                if let Ok(text) = fs::read_to_string(&report)
+                    && let Ok(value) = serde_json::from_str::<Value>(&text)
+                {
+                    let _ = shell.kill();
+                    let _ = shell.wait();
+                    println!("{}", serde_json::to_string_pretty(&value).unwrap());
+                    return value;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = shell.kill();
+        let _ = shell.wait();
+        panic!(
+            "{} 秒内没有等到冒烟报告：{}",
+            REPORT_WAIT.as_secs(),
+            report.display()
+        );
+    }
+}
+
+/// 最小 HTTP/1.1 POST：宿主只监听回环，夹具不值得为此引一个客户端库。
+fn post_json(address: &str, path: &str, body: &Value, bearer: Option<&str>) -> (u16, Value) {
+    let body = body.to_string();
+    let mut stream = TcpStream::connect(address).expect("应能连上宿主");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("设置读超时");
+    let auth = bearer
+        .map(|key| format!("Authorization: Bearer {key}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+        len = body.len(),
+    );
+    stream.write_all(request.as_bytes()).expect("写请求");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("读响应");
+    let text = String::from_utf8_lossy(&raw);
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let payload = text.split("\r\n\r\n").nth(1).unwrap_or("{}");
+    let parsed = serde_json::from_str(payload).unwrap_or_else(|_| json!({ "raw": payload }));
+    (status, parsed)
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("bod-window-smoke-{tag}-{stamp}"));
+    fs::create_dir_all(&dir).expect("建临时目录");
+    dir
+}
+
+/// 宿主二进制：`BOD_BIN` 优先，其次当前 target 目录，最后回落到主工作区的构建产物。
+fn bod_bin() -> PathBuf {
+    if let Some(path) = std::env::var_os("BOD_BIN") {
+        return PathBuf::from(path);
+    }
+    let exe = if cfg!(windows) { "bod.exe" } else { "bod" };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        candidates.push(PathBuf::from(dir).join("debug").join(exe));
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(manifest.join("../../../target/debug").join(exe));
+    for candidate in candidates {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("找不到 bod 宿主二进制：设 BOD_BIN，或先在主工作区 `cargo build -p bod`");
+}

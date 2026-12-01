@@ -14,10 +14,15 @@
 //!    放行；存在则精确匹配，`null` 一律拒（沙箱 iframe 与 `file://` 的通用来源）。
 //!
 //! 不做的事（明确边界，避免看起来比实际更强）：
-//! - **不发 CORS 头**。加 `Access-Control-Allow-Origin` 会让浏览器真的能读响应，
-//!   等于主动扩大攻击面；当前工作台不经 WebView fetch 直连控制面，没有这个需求。
+//! - **不给任意来源发 CORS 头**。切片 1 的 6.3 起工作台在 WebView 里直连产品接口
+//!   （ADR-0012「屏幕只调用宿主 API」），浏览器要求响应带 `Access-Control-Allow-Origin`
+//!   才把响应交给页面；因此这里**只对白名单 Origin 精确回显**（`cors_origin`），
+//!   绝不发 `*`，也不发 `Access-Control-Allow-Credentials`。非白名单来源连头都拿不到，
+//!   preflight 也过不去——扩大的是「本应用页面能读自己的宿主」，不是「任何网页都能读」。
 //! - **不校验 Referer**。Origin 已覆盖跨源场景，Referer 可被策略剥掉，加了只是噪声。
 //! - **不替代 Bearer**。Host/Origin 是网络层过滤，鉴权仍在 handler 里各自做。
+//! - **CORS 不授予身份**。回显一个 Origin 只说明「这个页面可以读」，产品接口的主体
+//!   仍由宿主装配决定（`DeliveryActor`），请求体自报的一律不认。
 
 /// Host 被拒的原因。每一条都能对应到一次真实的攻击面，不是内部实现细节。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +153,28 @@ impl HostPolicy {
             }
         }
         Ok(())
+    }
+
+    /// 响应里要回显的 Origin。
+    ///
+    /// 只在**恰好一个** Origin 且规范化后命中白名单时返回，返回的是请求里那个字符串
+    /// 本身而不是白名单里的写法：浏览器的来源比较是字节比较，`HTTP://TAURI.LOCALHOST`
+    /// 与 `http://tauri.localhost` 在它看来不相等。既然命中白名单后原值只可能是成员的
+    /// 大小写变形，回显原值既不扩大范围也不造成不匹配。
+    ///
+    /// 没 Origin（CLI / Tauri 的 Rust 侧）返回 `None`：那些客户端不需要 CORS，
+    /// 给它们加头只会让「谁被允许跨源读」变得难以从响应看出来。
+    pub fn cors_origin<'a>(&self, origins: &[&'a str]) -> Option<&'a str> {
+        let [origin] = origins else {
+            return None;
+        };
+        let trimmed = origin.trim();
+        let normalized = trimmed.to_ascii_lowercase();
+        if self.allowed_origins.contains(&normalized) {
+            Some(trimmed)
+        } else {
+            None
+        }
     }
 }
 
@@ -348,5 +375,46 @@ mod tests {
     fn rejection_explain_is_never_blank() {
         let rejection = policy().check(&["\u{7}\u{1}"], &[]).unwrap_err();
         assert!(rejection.explain().contains("不可打印"));
+    }
+
+    /// 只有白名单来源能拿到回显；`null`、外部站点、`*` 都不行。
+    #[test]
+    fn cors_echo_is_limited_to_whitelisted_origins() {
+        let policy = policy();
+        assert_eq!(
+            policy.cors_origin(&["http://tauri.localhost"]),
+            Some("http://tauri.localhost")
+        );
+        assert_eq!(
+            policy.cors_origin(&["tauri://localhost"]),
+            Some("tauri://localhost")
+        );
+        assert_eq!(policy.cors_origin(&["https://evil.example"]), None);
+        assert_eq!(policy.cors_origin(&["null"]), None);
+        assert_eq!(policy.cors_origin(&["*"]), None);
+    }
+
+    /// 没有 Origin 的客户端（CLI、Tauri 的 Rust 侧）不该收到 CORS 头。
+    #[test]
+    fn cors_echo_is_absent_without_an_origin() {
+        assert_eq!(policy().cors_origin(&[]), None);
+    }
+
+    /// 回显请求里的原值而不是白名单里的写法：浏览器按字节比较来源。
+    #[test]
+    fn cors_echo_keeps_the_presented_spelling() {
+        assert_eq!(
+            policy().cors_origin(&["HTTP://TAURI.LOCALHOST"]),
+            Some("HTTP://TAURI.LOCALHOST")
+        );
+    }
+
+    /// 多个 Origin 是畸形请求，不回显；判定层 `check` 也会拒。
+    #[test]
+    fn cors_echo_refuses_duplicate_origins() {
+        assert_eq!(
+            policy().cors_origin(&["http://tauri.localhost", "http://tauri.localhost"]),
+            None
+        );
     }
 }

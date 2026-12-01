@@ -1,7 +1,9 @@
 //! xtask：P0 开发期门禁工具，零外部依赖。
 //!
 //! 当前实现：
-//! - `verify --stage P0`：G-1 依赖方向守卫 + AGENTS.md 存在性校验。
+//! - `verify --stage P0`：G-1 依赖方向守卫 + G-1b 前端依赖 + G-1c 工作台 DTO 漂移
+//!   + G-1d 手抄契约类型 + G-1e 桥接白名单 + G-1f 出口结论 + AGENTS.md 存在性校验。
+//! - `workbench-dto [--check]`：从契约生成工作台 TypeScript 类型，或只查漂移。
 //! - `migration-check`：校验全部迁移（D1 领域 + D2 队列）含必需表且不含破坏性 DDL。
 //! - `bench`：跑 P7 容量基线（`perf_probe::run`），输出 Markdown，可选写文件。
 //! - `--self-test`：违例注入测试，证明守卫确实能阻断违例（不是永远返回通过）。
@@ -19,10 +21,13 @@ mod archive_admit;
 mod archive_commit;
 mod archive_plan;
 mod archive_stage;
+mod bridge_guard;
 mod cross_check;
+mod exit_guard;
 mod impact_sample;
 mod reach;
 mod revalidate;
+mod workbench_dto;
 
 /// 依赖违规记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,6 +246,27 @@ fn verify_stage_p0(root: &Path) -> bool {
         for hit in &frontend_hits {
             println!("  - {hit}");
         }
+    }
+
+    // G-1c：工作台 DTO 必须与契约一致（6.2）。改契约不重新生成 → FAIL。
+    if !workbench_dto::check(root) {
+        ok = false;
+    }
+
+    // G-1d：工作台不得手抄契约类型名（6.2）。手抄的第二份类型不会随契约漂移。
+    if !workbench_dto::check_hand_written(root) {
+        ok = false;
+    }
+
+    // G-1e：原生桥接只允许白名单命令，两侧清单必须一致（6.6）。
+    // 壳是独立 workspace，`cargo test --workspace` 不编译它，这条是它唯一的门禁。
+    if !bridge_guard::check(root) {
+        ok = false;
+    }
+
+    // G-1f：出口结论不得超出证据（7.6）。结论词、依赖任务、证据解析、矩阵 Supported 行。
+    if !exit_guard::check(root) {
+        ok = false;
     }
 
     // 任务 1.4：AGENTS.md 必须存在且声明当前切片与禁止行为。
@@ -784,8 +810,14 @@ serde = "1"
         .any(|hit| hit.ends_with("vite"));
     let frontend_clean = frontend_dep_hits(fake_clean).is_empty();
 
-    if detected && v_clean.is_empty() && frontend_detected && frontend_clean {
-        println!("[self-test] PASS 违例被阻断且合规样例通过");
+    if detected
+        && v_clean.is_empty()
+        && frontend_detected
+        && frontend_clean
+        && bridge_guard::self_test()
+        && exit_guard::self_test()
+    {
+        println!("[self-test] PASS 违例被阻断且合规样例通过（含桥接与出口守卫的合规 + 各类漂移）");
         true
     } else {
         println!("[self-test] FAIL 守卫未能正确区分违例与合规样例");
@@ -1314,7 +1346,7 @@ fn reach_command(args: &[String]) -> ExitCode {
 
 fn print_help() {
     println!("usage: xtask <command> [options]");
-    println!("  verify --stage P0   G-1 依赖方向与 AGENTS.md 声明校验");
+    println!("  verify --stage P0   G-1 依赖方向、桥接白名单、出口结论与 AGENTS.md 声明校验");
     println!("  migration-check     全部迁移表覆盖与破坏性 DDL 检查");
     println!("  archive-plan CHANGE...  只读预览共享需求与串行顺序，不执行归档");
     println!(
@@ -1339,6 +1371,9 @@ fn print_help() {
     println!("  reach [--crate NAME] [--top N | --all]   模块可达性只读报表（孤岛/仅测试）");
     println!("  reach --write-baseline PATH              冻结当前读数作为基线");
     println!("  reach --check PATH                       与基线比对：新增不可达或退化则退 1");
+    println!(
+        "  workbench-dto [--check]                  从 verification/openapi.json 生成工作台 DTO（--check 只查漂移）"
+    );
     println!("  --self-test         违例注入自测");
 }
 
@@ -1736,6 +1771,7 @@ fn main() -> ExitCode {
         [cmd, rest @ ..] if cmd == "reach" => return reach_command(rest),
         [cmd, rest @ ..] if cmd == "impact" => impact(rest),
         [cmd, rest @ ..] if cmd == "revalidate" => revalidate(rest),
+        [cmd, rest @ ..] if cmd == "workbench-dto" => workbench_dto::run(&root, rest),
         [cmd, rest @ ..] if cmd == "archive-plan" => archive_plan::run(&root, rest),
         [cmd, rest @ ..] if cmd == "archive-admit" => archive_admit::run(&root, rest),
         [cmd, rest @ ..] if cmd == "archive-stage" => archive_stage::run(&root, rest),

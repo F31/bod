@@ -34,6 +34,7 @@ pub mod control_api;
 /// 一次协调运行的记录（P9 / v1.3.4 §16）。§16 的六项放行证据挂在这里。
 pub mod coordination_run;
 pub mod coverage_receipt;
+pub mod deliverable_detail;
 pub mod delivery_api;
 pub mod delivery_correction;
 pub mod delivery_coverage;

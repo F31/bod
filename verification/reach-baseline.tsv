@@ -28,6 +28,7 @@ continuation_card	orphan
 control_api	live
 coordination_run	live
 coverage_receipt	live
+deliverable_detail	live
 delivery_api	live
 delivery_correction	live
 delivery_coverage	live

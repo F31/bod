@@ -1,36 +1,40 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
-import {
-  closeOutcome,
-  describe,
-  parseCloseAction,
-  redact,
-} from "./connection.js";
+/**
+ * 工作台壳。
+ *
+ * 连接页降级成顶部状态条：ADR-0012 §5 要求 Vue 壳接入宿主后不双轨维护两套界面状态，
+ * 所以连接事实仍来自 `connection.ts` 的判读，只是不再占满一屏。
+ *
+ * 凭据只在这一层出现一次：`host_session` 的返回值直接进客户端闭包，不存 ref、
+ * 不进 DOM、不进错误文案。界面拿不到密钥，也就没有「顺手渲染出来」的机会。
+ */
+import { onMounted, ref, shallowRef } from "vue";
+
+import AssignmentScreen from "./screens/AssignmentScreen.vue";
+import DecisionScreen from "./screens/DecisionScreen.vue";
+import DeliverableScreen from "./screens/DeliverableScreen.vue";
+import { createClient, describeError } from "./api.js";
+import type { HostClient } from "./api.js";
+import { connectBridge } from "./bridge.js";
+import type { RawConnectionStatus } from "./bridge.js";
+import { closeOutcome, describe, parseCloseAction } from "./connection.js";
 import type { ConnectionState } from "./connection.js";
 
-/**
- * 连接页（P0 的壳）。ADR-0012 §5 要求原生 DOM 版在 Vue 壳接入后不再双轨维护，
- * 所以这里的判读逻辑仍全部来自 `connection.ts`——组件只负责把结论画出来。
- * 不在 Tauri 里时不假装连上了宿主：没有桥就说没有桥。
- */
+type Phase = "loading" | "no-bridge" | "failed" | "ready";
+type Tab = "assign" | "decisions" | "deliverables";
 
-/** Tauri 2 在窗口注入的内部调用通道；不在 Tauri 里时为 undefined。 */
-interface TauriInternals {
-  invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
-}
+const phase = ref<Phase>("loading");
+const tab = ref<Tab>("assign");
+const summary = ref("正在读取连接状态…");
+const closeReason = ref("—");
+const problem = ref("");
+const client = shallowRef<HostClient | null>(null);
 
-interface RawConnectionStatus {
-  address: string;
-  pid: number;
-  instance_id: string;
-  spawned_by_desktop: boolean;
-  close_action: string;
-}
-
-function tauri(): TauriInternals | undefined {
-  return (window as unknown as { __TAURI_INTERNALS__?: TauriInternals })
-    .__TAURI_INTERNALS__;
-}
+const tabs: { id: Tab; label: string }[] = [
+  { id: "assign", label: "交办" },
+  { id: "decisions", label: "待我决定" },
+  { id: "deliverables", label: "交付物" },
+];
 
 function toState(raw: RawConnectionStatus): ConnectionState {
   return {
@@ -42,38 +46,67 @@ function toState(raw: RawConnectionStatus): ConnectionState {
   };
 }
 
-const state = ref("正在读取连接状态…");
-const action = ref("—");
-
 onMounted(async () => {
-  const bridge = tauri();
+  // 桥接只经 `bridge.ts`：那条路上只有两条只读命令，业务写不从这里走。
+  const bridge = connectBridge();
   if (!bridge) {
-    state.value = "未在桌面壳中运行：没有可用的本地控制面通道";
-    action.value = "headless 预览不建立连接，也不读取任何凭据";
+    phase.value = "no-bridge";
+    summary.value = "未在桌面壳中运行：没有可用的本地控制面通道";
+    closeReason.value = "headless 预览不建立连接，也不读取任何凭据";
     return;
   }
 
   try {
-    const raw = await bridge.invoke<RawConnectionStatus>("connection_status");
+    const raw = await bridge.status();
     const current = toState(raw);
-    state.value = describe(current);
-    action.value = closeOutcome(current).reason;
+    summary.value = describe(current);
+    closeReason.value = closeOutcome(current).reason;
+
+    // 地址与密钥分两条命令取：`connection_status` 是给人看的，
+    // `host_session` 只服务于 HTTP 调用。合成一条会让「展示」与「凭据」再也分不开。
+    const session = await bridge.session();
+    client.value = createClient({
+      address: session.address,
+      sessionKey: session.session_key,
+    });
+    phase.value = "ready";
   } catch (error) {
-    // 错误文本可能混入凭据，展示前统一脱敏。
-    state.value = "连接失败";
-    action.value = redact(error instanceof Error ? error.message : String(error));
+    phase.value = "failed";
+    problem.value = describeError(error);
   }
 });
 </script>
 
 <template>
   <main class="page">
-    <h1>bod 桌面宿主连接</h1>
-    <section class="card">
-      <p class="label">连接</p>
-      <p id="state" class="mono">{{ state }}</p>
-      <p class="label">关闭窗口时</p>
-      <p id="action">{{ action }}</p>
-    </section>
+    <header class="head">
+      <h1>bod 工作台</h1>
+      <p class="label">宿主</p>
+      <p id="state" class="mono">{{ summary }}</p>
+      <p id="action">{{ closeReason }}</p>
+      <p v-if="problem" class="error" role="alert">{{ problem }}</p>
+    </header>
+
+    <nav class="tabs" aria-label="一级入口">
+      <button
+        v-for="item in tabs"
+        :key="item.id"
+        type="button"
+        :class="{ active: tab === item.id }"
+        @click="tab = item.id"
+      >
+        {{ item.label }}
+      </button>
+    </nav>
+
+    <template v-if="phase === 'ready'">
+      <AssignmentScreen v-if="tab === 'assign' && client" :client="client" />
+      <DecisionScreen v-else-if="tab === 'decisions' && client" :client="client" />
+      <DeliverableScreen v-else-if="tab === 'deliverables' && client" :client="client" />
+    </template>
+    <p v-else-if="phase === 'loading'" class="card inactive">正在连接宿主…</p>
+    <p v-else class="card inactive">
+      没有可用的宿主连接，因此不显示任何业务界面：本页不会在离线时假装数据是最新的。
+    </p>
   </main>
 </template>

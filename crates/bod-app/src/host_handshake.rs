@@ -445,11 +445,34 @@ impl HostServer {
                 RequestOutcome::RejectedHost,
                 started.elapsed(),
             );
+            // 拒绝路径一律不回 CORS 头：回显等于告诉浏览器「这个来源可以读」，
+            // 而这里恰恰判定它不干净（典型是 DNS rebinding 带来的外部 Host）。
             respond_dto(
                 &mut stream,
                 403,
                 &ErrorResponse::with_reason(rejection.code(), rejection.explain()),
+                None,
             )?;
+            return Ok(!self.stopping.load(Ordering::SeqCst));
+        }
+
+        // 通过 Host/Origin 校验才谈得上回显。`cors_origin` 只认恰好一个白名单来源，
+        // 没有 Origin 的客户端（CLI、Tauri 的 Rust 侧）得到 `None`。
+        // 取成 owned：`request` 随后要 move 进路由，借用会跨不过那道边界。
+        let cors = self.policy.cors_origin(&origins).map(str::to_string);
+
+        // 浏览器预检：必须在路由之前短路。走到路由表只会得到 404（没有 OPTIONS 条目），
+        // 浏览器据此判定预检失败，页面永远发不出真正的请求。这里也不触发任何写。
+        if method == "OPTIONS" {
+            log_request(
+                &correlation_id,
+                &method,
+                &path,
+                204,
+                RequestOutcome::Allowed,
+                started.elapsed(),
+            );
+            respond_preflight(&mut stream, cors.as_deref())?;
             return Ok(!self.stopping.load(Ordering::SeqCst));
         }
 
@@ -471,7 +494,12 @@ impl HostServer {
                 RequestOutcome::ReadOnly,
                 started.elapsed(),
             );
-            respond_dto(&mut stream, 403, &ErrorResponse::code(PRODUCT_WRITE_DENIED))?;
+            respond_dto(
+                &mut stream,
+                403,
+                &ErrorResponse::code(PRODUCT_WRITE_DENIED),
+                cors.as_deref(),
+            )?;
             return Ok(!self.stopping.load(Ordering::SeqCst));
         }
 
@@ -495,7 +523,7 @@ impl HostServer {
                     outcome_for_json_status(status),
                     started.elapsed(),
                 );
-                respond(&mut stream, status, &value.to_string())?;
+                respond(&mut stream, status, &value.to_string(), cors.as_deref())?;
             }
             Outcome::Reply(Reply::Upgrade { handle }) => {
                 log_request(
@@ -525,6 +553,7 @@ impl HostServer {
                         Some(reason) => ErrorResponse::with_reason(err.code, reason),
                         None => ErrorResponse::code(err.code),
                     },
+                    cors.as_deref(),
                 )?;
             }
             Outcome::Unauthorized(code) => {
@@ -536,7 +565,12 @@ impl HostServer {
                     RequestOutcome::DeniedAuth,
                     started.elapsed(),
                 );
-                respond_dto(&mut stream, 401, &ErrorResponse::code(code))?;
+                respond_dto(
+                    &mut stream,
+                    401,
+                    &ErrorResponse::code(code),
+                    cors.as_deref(),
+                )?;
             }
             // 方法不对与路径不存在对外同答 404：既有客户端按 404 处理，
             // 本次不引入 405，以免改变可观测行为（理由见 spec-note）。
@@ -549,7 +583,12 @@ impl HostServer {
                     RequestOutcome::NotFound,
                     started.elapsed(),
                 );
-                respond_dto(&mut stream, 404, &ErrorResponse::code("BOD_NOT_FOUND"))?;
+                respond_dto(
+                    &mut stream,
+                    404,
+                    &ErrorResponse::code("BOD_NOT_FOUND"),
+                    cors.as_deref(),
+                )?;
             }
         }
         Ok(!self.stopping.load(Ordering::SeqCst))
@@ -874,10 +913,14 @@ fn stream_events(
         token_eq,
     );
     if !auth.is_authorized() {
+        // 事件流在独立线程里跑，拿不到本连接的 CORS 回显；而浏览器侧的 EventSource
+        // 恰好需要这个头。屏幕 3.1 不用事件流，所以这里先如实传 `None`——
+        // 等 6.4/6.6 真要订阅时把 `cors` 一并带进线程，而不是假装已经支持。
         respond_dto(
             &mut stream,
             401,
             &ErrorResponse::with_reason("BOD_STREAM_DENIED", auth.explain()),
+            None,
         )?;
         return Ok(());
     }
@@ -1041,14 +1084,51 @@ fn respond_dto<T: serde::Serialize>(
     stream: &mut TcpStream,
     status: u16,
     body: &T,
+    cors: Option<&str>,
 ) -> Result<(), HostError> {
     match serde_json::to_string(body) {
-        Ok(text) => respond(stream, status, &text),
-        Err(_) => respond(stream, 500, r#"{"error":"BOD_ENCODE_FAILED"}"#),
+        Ok(text) => respond(stream, status, &text, cors),
+        Err(_) => respond(stream, 500, r#"{"error":"BOD_ENCODE_FAILED"}"#, cors),
     }
 }
 
-fn respond(stream: &mut TcpStream, status: u16, body: &str) -> Result<(), HostError> {
+/// CORS 响应头。只有通过白名单校验的来源才拿得到，且只回显它自己。
+///
+/// `Vary: Origin` 与回显同生同灭：没有 Origin 的响应没有按来源分叉，不该声称分叉了。
+fn cors_headers(cors: Option<&str>) -> String {
+    match cors {
+        Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    }
+}
+
+/// 预检响应：不读业务、不写业务，只回答「这个方法与这些头能不能用」。
+///
+/// 允许头里必须有 `Authorization`：产品接口一律 `Auth::Bearer`，页面调它就要带会话密钥。
+/// 不带 `Access-Control-Allow-Credentials`：主体由宿主装配决定，不靠 cookie，
+/// 打开凭据反而会把 `SameSite` 与跨源读权限绑在一起，平白多一层可变项。
+fn respond_preflight(stream: &mut TcpStream, cors: Option<&str>) -> Result<(), HostError> {
+    let response = format!(
+        "HTTP/1.1 204 No Content\r\n{}\
+Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
+Access-Control-Max-Age: 600\r\n\
+Content-Length: 0\r\nConnection: close\r\n\r\n",
+        cors_headers(cors)
+    );
+    stream
+        .write_all(response.as_bytes())
+        .map_err(|err| HostError::Io(err.to_string()))?;
+    let _ = stream.flush();
+    Ok(())
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+    cors: Option<&str>,
+) -> Result<(), HostError> {
     let reason = match status {
         200 => "OK",
         401 => "Unauthorized",
@@ -1061,7 +1141,8 @@ fn respond(stream: &mut TcpStream, status: u16, body: &str) -> Result<(), HostEr
         _ => "Error",
     };
     let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        cors_headers(cors),
         body.len()
     );
     stream
@@ -1586,6 +1667,135 @@ mod tests {
         assert!(
             response.contains("BOD_API_DENIED"),
             "合法 Host、无 Origin 应过校验再走装配：{response}"
+        );
+
+        request_shutdown(&address, &attached.session_key, Duration::from_secs(2)).unwrap();
+    }
+
+    /// 读完整响应文本（含响应头）。`roundtrip` 只回 body，断言 CORS 头需要这一份。
+    fn full_response(address: &str, request: &str) -> String {
+        use std::io::{Read, Write};
+        let socket: std::net::SocketAddr = address.parse().expect("地址合法");
+        let mut stream = std::net::TcpStream::connect_timeout(&socket, Duration::from_secs(2))
+            .expect("应能连上测试宿主");
+        stream.write_all(request.as_bytes()).expect("请求应写得出");
+        let mut text = String::new();
+        stream.read_to_string(&mut text).expect("应读得到响应");
+        text
+    }
+
+    /// 6.3：WebView 的预检必须在不进路由的情况下答完，且只对本应用来源回显。
+    #[test]
+    fn preflight_is_answered_before_routing() {
+        let (_path, address, attached) = start_host("cors-preflight");
+        let response = full_response(
+            &address,
+            &format!(
+                "OPTIONS /api/v1/does-not-exist HTTP/1.1\r\nHost: {address}\r\n\
+                 Origin: http://tauri.localhost\r\n\
+                 Access-Control-Request-Method: POST\r\n\
+                 Access-Control-Request-Headers: content-type\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 204"),
+            "预检应是 204 而不是路由的 404：{response}"
+        );
+        assert!(
+            response.contains("Access-Control-Allow-Origin: http://tauri.localhost"),
+            "应精确回显请求的来源：{response}"
+        );
+        assert!(
+            response.contains("Vary: Origin"),
+            "按来源分叉的响应必须声明 Vary：{response}"
+        );
+        assert!(
+            response.contains("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS"),
+            "允许的方法要写全，否则写请求过不了预检：{response}"
+        );
+        assert!(
+            response.contains("Access-Control-Allow-Headers: Content-Type, Authorization"),
+            "JSON 写请求带 Content-Type、产品接口要 Bearer，预检要放行这两个头：{response}"
+        );
+        assert!(
+            !response.contains("Access-Control-Allow-Credentials"),
+            "主体由宿主装配决定，不靠 cookie，不得打开凭据：{response}"
+        );
+        assert!(
+            !response.contains("Access-Control-Allow-Origin: *"),
+            "通配回显等于对任何网页开放本机控制面：{response}"
+        );
+
+        // 预检不得顺手停服：能接着做健康检查就说明控制面还活着。
+        let (status, _) = roundtrip(
+            &address,
+            Duration::from_secs(2),
+            &format!("GET /_bod/health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+
+        request_shutdown(&address, &attached.session_key, Duration::from_secs(2)).unwrap();
+    }
+
+    /// 非白名单来源连预检都过不去，且响应里没有任何 CORS 头可读。
+    #[test]
+    fn preflight_from_an_unlisted_origin_is_rejected_without_cors() {
+        let (_path, address, attached) = start_host("cors-foreign");
+        let response = full_response(
+            &address,
+            &format!(
+                "OPTIONS /api/v1/workbench/assignments HTTP/1.1\r\nHost: {address}\r\n\
+                 Origin: https://evil.example\r\n\
+                 Access-Control-Request-Method: POST\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "外部来源的预检必须拒：{response}"
+        );
+        assert!(
+            response.contains("BOD_ORIGIN_NOT_ALLOWED"),
+            "拒绝原因要稳定可判：{response}"
+        );
+        assert!(
+            !response.contains("Access-Control-Allow-Origin"),
+            "拒都拒了，不能给回显：{response}"
+        );
+
+        request_shutdown(&address, &attached.session_key, Duration::from_secs(2)).unwrap();
+    }
+
+    /// 普通响应：白名单来源拿到回显，无 Origin 的 CLI 请求一个头都不多。
+    #[test]
+    fn product_response_echoes_only_the_listed_origin() {
+        let (_path, address, attached) = start_host("cors-echo");
+
+        let with_origin = full_response(
+            &address,
+            &format!(
+                "GET /_bod/health HTTP/1.1\r\nHost: {address}\r\n\
+                 Origin: http://tauri.localhost\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(with_origin.starts_with("HTTP/1.1 200"), "{with_origin}");
+        assert!(
+            with_origin.contains("Access-Control-Allow-Origin: http://tauri.localhost"),
+            "白名单来源应能读到响应：{with_origin}"
+        );
+        assert!(with_origin.contains("Vary: Origin"), "{with_origin}");
+
+        let without_origin = full_response(
+            &address,
+            &format!("GET /_bod/health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(
+            without_origin.starts_with("HTTP/1.1 200"),
+            "{without_origin}"
+        );
+        assert!(
+            !without_origin.contains("Access-Control-Allow-Origin"),
+            "CLI 不需要 CORS，加了会让「谁被允许跨源读」难以从响应看出来：{without_origin}"
         );
 
         request_shutdown(&address, &attached.session_key, Duration::from_secs(2)).unwrap();

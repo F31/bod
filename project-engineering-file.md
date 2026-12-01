@@ -26,7 +26,7 @@ P11 可恢复交付 **已归档（2026-11-25，10 / 10 全勾）**——1.x 接�
 **切片 1「零代理工作台」在进行中**（2026-11-30，27 / 42 勾）：宿主单实例、成员与发布操作人、
 交付写路由、列表读入口四段已完成；CLI 侧五条写命令与成员/操作人命令已改宿主客户端（5.3 全勾、
 5.1 仍在进行）；桌面 Vue 工作台与出口验收未起步。已提交 `d3b79e8` / `5516942` 并推送 `origin/main`。
-最后更新：2026-11-30。
+最后更新：2026-12-01。
 
 ## 2. 技术栈与版本（只记已核实项）
 
@@ -1633,3 +1633,853 @@ Vite 接管入口与资源后，留着「tsc 编 main.ts + 复制 html」就是�
   `accept_deploy_correction` 与 P10 受理一样缺成员闸门。补任一处都是行为变更。
 - 回访触发条件：6.2 做完（那时可顺带看 6.3 的屏幕是否已经可以直接落）或用户要提交时回来。
 
+### 2026-12-01 第三十二件：6.2 从契约生成工作台 DTO，并把「手抄」做成两条守卫
+
+**一、先核一件事：卡上说的「CR-004 的遗留物」并不准确。** 上一张卡写
+「`apps/workbench/src/connection.ts` 里手写的 `interface`（CR-004 的遗留物，正是 6.2 要消灭的对象）」。
+读过之后：`connection.ts` 里的 `ConnectionState` / `CloseOutcome` 是**界面状态**（驼峰、`stop`/`reason`
+这类展示用字段），不是契约 DTO 的手抄。真正手写形状的是 `App.vue` 的 `RawConnectionStatus`
+（`instance_id` / `spawned_by_desktop` / `close_action`），而它对应的是 Tauri 命令 `connection_status`，
+**根本不在 OpenAPI 契约里**（`apps/desktop/shell/src/main.rs:88`，`serde::Serialize` 的私有结构）。
+所以 6.2 能消灭的是「HTTP 契约字段的手抄」，桥接形状要么另立契约、要么归桥接白名单——
+后者是 6.6 的范围，不在这一刀里硬塞。
+
+**二、生成器放 xtask，不引 npm 生成器。** 上张卡自己记的坑：本机 npm 元数据曾慢到 22 秒/次，
+不必为「标准做法」再拉 `openapi-typescript` 一整条链。xtask 已有 `serde_json`，
+`xtask/src/workbench_dto.rs` 六百余行（含 7 条单测）就够：读 `verification/openapi.json`，
+写 `apps/workbench/src/generated/api.ts`（**601 行 / 70 个组件 = 58 对象 + 12 枚举**）。
+npm 侧只留入口（ADR-0012「生成 DTO 的入口写进构建脚本」）：`npm run gen:api` / `npm run api:drift`。
+
+**三、生成器不猜，宁可报错。** 已覆盖 `$ref`、`enum`、`anyOf`/`oneOf`（`[T, {"type":"null"}]` →
+`T | null`）、`type: ["x","null"]`、`array`+`items`、四种标量、内联对象；
+**没覆盖的一律 `Err`**：`additionalProperties` 映射表、多类型联合、内联空对象、空枚举、
+指向不存在组件的 `$ref`。理由不是洁癖——回落 `any` 等于把「字段名写错也能编译」放回来，
+那正是 6.2 要消灭的东西。字段名保持 `snake_case`、不生成 `description`、
+组件与字段都排序、LF + 末尾单换行，否则两次运行顺序不同就让漂移检查变成噪音。
+
+**四、两条守卫，不是一次 grep。** `xtask verify --stage P0` 新增：
+`[G-1c]` 生成物与「按当前契约重新生成」逐字相等，不一致时打印**第一处不同行**（左磁盘、右契约）；
+`[G-1d]` `apps/workbench/src` 下除 `generated/` 外不得声明与契约组件同名的 `interface`/`type`。
+`[G-1d]` 只查类型名是有意的：字段级复制在 TS 里不可靠区分（`{ pid, address }` 既可能是桥接形状
+也可能是契约子集），字段级防线是反向验证本身，写成「按字段名黑名单扫源码」只会制造误报然后被关掉。
+
+**五、三次反证（都实跑，复原后转绿）。**
+① 改契约：`DeliveryTrackingView.tracking_id` → `tracking_ref`（连 `required` 一起改）不重生成 →
+`workbench-dto --check` 与 `verify` 均 rc=1，报文精确到
+`第 258 行，磁盘上 tracking_id: string; 契约生成 tracking_ref: string;`；
+② 手抄：往 `src/` 放 `export interface DeliveryStatus {}` → `[G-1d] FAIL …:2 手写了契约类型 DeliveryStatus`，rc=1；
+③ 编译：一次性探针 `src/__reverse_probe.ts` 写 `return view.tracking_id`——契约改名前 `vue-tsc` 通过，
+按改过的契约重新生成后报 `TS2339: Property 'tracking_id' does not exist on type 'DeliveryTrackingView'`。
+探针与改动均已删除，契约 `git checkout` 复原。
+
+**六、生成物再独立交叉核对一遍。** 不信「生成器自己说对」，用 Python 独立读契约与生成物比
+字段集合、可选性、枚举取值：58 个接口 + 12 个枚举，**问题 0**（多/少字段、可选性反转、枚举差集全查）。
+
+**七、边界，写在明面上，免得下一个人误读成「已完全消灭手抄」。**
+① 页面此刻**还没有任何 HTTP 调用**（6.3 才落第一屏），所以「页面禁止手抄」当前是空真 +
+`[G-1d]` 守着；TS 级「编译失败」这次靠一次性探针证明，真正使用点的证明要等 6.3；
+② `App.vue` 的 `RawConnectionStatus` 仍是手写桥接形状，`[G-1d]` 按契约组件名匹配所以不误报它，
+归 6.6；
+③ 契约 `description` 变化**不会**触发 `[G-1c]`（生成物只含结构），字段名/必填/类型/枚举值变化才会；
+④ 整数统一 `number`，超 2^53 的 `uint64` 会丢精度，生成物头部已写明。
+
+**八、读数**（全部实跑）：`cargo xtask workbench-dto` 70 组件 · `--check` rc=0 ·
+`verify --stage P0` G-1/G-1b/G-1c/G-1d/AGENTS/G-50 全 PASS · fmt 0 · clippy 0 ·
+`cargo test -p xtask` **75** · migration 56 脚本/112 表 · reach 五项 0（结论「基线与代码一致」）·
+workspace ⟨WS⟩ · npm `typecheck` / `test` 8/8 / `build` 全 0。
+
+📦 下次工程卡
+- 本次已交付：6.2（**勾选**）——契约 → TS 的生成器、`[G-1c]` 漂移、`[G-1d]` 手抄，三条反证。
+- 下次回来做什么：**6.3 屏幕 3.1 交办**（导入已有制品、草稿未提交、回执含宿主引用与修订）。
+  它是第一个真正消费 `generated/api.ts` 的页面，也是把「禁止手抄」从空真变成有使用点的时刻。
+- 需带来的材料：本档案 + `tasks.md` 6.3 + `openspec/changes/s1-zero-agent-workbench/specs/workbench-client/spec.md`
+  + `verification/openapi.json` 里 `WorkbenchAssignmentRequest` / `WorkbenchAssignmentResponse`
+  （已生成好，别手抄）+ 宿主侧 `POST /api/v1/workbench/assignments` 的幂等键与 outbox 语义。
+- 两个已知坑：① 6.2 的生成器只认 `additionalProperties: false`；一旦契约里出现映射表，
+  `workbench-dto` 会直接报错——那时要补生成规则，不要图省事改成 `Record<string, any>`；
+  ② `[G-1d]` 只认 `interface`/`type` 声明行，写在 `.vue` 的 `<script setup>` 里也认，
+  但**不认** `as X` 断言出来的匿名形状——别把守卫当成静态类型检查。
+- 仍待用户定夺（两处，别自行改判）：`reconcile_send_intent` 存储层缺 `StageRequirement::Release`；
+  `accept_deploy_correction` 与 P10 受理一样缺成员闸门。补任一处都是行为变更。
+- 回访触发条件：6.3 做完（那时可以核「页面真实调用点 + 字段改名 → 编译失败」能不能直接演示），
+  或用户要提交时回来。
+
+### 2026-12-01 第三十三件：6.3 屏幕 3.1 —— 先把「WebView 直连」的前提补上，再谈界面
+
+**一、卡上写「屏幕 3.1 交办」，实际第一件事是 CORS。** ADR-0012 与 workbench-client
+都要求「屏幕只调用宿主 HTTP API」，但 `host_guard` 的模块文档原本写着
+**「不发 CORS 头……当前工作台不经 WebView fetch 直连控制面，没有这个需求」**。
+6.3 正是把那个「没有需求」变成「有需求」的那一步：WebView 跨源读响应必须拿到
+`Access-Control-Allow-Origin`，否则请求发出去了、响应读不到，页面会表现为「永远失败」。
+所以改的是**被推翻的前提**，不是绕过它——这点写进 `host_guard` 文档与 `AGENTS.md` 第 34 条，
+免得下一个人只看到「加了 CORS」就以为安全边界松了。
+范围写死：只在**恰好一个** Origin 且规范化后命中白名单时**精确回显请求原值**
+（浏览器按字节比较来源，回显白名单里的小写写法反而会不匹配）；带 `Vary: Origin`；
+**不发 `*`**、**不发 `Access-Control-Allow-Credentials`**；预检允许
+`Content-Type, Authorization`（产品接口一律 `Bearer`）。非白名单来源连预检都是 403 且无头。
+
+**二、预检必须在路由之前短路。** `handle` 里过完 Host/Origin 校验立刻处理 `OPTIONS`，
+不进路由、不触发任何写。否则会走到路由表拿 404，浏览器据此判定预检失败——
+而 404 这个结论会让人误以为是「端点写错了」，真实原因在传输层，排错会绕一大圈。
+
+**三、地址与密钥分两条命令。** `connection_status` 继续只回可公开事实（地址/pid/实例/归属/
+关窗动作），新增 `host_session` 只回地址与会话密钥。合成一条的代价不是多一个字段，
+而是「展示」与「凭据」再也分不开——分不开之后第一个事故就是把密钥渲染到界面上。
+前端把 `session_key` 直接闭进 `createClient` 的闭包：不存 `ref`、不进 DOM、不进错误文案。
+
+**四、屏幕 3.1 是三段链，不是一张大表单。** 导入 → 草稿 → 提交：草稿挂在跟踪项上
+（没有 `tracking_id` 就没有草稿），提交挂在已保存的草稿上（没有修订号就没有可审的版本）。
+界面用禁用状态表达这条链，而不是让人点了再被 422 拒。判断全在 `screen31.ts`
+（类型闸门、请求体装配、回执文案），组件只做状态与画法，`node --test` 能直接覆盖。
+闸门名单与 `workbench_ia::assignment_write_open` 同源；未开放的五类**留在列表里并写明原因**，
+隐藏会让人以为是缺功能，写清楚才会得到「等切片」的正确预期。
+`App.vue` 从连接页改成工作台壳（连接页降为顶部状态条），ADR-0012 §5 的「不双轨」在这一次兑现。
+
+**五、两条判据都补成 HTTP 级用例，而不是靠界面文案。**
+① `http_draft_save_leaves_outbox_and_intents_empty`：保存草稿后 `delivery_drafts` 恰好 +1，
+`delivery_send_intents` 与 `outbox_deliveries` 仍为 0。只断言 outbox 不够——草稿若顺手登记了
+意图，outbox 为 0 也可能只是还没派发，所以两张表一起断言。
+② `http_draft_send_replays_on_the_same_idempotency_key`：同键第二次提交 `replayed=true`、
+`send_intent_id` 与首次相同，两张表都不增行；另补
+`http_assignment_replays_on_the_same_idempotency_key` 覆盖导入侧（`created=false`、
+引用与版本不变、跟踪项行数不变）。
+
+**六、三条反证（都实跑，复原后转绿）。**
+① 把 `if method == "OPTIONS"` 改成 `if false && …` → `preflight_is_answered_before_routing` 红，
+报文 `{"error":"BOD_NOT_FOUND"}`——正好是「预检落进路由」的实际后果；
+② 把 `cors_headers` 的 `None` 分支改成发 `Access-Control-Allow-Origin: *` →
+`product_response_echoes_only_the_listed_origin` 红（无 Origin 的 CLI 请求也拿到了头）；
+③ **真实使用点**（补上一张卡第三十二件的边界①：6.2 时页面还没有 HTTP 调用，
+「字段改名 → 编译失败」只能靠一次性探针证明）：把 `DraftResponse.revision` 改成 `revision_no`
+（连 `required`）→ 不重生成时 `[G-1c]` rc=1、报文精确到第 375 行；重生成后 `vue-tsc` 在
+**四处真实使用点**报错（`screen31.ts:284`、`screen31.ts:303` 的 `TS2339`，
+`screen31.test.ts:42` 的 `TS2353`，`AssignmentScreen.vue:324`）。复原方向也验了：
+契约回原、生成物留新 → `--check` rc=1，重生成后 `typecheck` 回到 rc=0。
+
+**七、前端也补了 16 条纯逻辑用例，但不冒充 DOM 证据。** `api.ts` 6 条（scheme 归一、
+幂等键唯一、Bearer 只进请求头不进 URL、GET 不声明 JSON、非 JSON 不冒充业务码、错误脱敏）、
+`screen31.ts` 10 条（闸门名单、未开放类型在装配层被拒、目标行定位到第几行、来源必填、
+无幂等键拒绝装配、Git 三项必填、收件人「缺省 vs 空数组」、提交回传两个修订、回执文案）。
+页面 DOM 仍未断言，归 6.7。
+
+**八、边界（未消灭，不写成已解决）。**
+① 事件流 401 分支仍不带 CORS 头：`stream_events` 在独立线程里拿不到本连接的回显，
+屏幕 3.1 不用事件流，留给 6.4/6.6 把 `cors` 带进线程；
+② `tauri.conf.json` 的 `csp` 仍是 `null`，WebView 内任何注入脚本都能拿到密钥——
+桥接白名单与 CSP 一起归 6.6；
+③ 前端证据是纯逻辑用例 + 构建读数，不是页面渲染证据（6.7 补组件/DOM 用例）。
+
+**九、读数。** `cargo test --workspace` **2252 passed / 0 failed（66 套件）** ·
+`cargo test -p bod-app --lib` **1705 passed / 0 failed / 2 ignored**（新增 10 条）·
+`cargo test -p xtask` 75 · migration 56 脚本/112 表 · reach 五项 0 ·
+`verify --stage P0` G-1/G-1b/G-1c/G-1d/AGENTS/G-50 全 PASS · `--self-test` PASS ·
+`bod verify-index` **G-50 PASS** · openspec 26 · fmt 0 · clippy 0 ·
+`apps/desktop/shell` 独立 workspace `cargo check --offline` **rc=0** ·
+npm `typecheck` rc=0 / `test` **24/24** / `build` rc=0（86.33 kB / gzip 33.88）。
+
+📦 下次工程卡
+- 本次已交付：6.3（**勾选**）——CORS 与预检、`host_session`、屏幕 3.1 三段链、两条判据 + 两条反证。
+- 下次回来做什么：**6.4 屏幕 3.2 待决**（列表行含项目/目标/阻塞/责任人；提交前展示决定与影响；
+  冲突后刷新）。端点已 served：`GET /api/v1/workbench/decisions`、
+  `POST /api/v1/workbench/decisions/{id}`；`DecisionItem` 给 `expected_revision`、
+  `available_actions`、`subject`、`summary`、`blocking_actor`，`WorkbenchDecisionRequest`
+  要 `action` + `expected_revision` + `idempotency_key`，响应带 `replayed` / `dispatched`。
+- 需带来的材料：本档案 + `tasks.md` 6.4 + workbench-client spec「决定提交携带预期修订与幂等键」
+  （修订冲突 / 撤权后提交 / 幂等重放三个场景）+ 4.2/4.3 的既有 HTTP 夹具（6.4 要求和它们同一份）。
+- 三个已知坑：① `available_actions` **只列已 served 的入口**，界面不得自己补动作；
+  ② 修订冲突是 409，界面要刷新列表重取 `expected_revision`，**不许**拿旧修订重试同一条；
+  ③ 事件流尚未带 CORS，别在 6.4 用 `EventSource` 做实时刷新，先手动/轮询。
+- 仍待用户定夺（两处，别自行改判）：`reconcile_send_intent` 存储层缺 `StageRequirement::Release`；
+  `accept_deploy_correction` 与 P10 受理一样缺成员闸门。补任一处都是行为变更。
+- 回访触发条件：6.4 做完，或用户要提交时回来（工作区当前未提交，6.2 与 6.3 的改动都在里面）。
+
+### 2026-12-01 第三十四件：6.4 屏幕 3.2 —— 先把「这个入口不派发那些动作」说清，再谈提交
+
+**一、卡上写「屏幕 3.2 待决」，第一件事实却是宿主只派发一个动作码。**
+`POST /api/v1/workbench/decisions/{id}` 的 `match` 只有 `observe` 一支；`draft` / `send` /
+`link-source` 虽然**各有自己的已实现路由**，从决策入口提交一律 422
+`DECISION_ACTION_UNSUPPORTED`。而 `DecisionItem.available_actions` 由投影按
+「这个码在 HTTP 面上有 served 入口」生成——它回答的是「宿主有没有这个能力」，
+不是「本入口能不能派发」。两者混为一谈，界面就会渲染出一个点了必然失败的按钮。
+处理方式：四个码全部展示（藏起来会让人以为宿主没这个能力），只让 `observe` 可提交，
+其余在选项旁写明去交办页做、并注明硬提交会得到哪个码。**没有**为了「按钮可点」在决策
+入口里加一支绕过既有写入口的分支——那正是 ADR-0011「宿主唯一写者」禁止的形状。
+这条落成 `AGENTS.md` 第 35 条，免得下一个人只看到「待决提交」就去补 dispatch 分支。
+
+**二、判据用「两边共用一个文件」来钉，而不是各写一份常量。**
+`apps/workbench/testdata/screen32-observe.json` 是屏幕**真实装配出来**的请求体：
+`coverage:trk-a:t-a`、`expected_revision = "1"`、`customer-a/prod`——正是 4.2/4.3 那个
+`store_with_two_projects` 夹具的值。前端 `screen32.test.ts` 断言装配结果与这份文件深相等；
+宿主侧 `workbench_decision_accepts_the_workbench_request_body` 用 `include_str!` 把同一份
+文件喂给 `submit_workbench_decision`，断言 200、`dispatched=true`、观察行 +1，且**备注与
+观察时刻原样落库**（`复验：现场版本 3.5.2，界面已修复|2026-12-01T10:00:00Z`）。
+好处是字段改名不会「各测各的绿」——反证①就是只改文件里的一个字段名，两边同时红。
+
+**三、「影响」必须写在按钮旁边，而不是提交后的提示里。**
+`observe` 不推进跟踪项版本（`decision_revision` 的注释写明这一点），所以提交成功后
+这条待决**可能仍以新摘要留在列表**。不先讲清楚，用户会把「还在」读成「没成功」，
+于是重复提交——而重复提交靠幂等键兜住，代价是两次困惑。影响文案因此固定三句：
+用哪个写入口、重算哪个目标、版本不变所以可能仍在列表。
+
+**四、冲突不当成失败。** 409 `DECISION_REVISION_CONFLICT` 单独一条分支：清键、清回执、
+刷新列表、提示按新摘要重新决定。拿旧修订硬重试是错的——冲突的含义是「这条在你打开之后
+被改过」，不是「网络抖了」。撤权（404）仍走普通错误路径，因为它不是「重来一次就好」的事。
+
+**五、一条自我更正。** 初稿把「`expected_revision` 为空串」的守卫写成安全闸门，注释说
+「空串送到宿主会让冲突检查形同虚设」。核对后不成立：`decision_revision` 确实退回
+`expected_revision`，但这类条目（澄清问题、对账案件）的 `available_actions` 本来就为空，
+动作闸门先以 422 `DECISION_ACTION_NOT_ALLOWED` 拒绝。所以它是一道**体验闸门**
+（提前说清，别让人填完一屏再吃 422），不是安全闸门。注释与用例名都已按事实改写。
+
+**六、反证三条（都实跑，复原后转绿）。**
+① 把 `screen32-observe.json` 里的 `expected_revision` 改成 `expectedRevision` →
+前端 `# fail 1`（「与本屏装配结果不一致」）；宿主侧同一轮红，报文
+`RouteError { status: 422, code: "BOD_INVALID_ARGUMENT" }`（`deny_unknown_fields`
+在解请求体时就拒了）。一条反证同时证明「共用文件」不是摆设；
+② 把 `ACTION_OPTIONS` 里 `draft` 的 `here` 改成 `true` → `not ok 29` 与 `not ok 39` 同时红；
+③ 空修订守卫（见五）——结论是它只影响文案，所以没写成「拦住了一次写入」。
+
+**七、边界（未消灭）。**
+① 列表上限 `LIST_BOUND = 200`，`DecisionList.total` 是**截断后**条数，界面无法区分
+「刚好 200」与「被截断」；要说清得改契约（加 `truncated` 或总数），不在 6.4 里偷偷改；
+② 409 的刷新路径只有组件逻辑，没有 DOM/组件级断言（未装 `@vue/test-utils`），归 6.7；
+③ 事件流仍不带 CORS（第三十三件边界①未变），所以这一屏是手动刷新，没有用 `EventSource`。
+
+**八、读数。** `cargo test --workspace` **2253 passed / 0 failed（66 套件）** ·
+`cargo test -p bod-app --lib` 新增 1 条（共用夹具） · migration 56 脚本/112 表 ·
+reach 五项 0（基线一致） · `verify --stage P0` G-1/G-1b/G-1c/G-1d/AGENTS/G-50 全 PASS ·
+`--self-test` PASS · `bod verify-index` **G-50 PASS** · openspec 26 · fmt 0 · clippy 0 ·
+npm `typecheck` rc=0 / `test` **42/42** / `build` rc=0（96.38 kB / gzip 37.38）。
+
+📦 下次工程卡
+- 本次已交付：6.4（**勾选**）——屏幕 3.2、与宿主共用的请求体夹具、三条反证，以及
+  `AGENTS.md` 第 35 条「动作码要分清宿主有入口与本入口能派发」。
+- 下次回来做什么：**6.5 屏幕 3.3–3.4**（目标详情：制品、验收、分发、待对账；更正时间线保留
+  历史版本）。验证要求：两客户目标独立呈现；C03 三态分列（执行完成 / 测试通过 / 现场未生效）。
+- 需带来的材料：本档案 + `tasks.md` 6.5 + workbench-client spec + `DeliverableList` /
+  `DeliverableItem` / `TrackingView` 的契约（都由 `workbench-dto` 生成好了，别手抄）+
+  时间线的真实来源：`GET /api/v1/delivery-tracking/{id}` 返回的 `evidence`（`EvidenceStamp`
+  按修订列出，历史版本就在里面），更正入口是 `POST /api/v1/delivery-tracking/{id}/corrections`。
+- 三个已知坑：① 交付物列表是「一个可见目标一行」（`project_deliverables` 按 target 展开），
+  不是「一个跟踪项一行」，别按跟踪项聚合；② C03 三态是**三种证据各说各的**，
+  不是一条状态机——把它们排成递进关系就错了；③ 更正时间线要保留历史版本，
+  `TrackingView.evidence` 本来就是全量修订列表，界面不能只取 `.at(-1)` 再补一句「历史已保留」。
+- 仍待用户定夺（两处，别自行改判）：`reconcile_send_intent` 存储层缺 `StageRequirement::Release`；
+  `accept_deploy_correction` 与 P10 受理一样缺成员闸门。补任一处都是行为变更。
+- 回访触发条件：6.5 做完，或用户要提交时回来（工作区当前未提交，6.2 / 6.3 / 6.4 三轮改动都在里面）。
+
+### 2026-12-01 第三十五件：6.5 交付物详情 —— 先补宿主缺的读投影，再谈「三态分列」
+
+**一、卡上写「屏幕 3.3–3.4」，可用的读取端点装不下它要的五件事。**
+列表端点只回「一个可见目标一行 + 结论码」；`GET /api/v1/delivery-tracking/{id}` 的目标项只有
+`verdict` / `reason` / `evidence_revision` / `observed_at`。制品、分发、验证、现场、更正——
+一件都装不下。于是本任务第一件事是加一个**只读**端点
+`GET /api/v1/workbench/deliverables/{id}` → `DeliverableDetail`（13 个新组件，契约 bless 后
+工作台 DTO 70 → 83），而不是把这些字段塞进 2.2 已冻结的 `DeliveryTrackingView`。
+这一条和 6.3 补 CORS 是同一类：界面的要求先把宿主的前提顶出来，绕过它就等于让页面撒谎。
+
+**二、三态不能合成一个状态码。** 「分发受理 / 测试通过 / 现场观察」任意一件都能独立成立。
+规格里那个场景——外部执行完成且测试通过、目标现场仍是旧版——任何单一状态码都会说谎。
+所以每个目标固定三行，而且**没有分发时也要有那一行**，写「尚未受理任何分发；这一项没有事实，
+不是「不需要」」：省掉会被读成「不需要分发」。
+三行的最新事实只在 `delivery_tracking::target_facts` 里算一次，与覆盖判定共用
+`latest` / `rollback_wins`——详情页自己再取一次最新，迟早出现「页面说已生效、判定说未观察」。
+
+**三、没有来源的字段一个都不给。** 本仓没有客户验收回执的存储，所以详情响应里没有
+「客户已使用」这类字段。给一个恒 `false` 的字段比不给更糟：它会被读成「查过了，没有」。
+界面改成一句 `claimNote`：现场已观察时也只能说「已部署到现场」，不能说「客户已验收使用」；
+现场未观察时明确写「不得给出客户已使用」。这是规格那句「现场未生效时 MUST NOT 给出
+客户已使用的验收回执」最省事、也最不容易被误读的落实方式。
+
+**四、更正时间线的「当时版本」取自被更正的发送意图。**
+`delivery_corrections` 里没有「当时跟踪项版本」这一列，但有 `previous_send_intent_id`，
+而 `delivery_send_intents` 存着受理当时的 `text_revision` 与 `evidence_revision`——那才是
+「这条更正针对的是哪一版」。**更正上一张卡的推测**：第三十四件的工程卡写「时间线的真实来源是
+`TrackingView.evidence`（EvidenceStamp 按修订列出）」，那只是证据修订列表，不含更正操作、
+原因与适用性；真正的来源是 `delivery_corrections` + 被更正意图的两个修订号。
+另有一条处置：`affected_json` 解析失败不跳过，新增
+`DeliveryError::UnreadableCorrection`（`DELIVERY_UNREADABLE_CORRECTION`）——静默跳过会让
+用户看到一份少一条的历史，还以为那就是全部。
+
+**五、可见性判定复用，不新增第二套。** 容器 `read_container` + 目标 `target_visible`，
+与 `evaluate_read` 同一处；一条目标都不可见时 404，不回 200 空 `targets`（那等于承认
+「存在，但你没份」）。分发阻塞按 `target_id` 收窄：别的客户那边卡住，也不能说出去。
+
+**六、判据三条 + 反证三条（都实跑，复原后转绿）。**
+夹具 `store_with_detail` 让甲乙**共享同一制品** `rev-1`——共享才测得出结论没被对方传染：
+甲有分发、乙没有；甲的现场是 `2026-11-20`，乙是 `2026-11-18`。三条用例分别钉
+三态分列、时间线的当时版本与适用性、客户绑定只见本客户（另一主体得 404）。
+反证：① 前端把「现场」那行在验证通过时省掉 → 三条用例同时红；② 时间线文案追加
+「（跟踪项当前 v999）」→ 红，并**顺带修了一处弱断言**：初版用 `match(/文本 v2 · 证据 rev-1/)`，
+追加一句仍能匹配，改成逐字相等才拦得住「拿今天的版本冒充当时」；③ 宿主侧短路目标过滤 →
+客户主体看到 2 个目标、`rev-b` 直接泄漏。
+
+**七、边界（未消灭）。** ① 详情没有 `truncated` 标志，列表仍是 `LIST_BOUND = 200` 截断
+（与 6.4 同一条契约缺口）；② 分发表的 `verdict` / `verdict_evidence_revision` 已落库但详情未输出
+——「受理时的判定」与「今天的判定」并列展示要先决定口径；③ DOM 级断言仍归 6.7。
+
+**八、读数。** `cargo test --workspace` **2261 passed / 0 failed（66 套件）** ·
+`cargo test -p bod-app --lib` **1714/0/2 ignored**（+8）· `cargo test -p xtask` 75 ·
+`workbench-dto` 组件 70 → 83、`[G-1c]` PASS · reach 基线补 `deliverable_detail live` 后五项 0 ·
+migration 56 脚本/112 表 · `verify --stage P0` 全 PASS · `--self-test` PASS ·
+`bod verify-index` **G-50 PASS** · openspec 26 · fmt 0 · clippy 0 ·
+npm `typecheck` 0 / `test` **54/54** / `build` 0（105.26 kB / gzip 40.20）。
+
+📦 下次工程卡
+- 本次已交付：6.5（**勾选**）—— 只读详情端点 `GET /workbench/deliverables/{id}`、三态分列、
+  更正时间线（当时版本 + 适用性）、屏幕 3.3–3.4，以及 `AGENTS.md` 第 36 条。
+- 下次回来做什么：**6.6 切换项目丢弃过期响应；原生桥接仅白名单**。两条验证都要能实跑：
+  慢请求返回时当前项目视图不被覆盖；业务写不经过 Tauri `invoke` 打 SQLite。
+- 需带来的材料：本档案 + `tasks.md` 6.6 + ADR-0012 §5（不双轨维护界面状态）+
+  `apps/desktop/shell/src/main.rs` 的 `connection_status` / `host_session` 两条命令 +
+  `tasks.md` 6.3 记下的 `tauri.conf.json` `csp: null` 边界。
+- 三个已知坑：① 三屏各自的 `load()` 都还没有「丢弃过期响应」的守卫——6.6 要在**共有**
+  的客户端或壳上做，别在三个组件里各写一份 `if (token !== current)`；
+  ② 桥接白名单不是「删掉 invoke」就能证明的，要给一条能失败的判据（例如扫描前端源码里
+  除白名单命令外的 `invoke(` 调用，或让 Rust 侧命令表与前端调用表逐项比对）；
+  ③ 事件流仍不带 CORS（第三十三件边界①未变），6.6 若要用 SSE 必须先把回显做进 `stream_events`。
+- 仍待用户定夺（两处，别自行改判）：`reconcile_send_intent` 存储层缺 `StageRequirement::Release`；
+  `accept_deploy_correction` 与 P10 受理一样缺成员闸门。补任一处都是行为变更。
+- 回访触发条件：6.6 做完，或用户要提交时回来（工作区当前未提交，6.2–6.5 四轮改动都在里面）。
+
+### 2026-12-01 第三十六件：6.6 一条判据只能有一份 —— 过期响应与桥接白名单
+
+**一、两件事看着无关，卡在同一句话上：「同一份判据不许写三遍」。**
+
+过期响应的判据只有一条——**发出顺序与落回顺序不一致时，早发的必须在落地前被判作废**。
+桥接的判据也只有一条——**只允许白名单里的命令**。前者若在三个屏幕各写一遍
+`if (token !== current)`，必然出现三种略有差别的实现（有的忘了比错误分支、有的比错了
+序号），而差别只在竞态下暴露；后者若允许 `invoke` 散落在组件里，则「业务写绕开宿主」
+从代码上再也查不出——它不会报错，只会静默写进第二个库。所以两处都先收成单一实体：
+`src/latest.ts` 与 `src/bridge.ts`，再让屏幕去用。
+
+**二、`stale` 不是失败，所以它连 `loading` 都不许写。**
+
+`createLatest()` 发号，`run(task)` 落回时比号，返回 `fresh` / `failed` / `stale`。
+关键的一行是 `stale` 分支：**整份丢弃**——列表、总数、错误、`loading` 一个都不动。
+初版最容易漏的就是 `loading = false`：那属于「清理动作」，看起来无害，实际会把新请求的
+「读取中」提前关掉。反证②专门打这个：把失败分支的比号去掉，「过期的失败不写成错误」
+立刻红——过期请求的失败被当成当前错误显示，用户会去查一个已经切走的项目。
+`cancel()` 供卸载时作废在途请求；实现上推高一号而不是置布尔开关，开关复位时会把
+「取消之后新发的请求」一起误杀（反证①的红点里就有这条）。
+
+**三、「当前项目」必须有明确所指，否则丢弃了也说不清在丢什么。**
+
+原来输入框的文字**就是**查询参数，于是「当前视图是什么」根本没有定义。现在
+`committedProject` 只在点「刷新列表」时提交，界面写「当前视图：<committed>」；
+输入框改了没点刷新时，追加一句「输入已改成「x」，点刷新才切换」。不这么做的话，
+「框里写 b、列表是 a」看起来是**对的**——这比报错更难发现。3.3 的详情另有一个作废器：
+换项目时 `cancel()` + 清选中 + 清 `detailLoading`，否则 `stale` 分支会让
+「正在读取详情」永久卡住（这正是「丢弃」和「清理」必须一起想的地方）。
+
+**四、3.1 交办页不适用，理由是它写的不是视图。**
+
+写请求的结果是**回执**，不是可以随时作废的视图。用户改了表单也不能把「已经发生的事」
+丢掉——丢回执等于假装没发生，而宿主那边真的受理了。所以过的期只适用于读。
+连带地，3.2 提交后的 `await load()` 也要分三种说法：刷新被取代时不能再拿旧列表推
+「该条已离开列表」，改写成「期间列表被另一次刷新取代，本条去向以下次列表为准」；
+409 那句「列表已刷新」同样只在 `fresh` 时才敢说。
+
+**五、桥接白名单的门禁只能放 xtask，因为壳不在 workspace 里。**
+
+`apps/desktop/shell` 有 `[workspace]`，独立成 workspace（tauri 依赖图约 427 个包）。
+这意味着 `cargo test --workspace` **根本不编译它**——壳侧的任何改动在本仓没有任何门禁。
+所以 `[G-1e]` 放 `xtask/src/bridge_guard.rs`：解析壳的 `generate_handler![...]` 与前端的
+`BRIDGE_COMMANDS`，要求**集合相等**且都 ⊆ 硬编码的 `ALLOWED`；只改一边也算漂移
+（加了命令前端不知道、或前端白名单写了壳没有的命令），两侧各给一条能看懂的报错。
+解析器只认裸标识符，带路径的写法会因不在白名单而报错——宁可误报，不做模糊匹配放过
+「换了一种写法的新命令」。另拦窗口层出现 `rusqlite` / `Connection::open`：窗口层开库
+就是第二个写者，ADR-0011 直接破。前端那一侧另有静态扫描：业务文件里出现 `invoke` 或
+`__TAURI_INTERNALS__` 即红，报错给出文件与命中词（不只看「有没有调用」，还看「在哪调」）。
+
+**六、CSP 从 `null` 变成白名单，因为白名单挡不住会执行任意脚本的人。**
+
+第 34 条留下的边界是「`csp: null`，注入脚本能拿到密钥」。这条不收，前面那两条只读命令
+白名单就只是「我们没写别的调用」——注入脚本自己会写。改为
+`script-src 'self'` + `connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:*`
++ `object-src 'none'` / `base-uri 'none'` / `frame-ancestors 'none'`；
+`style-src` 保留 `'unsafe-inline'`（Vue 会写内联 style 属性），`script-src` 不许带 `unsafe`。
+这条也进 `[G-1e]`：退回 `null`、缺 `script-src`、或 `script-src` 出现 `unsafe` 都 FAIL，
+反证⑦⑧各证一次。构建产物 `dist/index.html` 只有一个外部 module script，没有内联脚本，
+所以 `script-src 'self'` 不会误伤自己。**但真窗口没跑过**——本轮只到「配置被接受且能构建」
+（`cargo build --manifest-path apps/desktop/shell/Cargo.toml` 2m43s → 改 CSP 后 15.75s 通过），
+所以这条仍在已知限制里，等 6.7 的真窗口断言。
+
+**七、判据八条 + 反证八条（都实跑）。** 判据：前端 12 条新用例（`latest` 6 + `bridge` 6），
+xtask 8 条单测（含 3 条 CSP）+ `--self-test` 扩到「合规 + 三类漂移 + 两个解析器」。
+反证：① 成功分支去比号 → 21/24/26 三条红；② 失败分支去比号 → 22 红；
+③ 屏幕里直调 `invoke` → 静态扫描红并报出文件与命中词；④ 白名单加第三项 → 8/9/11 红；
+⑤ 壳加 `sql_query` → `[G-1e] FAIL 壳注册了白名单外的命令`；⑥ 前端加 `history_list` →
+`[G-1e] FAIL 前端白名单含壳未批准的命令`；⑦ `csp: null` → FAIL；⑧ `script-src … 'unsafe-inline'` → FAIL。
+五到八都是 `rc=1`，复原后转绿。
+
+**八、读数。** `cargo test --workspace` **2269 passed / 0 failed（66 套件）**（6.5 是 2261，+8）·
+`cargo test -p bod-app --lib` **1714 / 0 / 2 ignored**（本轮未动宿主）· `cargo test -p xtask` **83**
+（75 → 83）· 前端 `npm test` **66 / 66**（54 → 66，+12）· `workbench-dto` 83 组件、`[G-1c]` PASS ·
+`[G-1e]` PASS（新增）· reach 五项 0 · migration 56 脚本/112 表 · `verify --stage P0` 全 PASS ·
+`--self-test` PASS · `bod verify-index` G-50 PASS · openspec 26 · fmt 0 · clippy 0 ·
+npm `typecheck` 0 / `test` 66/66 / `build` 0（107.13 kB / gzip 40.88）·
+壳构建首次 2m43s、改 CSP 后 15.75s 通过。
+
+**九、边界（未消灭）。** ① CSP 未真窗口验证（只有构建证据）；② 过期丢弃是「最后一次胜出」，
+不是「取消传输」：慢请求仍在网络上跑完，只是结果被丢；真取消要 `AbortController`，
+会改 `api.ts` 的 fetch 签名，本轮没做；③ **屏幕内 `load()` 的三态分流没有自动化用例**——
+`.vue` 不进 `node --test`，仓里也没有 `@vue/test-utils`，`latest.ts` 只覆盖纯逻辑，
+三屏的实际接线靠 typecheck 与 6.7 的真窗口断言；④ 3.1 交办页没有并发写保护（靠幂等键兜底）；
+⑤ 列表 `LIST_BOUND = 200` 截断未加 `truncated`（第三十三/三十五件同一条契约缺口）；
+⑥ 事件流 401 分支仍无 CORS（第三十三件边界③未变）。
+
+📦 下次工程卡
+- 本次已交付：6.6（**勾选**）—— `src/latest.ts`（只认最后一次请求）、`src/bridge.ts`
+  （白名单 + 单点桥接）、项目视图 `committedProject`、`[G-1e]` 跨语言白名单守卫、
+  CSP 从 `null` 收紧，以及 `AGENTS.md` 第 37 条。
+- 下次回来做什么：**6.7 前端测试**——组件/投影用例覆盖 6.3–6.6 主路径与空列表。
+  判据要求「CI workbench 脚本绿」；真窗口 DOM 未覆盖就写进出口报告已知限制，
+  **不标 Supported**。
+- 需带来的材料：本档案 + `tasks.md` 6.7 + 现有 66 条前端用例
+  （`node --test` 跑 `.test-build/`，不是 vitest）+ 三屏的 DOM 结构。
+- 三个已知坑：① 项目没有 `@vue/test-utils`，组件级断言要么装依赖、要么用真窗口；
+  两条路代价不同，先决定再动手；② 6.6 的两个作废器在 DOM 层没有断言（`latest.ts` 有纯逻辑
+  用例，但「慢请求落回时界面不变」只在真实渲染里看得出来），这是 6.7 的主要活；
+  ③ `#committed-project` 这个 id 是给 DOM 断言留的锚点，两个屏幕共用（同一时刻只渲染一个），
+  改文案时别把 id 一起去掉。
+- 仍待用户定夺（两处，别自行改判）：`reconcile_send_intent` 存储层缺 `StageRequirement::Release`；
+  `accept_deploy_correction` 与 P10 受理一样缺成员闸门。补任一处都是行为变更。
+- 回访触发条件：6.7 做完，或用户要提交时回来（工作区当前未提交，6.2–6.6 五轮改动都在里面）。
+
+### 2026-12-01 第三十七件：6.7 前端测试 —— 不装依赖，改把判断搬出来
+
+**一、第一个决定是「不装 `@vue/test-utils`」，理由不是省事。**
+
+判据原文写着「组件/投影用例」，而仓里的测试链路是 `tsc` 编 `.ts` → `node --test` 跑。
+要测组件得引 jsdom/happy-dom、把 `.vue` 编进这条链路，等于换掉测试运行器。
+但再想一层：**真正没有覆盖的不是「DOM 长什么样」，是「三态怎么落」**——那部分判断
+留在组件里，所以测不到。于是把判断搬出来，让「组件用例」变成「组件决策用例」，
+DOM 那半如实记成未覆盖。这不是把没做的事说成做了，是把能做的事做扎实。
+
+**二、`listview.ts`：三个互斥问题，一个回答。**
+
+`decideListLoad()` 只回答三件事：丢不丢（`write: "none"`）、报不报错（`write: "error"`）、
+提交什么（`items` / `total` / `committedProject` / `projectChanged` / `selectionGone`）。
+两个屏幕里 `if (outcome.state === "stale")` 那串链全没了，只剩机械赋值。
+重复定义的 `type LoadOutcome` 也从两处收进这里——同一句话写在两个文件里，
+下一次改一处就会漂。
+
+**三、`selectionGone` 那个 `!== null` 是这一屏最容易写错的一行。**
+
+没有选中时传 `null`，若判定写成「列表里找不到它 → 没了」，刷新就会顺手清掉
+用户正在看的东西。反证②专打这条。同理 `projectChanged` 与 `selectionGone` 必须独立：
+换了项目但旧选中的 id 恰好还在新列表里，也不能算「没了」——用例 31 钉的就是这两个判断
+不许互相冒充。
+
+**四、顺手修的两处，都是「说同一句话」的毛病。**
+
+① 3.2 的空列表文案原来**硬编码在模板里**，加不加项目过滤都说「当前没有可见的待决」。
+过滤后的空列表会被读成「整个系统都干净」，而它只说明「这个项目下没问题」。
+抽成 `emptyDecisions(hasProjectFilter)`，两种说法都必须写明「不等于没有风险」。
+② 3.3 在「选中项已不在列表」时只清 `detail` 不清 `detailError`：界面会留一张
+「读不到详情」的卡片，而那一行已经没人选中了——卡片指向一个不存在的选择。
+
+**五、反证四条，另有一条不算判据的观察。**
+
+① 把 `stale` 并进 `failed` 分支（类型合法的错法）→ 27 红；② `selectionGone` 去掉
+`selection !== null` → 32 红；③ `emptyDecisions` 忽略参数恒说一句 → 63 红；
+④ `projectChanged` 恒假 → 30/31/34 三条红。
+观察：第一次尝试把 `stale` 写成 `{write:"error", outcome:"stale"}`，**编译就不过**——
+`ListDecision` 是判别联合，`write:"error"` 必带 `outcome:"failed"`。所以「过期伪装成失败」
+得显式伪造 outcome 才写得出来。类型层多一道，但它不是用例，不能当覆盖率报。
+
+**六、`cross` 判定「必须跨平台」，补跑一次抓出两件事。**
+
+`xtask cross --worktree` 报：43 个改动文件，其中 `host_handshake.rs` 有 2 处条件编译、
+`Cargo.lock` 是构建配置 → 不得只跑 Windows。这条不是 6.7 引入的，是 6.3–6.6 累积的
+（`host_handshake.rs` 被改过多轮）。环境：WSL Ubuntu 24.04、rustc 1.96.0、24 核，
+target 放 `$HOME/bod-target-linux`（ext4），不碰 `/mnt/e` 的 9p——文件锁与权限在 9p 上
+不可信；但「跑一遍测试」看的是内核语义（`kill`、权限、symlink），这一层 WSL 可信。
+
+**第一件（已修）：一条断言押错了平台事实。** 首轮失败是
+`unix_flock_allows_a_second_descriptor_in_the_same_process`，断言「同进程第二个 fd 的
+flock 会成功」，实际 `EWOULDBLOCK`。用 12 行 C 程序在 WSL ext4 上取证：第一把成功、
+第二把 `Resource temporarily unavailable`、`close` 第一把后第二把能拿到
+——**flock 按 open file description 互斥，不是 per-process**。模块文档「避免 Unix flock
+对同一进程放行第二把锁」跟着错。修法**不是**把断言反过来（那样在 NFS / Solaris 上会红：
+那两类把 flock 模拟成 per-process 记录锁，第二把真会成功），而是改测**上层承诺**：
+第二次 `try_lock` 得 `BOD_HOST_ALREADY_RUNNING`、释放后能再锁——这条在任何挂载上都成立，
+也正好是登记表存在的真实理由（吃掉平台差异，不是补 flock 的漏）。实现零改动；
+同步改文档、两处注释，以及那条「平台用例不许消失」守卫里的源码签名片段。
+
+**第二件（未定因，未修，已登记）：Linux 并发下 `archive_coordination` 随机 Busy。**
+默认 24 线程跑全量，每次有 1–3 条 `archive_coordination::commit` 失败（每次换用例），
+错误是 `stage()` / `commit()` 里的 `try_lock` 返回 `Busy`。加诊断打印后看到失败路径
+**各不相同**（`/tmp/bod-archive-stage-<pid>-1` 与 `-6`），而 `TestWorkspace::with` 用
+`pid + AtomicU64` 生成路径，唯一性成立——不是「两条测试共用一把锁」这么直白。
+三条边界事实：只跑该模块（50 条，并发）全过；`--test-threads=1` 全量全过；
+Windows 全量（并发）全过。所以「实现在两种平台上都对」有证据，问题在「并发 + Linux」。
+该模块本 Change 一行未改，**不猜原因、不顺手改 3.x 的测试设施**：登记为独立缺陷，
+等有 `strace` 级证据再动。跨平台证据因此用串行口径，报告里写明与默认口径的差别。
+
+**七、读数。** 前端 `npm test` **75 / 75**（66 → 75，+9）· `npm run typecheck` 0 ·
+`npm run build` 0（107.89 kB / gzip 41.14）· Windows `cargo test --workspace`
+**2269 / 0（66 套件）** · Linux（WSL，串行）**2270 / 0（66 套件）** ·
+Linux 默认 24 线程：1–3 条 `archive_coordination::commit` 随机失败（已登记，非本节依据）·
+`cargo test -p xtask` **83** · `verify --stage P0` 全 PASS（G-1e 仍 PASS）· `--self-test` PASS ·
+`bod verify-index` G-50 PASS · openspec 26 · migration 56 脚本/112 表 · reach 五项 0 ·
+fmt 0 · clippy 0。
+
+**八、边界（未消灭）。** ① 真窗口 DOM 无断言，三屏 `load()` 的接线只由 `vue-tsc` 与
+人工阅读保证；后续要做，先决定「装依赖换运行器」还是「真窗口自动化」，不许在 6.7 的
+结论上偷偷升级支持等级；② CSP 未真窗验证；③ 列表 200 截断未加 `truncated`；
+④ 事件流 401 无 CORS；⑤ 3.1 无并发写保护。
+
+📦 下次工程卡
+- 本次已交付：6.7（**勾选**）—— `src/listview.ts`（列表加载决策层）、
+  `emptyDecisions`、3.3 的 `detailError` 修正、`listview.test.ts` 8 条 + `screen32.test.ts` 1 条、
+  出口报告 `docs/reports/s1-zero-agent-workbench.md` 起建（含未覆盖三条）。
+- 下次回来做什么：**7 贯通与出口**。7.1 HTTP 夹具跑 V01（两客户共享制品、甲更正乙保持、
+  API 与 CLI 经同一宿主结论一致）；7.2 T04 两处注入失效目的地零文件；7.3 T05/C03 具名用例；
+  7.4 `reach --check` 基线补齐；7.5 支持矩阵补切片 1（Unverified、0 Supported）；
+  7.6 出口证据六条逐条命令与读数。
+- 需带来的材料：本档案 + `tasks.md` 第 7 章 + `docs/reports/s1-zero-agent-workbench.md`
+  （第一节已写好覆盖矩阵与未覆盖，第二节留给 7.6）+ `verification/reach-baseline.tsv`。
+- 三个已知坑：① 7.6 要「把结论改成 ready/Supported 的漂移检查会失败」——现在还没有这条
+  检查，得先写它；② `reach` 只统计 `crates/*` 与 `apps/*`，`xtask/src/bridge_guard.rs`
+  这类新模块不进报表，别误以为基线漏录；③ 支持矩阵的 Unverified 不是「待办」，
+  是「没有证据」——6.7 的结论不许被拿来当证据。
+- 仍待用户定夺（两处，别自行改判）：`reconcile_send_intent` 存储层缺 `StageRequirement::Release`；
+  `accept_deploy_correction` 与 P10 受理一样缺成员闸门。补任一处都是行为变更。
+- 回访触发条件：7.1 做完，或用户要提交时回来（工作区当前未提交，6.2–6.7 六轮改动都在里面）。
+
+
+### 2026-12-01 第三十八件：给「结论」装一条门禁 —— 7.5 支持矩阵与 7.6 的漂移检查
+
+**一、这一件做的不是功能，是「不许自己给自己发奖状」。**
+
+7.6 的判据只有一句但要害：**把结论改成 ready/Supported 的漂移检查会失败（在未满足时）**。
+出口报告与支持矩阵里写的是结论，而结论是整份仓里最容易在没人看的时候被改一个词的东西——
+`unmet` → `ready` 少改三个字母，`Unverified` → `Supported` 少打八个字母，任何测试都不会红。
+先例不远：7.4 那条 `reach` 口径坏掉时，基线漂到 `modules=102` 而实际 116 个模块仍一路绿，
+原因是「没录入」被当成「没问题」。同一个病：**结论层没有可失败的检查**。
+
+**二、三层证据链，缺一层就红。**
+
+`[G-1f]`（`xtask/src/exit_guard.rs`）不检查措辞，只检查结论有没有超出证据：
+
+1. **结论词只有 `met` / `unmet`。** `ready` / `Supported` / `done` / `verified` 不在词表，
+   写进去直接 FAIL。上面那句判据就是靠这一条落实——不是「记得别写」，是写不进。
+2. **判 `met` 必须有产出它的任务。** 结论块里列的依赖任务（如 `7.1`）必须在 `tasks.md`
+   已勾选。出口不是靠宣布实现的；7.1 没做就写「出口 3 = met」，会红。
+3. **证据 token 必须解析得开。** 要么是源码里的 `fn` / `mod` 名（复用 `collect_identifiers`，
+   与 G-50 同一套），要么是真实存在的仓库相对路径。`unmet` 行同样要能解析——
+   引用一个不存在的用例名，和声称通过一样是撒谎。
+4. **矩阵 §17 不许有 `Supported` 行**（proposal 出口条款），计数块必须与表格行数相等，
+   状态词只认 `Unverified` / `Planned`；**空表也红**——空表同样是「0 Supported」，那是假绿。
+5. **两份文件同源**：报告必须写出矩阵当前的 `N Supported / M Unverified` 读数，
+   改了矩阵忘了改报告也算漂移。
+
+**三、为什么要写在 xtask 而不是某个 crate 的单测里。**
+
+三份文件（报告、矩阵、`tasks.md`）不在任何 crate 的测试范围内——`cargo test --workspace`
+根本读不到 `.md`。没有这条守卫，「结论」这一层在本仓没有任何门禁。同一理由此前已经用过两次：
+`[G-1e]` 因为 `apps/desktop/shell` 是独立 workspace 而必须放 xtask；`[G-1c]/[G-1d]`
+因为生成物与手抄类型跨语言而必须放 xtask。
+
+**四、判 met 的三条，判据是我逐条去核过用例名的，不是猜的。**
+
+- 出口 1（双开拒绝 + epoch 前进）：`host_lease` **18/18**，关键是
+  `os_lock_blocks_a_second_process` 起**真子进程**（`current_exe` 带环境变量重入）撞 OS 锁。
+  同进程第二把锁由登记表挡，测不到 OS 语义——所以这一条必须是跨进程。
+- 出口 2（非成员写入被拒 / 空名单 fail-closed）：`delivery_write` **9/9**、
+  `store::tests::send` **17/17**；`membership_alone_cannot_send` 断言 `outbox_deliveries` 与
+  `delivery_send_intents` 都为 0。
+- 出口 6（契约一致 + planned 归零）：`served_write_posts_match_the_route_table` **1/1**；
+  `verification/openapi.json` 统计 **planned=0 / served=30**。
+
+**五、三条没判 met 的，写清「为什么现在不能判」。**
+
+出口 3 欠 7.1、出口 4 欠 7.2、出口 5 欠 7.1 + 真窗口 DOM。它们都有**单点**证据
+（`http_correction_withdraws_a_without_changing_b`、`http_dispatch_after_revoke_writes_no_dest_file`、
+`cli_import_replays_the_http_receipt`），但单点拼不出「同一条路径」。**把单点说成路径，是本件最想
+防的那种夸大**——所以这三行的证据列写的是「已有什么」，不是「够不够」。
+
+**六、读数（实跑）。**
+
+`cargo test --workspace` **2274 passed / 0 failed（66 套件）**（2269 → 2274）·
+`cargo test -p xtask` **88 passed / 0 failed**（83 → 88，新增 5 条）· `[G-1f]` PASS
+（`出口 6 条（3 met / 3 unmet），矩阵 §17 0 Supported / 6 Unverified`）· `--self-test` PASS
+（含出口守卫的六类漂移）· P0 全 PASS · `reach --check` 五项 0（`基线与代码一致`）·
+fmt 0 · clippy 0 · 出口相关：`host_lease` 18/18（3.22s）、`delivery_write` 9/9、`send` 17/17、
+`served_write_posts_match` 1/1、openapi `planned=0 / served=30`。
+
+**七、反证六条（都实跑，rc=1，复原后转绿）。**
+
+① 出口 3 结论改 `ready` → 「不在词表」；② 出口 3 改 `met`（7.1 未勾）→ 「依赖任务 7.1 还没勾选」；
+③ 矩阵某行改 `Supported` → 三条同时报（Supported 行 / 计数不符 / 报告读数不同源）；
+④ 计数块 `6 → 7` → 「计数块与表格不符」；⑤ 删掉出口 5 整行 → 「缺少出口 5」；
+⑥ 证据名改成 `membership_alone_can_send` → 「在仓库里找不到」。第 ③ 条一次报三条，
+说明这五个判据不是同一条的变体。
+
+**八、边界（未消灭）。**
+
+① 判 `met` 的第三层是「依赖任务已勾选」，而**勾选本身仍是人做的**——守卫能防「没做就宣称
+met」，防不了「做了但勾错」，这一层最后还要 review；② 证据解析只认 `fn` / `mod` 名与路径，
+**不认 crate 内的测试模块路径前缀**（`bod-app::x::tests::y` 这种写法会解析失败），
+所以结论块里只写裸名；③ 矩阵 §17 的六行是人工归纳，**不与 `openspec/specs/` 的 requirement
+逐条对应**——没有「漏了哪条能力」的机械检查；④ `unmet` 不要求登记「差什么」，只要求证据能解析，
+所以「差什么」目前靠正文散文，不靠字段。
+
+📦 下次工程卡
+- 本次已交付：7.5（矩阵 §17，6 行全 `Unverified`、0 `Supported`）、7.6 的**门禁部分**
+  （`[G-1f]`）、出口报告第三节（六条逐条，3 met / 3 unmet）、`AGENTS.md` 第 38 条。
+  **7.6 本身未勾**——3 条 unmet 的出口没有命令可给，现在写读数就是编。
+- 下次回来做什么：**7.1 HTTP 夹具跑 V01**（两客户共享制品 → 逐目标判定 → 已登记文件渠道分发 →
+  回执 → 甲更正乙保持），要外部副作用计数与构建版本；随后 7.2（受理点与 dispatch 点分别注入、
+  两处失败码可区分）、7.3（T05/C03 具名用例）。三条都落地后回填 7.6 的读数并逐条改判。
+- 需带来的材料：本档案 + `tasks.md` 第 7 章 + `docs/reports/s1-zero-agent-workbench.md`
+  第三节（结论块在 `<!-- exit-claims -->` 标记之间，改判要连任务勾选一起改）+
+  `crates/bod-app/src/delivery_api.rs` 的 HTTP 夹具段（`writable_mount` / `dest_names` /
+  `draft_then_send` 已现成）。
+- 三个已知坑：① **改判 `met` 前先勾任务**，否则 `[G-1f]` 会红——这是设计如此，不是 bug；
+  ② 结论块每行必须四列、单元格里不能出现 `|`，证据用半角逗号或顿号分隔；
+  ③ 矩阵计数块与表格必须同步改，报告里那句 `N Supported / M Unverified` 也要跟着改，
+  三处同源由 `[G-1f]` 强制。
+- **本轮另外发现一条既有缺陷（未修，已登记）**：`crates/bod/tests/coordination_cli.rs` 的
+  `db_path()` 用 `pid + 计数器` 命名而夹具从不清理，Windows 复用 PID 后会用上上一轮留下的库
+  → `UNIQUE constraint failed: issues.uid`。本次全量第一次跑就撞上，残留 53 个文件为证。
+  处置是把残留**移动**到 `%TEMP%/bod-fixture-leftovers/`（不删）后复跑转绿，**代码未改**。
+- 仍待用户定夺（三处，别自行改判）：① `reconcile_send_intent` 存储层缺 `StageRequirement::Release`；
+  ② `accept_deploy_correction` 与 P10 受理一样缺成员闸门；③ 上面那条夹具命名——拟改法是
+  「路径加时间戳/随机后缀」或「open 前删同名文件」，选哪种要连「夹具是否自己收尸」一起定。
+  前两处补任一处都是行为变更，第三处是测试设施变更，都需要单独评审。
+- 回访触发条件：7.2 做完，或用户要提交时回来（工作区当前未提交，6.2–6.7 + 7.1/7.5/7.6 门禁共九轮改动都在里面）。
+
+### 2026-12-01 第三十九件：把 V01 真的走一遍 —— 7.1 的整条路径与它撞到的一处口径缺口
+
+**一、这一件不是加断言，是把一条路径从头走到底。**
+
+7.1 的判据写着四件事：两客户共享制品、甲更正乙保持、桌面 API 与 CLI 经同一宿主结论一致、
+附外部副作用计数与构建版本。前三件此前只有**单点**证据（一条更正用例、一条导入重放用例），
+拼不出「同一条路径」。所以这次把夹具清空——库里只留成员、发布操作人、管理权——让跟踪项、
+目标、观察、草稿、意图**全部由 HTTP 写出来**，再逐条数副作用。
+
+**二、八步，每步都留可数的痕迹。**
+
+导入（响应不带 `targets`，导入不替人点目标）→ 关联两个目标（`created_targets` 长度 2）→
+两条部署观察（同一构建 `art-v01` 到两个现场）→ 读视图（两行目标、`evidence_revision` 同为
+`sha256:v01`）→ 两条草稿 + 两次发送（此时目的地 **0 文件**：受理不是外调）→ 两次分发
+（目的地**恰好 2 个文件**，正文逐字等于各自草稿，回执 `outbound_calls=1`、`confirmed`）→
+甲撤回更正（`affected_count=1`，乙的目标视图**逐字不变**，目的地仍 2 个文件）→ 桌面详情
+（时间线 1 条、`affected` 只含甲、`artifact.revision=art-v01`、两份草稿与两条意图状态不变）。
+
+**三、一处按实测改掉的措辞（这是本件最该记下来的地方）。**
+
+原本打算断言「甲更正后结论转待重评」。写下去才发现：`delivery_coverage` 根本不读更正，
+当时两侧本来就都是 `pending-verification`——那条断言**会通过但什么都不证明**。
+改成「甲的目标视图也不变」，把真正发生过的事写成断言：**更正改的是答复历史，不是覆盖结论**。
+（部署事实没变，答案就不能变；这也解释了为什么 T05 那条老用例里「甲转待重评」其实一直是空的。）
+
+**四、e2e 补的是「同一份事实 → 同一份结论」。**
+
+`cli_and_http_agree_on_the_same_tracking_conclusion`：真子进程宿主 + 真 `bod` 二进制，
+比对 HTTP 响应体与 `bod tracking --id --json` 的**整份 JSON 相等**，再钉一次「不是空壳」
+（`tracking_id` 对、`targets` 两条）。边界写进用例注释：CLI 的**写**命令经宿主，
+**读**命令仍直接打开库（`--db`），所以它证明的不是「读也走了 HTTP」。
+
+**五、撞到一处口径缺口（未修，已登记，待用户定夺）。**
+
+按最自然的顺序走——HTTP 导入建来源，紧接着一条连接器部署观察——第二步稳定 422
+`SOURCE_REVISION_NOT_FOUND`。原因是观察的 `source_revision_id` 取 `source.digest`，
+而 `delivery_source_revisions` 只有 **git 导入**会写；HTTP 导入与关联都不写，
+于是「导入一个 PR、连接器报一条部署」这条路缺的那一行没有任何 HTTP 入口能补。
+夹具用公开原语补上并注明，**产品代码一行未改**。两条候选解（导入顺带写修订 / 观察按身份现取）
+都动既有语义，所以留给你定。
+
+**六、读数（实跑）。**
+
+`cargo test --workspace` **2276 passed / 0 failed（66 套件）**（2274 → 2276，新增 2 条）·
+V01 单跑 `-p bod-app --lib v01_two_customers` **1/0**（0.08s）· e2e `--test delivery_read_e2e
+cli_and_http_agree` **1/0**（1.88s）· `[G-1f]` PASS「出口 6 条（**4 met / 2 unmet**），
+矩阵 §17 0 Supported / 6 Unverified」· P0 8 项 PASS（G-1c 83 组件 / G-1e / G-1f）·
+`--self-test` PASS · migration 56/112 · reach 五项 0（基线与代码一致）· openspec 26 ·
+fmt 0 · clippy 0 · 本轮**未动前端**，前端读数沿用 6.7（75/75、typecheck 0、build 0）。
+
+**七、反证三条（实跑 rc=101，复原后转绿）。**
+
+① `evidence_reference` 退回观察 ID → 「共享制品：两个客户依据同一版来源」红；
+② 更正把跟踪项下所有目标都算作受影响 → 「只影响甲」红（`affected_count=2`）；
+③ CLI 读命令默认公司改成 `company-other` → e2e 在「CLI 读应成功」处红。
+第 ③ 条特意改的是**读**侧，因为这条 e2e 的价值全在「两个读者对同一份事实给出同一份结论」。
+
+**八、边界（未消灭）。**
+
+① 更正不影响覆盖判定，所以 V01 只能靠时间线与受影响目标当差异证据，无法用「结论翻转」；
+② CLI 读仍 `--db` 直连（写才经宿主）；③ HTTP 导入不写来源修订（上面第五条，待定夺）；
+④ `LIST_BOUND = 200` 截断、事件流 401 无 CORS、3.1 无并发写保护三条老边界未动；
+⑤ 真窗口 DOM 仍无断言——出口 5 因此维持 `unmet`，「CLI 那一半」已可执行。
+
+📦 下次工程卡
+- 本次已交付：7.1（V01 整条路径 + CLI/HTTP 一致性 e2e）、出口 3 改判 `met`（4 met / 2 unmet）、
+  报告第五节（口径缺口）、`tasks.md` 7.1 勾选。
+- 下次回来做什么：**7.2 T04**——受理点与 dispatch 点**分别**注入失效，两处失败码可区分、
+  目的地零文件。现有 `http_dispatch_after_revoke_writes_no_dest_file` 只覆盖 dispatch 点；
+  受理点一侧要造「入队时就该拒」的夹具，并把两处码并列断言（拒绝理由不同，不能同码）。
+- 需带来的材料：本档案 + `tasks.md` 第 7 章 + 报告第三节（结论块在 `<!-- exit-claims -->` 之间）
+  + `crates/bod-app/src/delivery_api.rs` 的 `v01_mount` / `register_local_channel` /
+  `draft_then_send_on`（三件都已抽成可复用件，7.2 直接用）。
+- 三个已知坑：① 改判前先勾任务，否则 `[G-1f]` 红；② 分发要求意图上的 `target_channel`
+  与已登记渠道**完全一致**，否则 `FILE_UPLOAD_CHANNEL_MISMATCH`；③ 连接器观察必须先有来源修订行
+  （HTTP 导入不写，见第五条），否则 422 `SOURCE_REVISION_NOT_FOUND`。
+- 回访触发条件：7.2 做完，或用户要提交时回来（工作区当前未提交，9 轮改动都在里面）。
+
+### 2026-12-01 第四十件：两处闸门分别咬人，三个状态各占一格 —— 7.2 T04 与 7.3 C03
+
+**一、7.2 的第一件事不是写断言，是把「发送」这一步拆出来。**
+原来的 `draft_then_send` 一口气走完草稿 + 发送，受理点取证要在「草稿已在、意图未建」的中间态
+撤权——中间态在旧夹具里根本不存在。拆成 `draft_only` 与 `send_draft_json` 两个函数，受理点用例
+与 dispatch 点用例走**同一个** `send_draft_json`：复制一份发送请求，测的就不是同一条链了。
+
+**二、两处码不同才是重点，不是「都拒了」。**
+
+| 时点 | 注入 | 码 | 副作用 |
+| --- | --- | --- | --- |
+| 受理点（发草稿 → 建意图） | 撤 `release_operators` | 403 `SEND_NOT_RELEASE_OPERATOR` | 目的地 0 文件、意图 0 行 |
+| 外调点（意图 → 写目的地） | 入队后撤权 | 403 `FILE_UPLOAD_UNAUTHORIZED` | 目的地 0 文件、意图仍 `prepared` |
+
+受理点读 `StageRequirement::Release`，外调点读已登记渠道的发布操作人名单——两条不同的判据。
+合成一个码，事后翻审计就分不清「根本没受理」和「受理了没发出去」，而这两件事的下一步完全不同。
+
+**三、受理点那条多钉了一件事：被拒那次不能留下幂等记录。**
+恢复权限后**用同一个幂等键**重放，断言 `replayed=false`——若被拒那次写过幂等行，这里会是 `true`
+或者干脆报重放。随后外调写出**恰好一个**文件。这样「零写入」就不只是「没写文件」。
+
+**四、7.3 的 C03 是「三格并存」，不是「三格各测一次」。**
+同一条目标上：分发 `disp-c03`（art-v02）、验证 `passed`、现场 `rolled-back` 到 `art-old`，
+覆盖结论 `pending-verification`。三件事同时为真时任何单一状态码都会说谎——这正是 C03 要的。
+时序走产品入口（导入 → 挂目标 → 部署观察 → 草稿/发送 → 回滚观察 → 撤回更正），
+只有 `verification_records` 与 `delivery_dispatches` 两行直写，理由写在用例文档里
+（CI 写验证、P10 受理分发都不在切片 1 的 HTTP 入口内）。
+
+**五、「没有客户已使用」改成扫全树。**
+原来只查 `body["customer_used_receipt"]` 与 `a["customer_used"]` 两个键名——那是「我记得它会出现在哪」。
+现在递归收集所有键名，任一键含 `used` / `acceptance` 即红，另加序列化文本不含「客户已使用」。
+反证时给 `TargetField` 加一个恒 `false` 的 `customer_used`，立刻被这条抓到。
+
+**六、撞到一处比任务本身更重要的缺口（未修）。**
+`links` 建出来的目标是 `acceptance=''` / `switch_state='unknown'` / `population_known=0`
+（`store/delivery.rs` 插入语句写死），判定因此永远停在第 0 道闸门；实测补上 acceptance 之后
+又停在「受影响人群未知」。推论：**切片 1 的 HTTP 路径造不出 `covered` 目标**，而 P10 受理分发
+要求 `covered`——分发受理在切片 1 里不可达，「外部执行完成」只能靠 `delivery_dispatches` 直写呈现。
+三条候选解（links 接受三项 / 导入的 acceptance 落到目标上 / 明确写「由 P10 流程写入」）
+都改产品口径，不自行拍板，记在报告第六节。
+
+**七、读数（实跑）。**
+
+`cargo test --workspace` **2278 passed / 0 failed（66 套件）**（2276 → 2278，新增 2 条）·
+`-p bod-app --lib delivery_api::tests` **62/0** · `--lib c03_` **1/0** · `--lib after_revoke` **3/0** ·
+`--lib deliverable_detail` **5/0** · `[G-1f]` PASS「出口 6 条（**5 met / 1 unmet**），矩阵 §17
+0 Supported / 6 Unverified」· P0 8 项 PASS · `--self-test` PASS · migration 56/112 ·
+reach 五项 0（基线与代码一致）· openspec 26 · fmt 0 · clippy 0 ·
+前端（未改，按门禁照跑）：75/75、typecheck 0、build 0（107.89 kB / gzip 41.14）。
+
+**八、反证四条（实跑 rc=101，复原后转绿）。**
+
+① 去掉 `send_delivery_draft` 的 Release 闸门 → 「撤权后不得受理发送」红；
+② `SendError::NotReleaseOperator` 映射成 `FILE_UPLOAD_UNAUTHORIZED` → `left/right` 两码不等，红；
+③ 投影把 `rolled-back` 并进 `observed` → `left: "observed" / right: "rolled-back"`；
+④ `TargetField` 加恒 `false` 的 `customer_used` → 「不得凭空输出验收/使用回执字段」红。
+
+**九、边界（未消灭）。**
+
+① 出口 5 仍 `unmet`（真窗口 DOM 无断言）；② 上述 links → covered 缺口未修；
+③ HTTP 导入不写来源修订（第三十九件第五条）仍未定夺；④ `.vue` 不进测试链路、CSP 只到构建通过；
+⑤ Linux 默认并发下 `archive_coordination::commit` 仍随机 Busy（未定因，跨平台口径用串行全量）。
+
+📦 下次工程卡
+- 本次已交付：7.2（受理点 + 外调点分别注入，两码可辨）、7.3（C03 三态分列 + T05 更正追加）、
+  出口 4 改判 `met`（5 met / 1 unmet）、7.6 勾选、报告第六节（links → covered 缺口）、
+  档案第四十件。
+- 下次回来做什么：7.x 只剩出口 5 的真窗口那一半。三条路：① 引入 `@vue/test-utils` + jsdom 做
+  组件级 DOM 断言（改测试链路，需你点头）；② 起真 Tauri 窗口做冒烟（重，且 CI 上不稳）；
+  ③ 维持 `unmet` 并在 proposal 里把出口 5 降级说明。**这一步要你先定方向**，不自行选。
+- 若先不碰前端：`5.1` 余两条宿主化（`deploy-correct`、`upload`）与 `5.2` 只读子命令
+  （`open_existing_readonly`）是主线里能立刻推进的部分。
+- 需带来的材料：本档案 + `tasks.md` 第 7 章 + 报告第三/六节 + `docs/spec-notes/p0-support-matrix.md` §17。
+- 四个已知坑：① 改判前先勾任务，否则 `[G-1f]` 红；② 分发要求意图上的 `target_channel` 与已登记
+  渠道完全一致，否则 `FILE_UPLOAD_CHANNEL_MISMATCH`；③ 连接器观察必须先有来源修订行，否则 422
+  `SOURCE_REVISION_NOT_FOUND`；④ 目标判定停在第 0 道闸门时别急着改断言——先看是不是 links 建的目标。
+- 回访触发条件：出口 5 的方向定了，或用户要提交时回来（工作区未提交，十轮改动都在树里）。
+
+### 2026-12-01 第四十一件：真窗口冒烟开起来了，它做的第一件事是证明「提交」走不通
+
+**一、选了最重的那条路，就得先把「谁说了算」分清。**
+页面只回答「现在 DOM 长什么样」，**算不算通过由 Rust 侧判**。所以驱动里没有一句 `assert`，
+只有注入脚本、读回话、判超时；会话密钥的泄漏比对也在 Rust 侧做——把它交回页面去查，
+等于为了查泄漏再泄漏一次。这条分界决定了后面两处取证错误能被自己发现。
+
+**二、取证面错了两次，第一次错得很像真的。**
+第一版用 `eval` / `Function` 探针测 CSP，结果是「放行」。若照此写结论，就会宣布
+「CSP 在真窗口里没生效」——而实际上是**宿主注入的脚本与页面不在同一个 world**：
+注入侧 `eval` 一律放行，注入侧写的全局变量页面也读不到。第一版内联脚本探针用了跨 world
+的标记变量，于是把「读不到标记」误判成「脚本被拦」。
+改成「内联 `<script>` 能不能改到 DOM 属性」之后，两个方向才都对得上：原配置 `blocked`、
+`csp=null` 时 `allowed`。
+
+**三、夹具不手抠库，全部经产品入口。**
+`SqliteStore::open` 只做一件宿主不肯做的事（替不存在的库建 schema，与其它 e2e 同一个入口），
+其余全部真走：`bod serve --db … --bootstrap-admin` → `member add` / `operator add`（HTTP）→
+`channel register --db` → 用「导入 + `links`」预置一条带目标的跟踪项。第二次撞到 `401 BOD_API_DENIED`，
+原因是拿描述文件里的 `handshake_token` 当 Bearer——业务接口只认握手下发的 `session_key`，
+而这两个码长得一样，所以这一格必须握手，不能猜。
+
+**四、view 档 8 步全绿（实跑）。** `real_window_renders_three_screens_and_imports_an_assignment`
+**1 passed / 0 failed（5.28s）**：连接就绪（`spawned_by_desktop=false`，附着外部宿主）、三入口文案、
+交办导入（宿主发回 `dt-25997d04…`）、待我决定列表加载完成、交付物 **1 行**且点开有「目标详情」、
+内联脚本被 CSP 拦住、DOM（3415 字节）里没有会话密钥。
+
+**五、full 档当场红，红出来的是一处产品缺口。**
+`界面显示错误：DELIVERY_TARGET_NOT_IN_TRACKING`。同一份库里两行跟踪项对照——
+夹具用 `links` 建的那条有 1 行目标，**真窗口点「导入」建出的那条 0 行**。
+读代码即知：`submit_workbench_assignment` 把 `targets` 放进 `DeliveryImportRequest`，
+而 `import_artifact` 在装配命令时**根本没有 targets 这一项**，全函数不出现 `body.targets`。
+于是交办表单里填的「客户目标」在库里不存在，第 2 步必 422，第 3 步恒不可达。
+
+**六、出口 5 的判词变了，结论没变。**
+欠项从「没有 DOM 断言」变成「产品缺口」。`met` 只认做成了，不认点得开，所以仍是 `unmet`，
+仍是 **5 met / 1 unmet**。`full_submit_chain_from_the_window` 用 `#[ignore]` 挂着并写明原因——
+缺口一修就能立刻拿到「完整链跑通」的读数；删掉才是真丢证据。
+
+| 判断 | 上一版 | 这一版 |
+| --- | --- | --- |
+| 出口 5 欠什么 | 真窗口 DOM 断言 | 产品缺口：导入不写目标行 |
+| CSP | 只到「配置被接受」 | 真窗口实测拦截内联脚本 |
+| 会话密钥不进 DOM | 代码阅读 | 真窗口 3415 字节 DOM 实测未见 |
+
+**七、反证两条（实跑，均 rc=101，复原后转绿）。**
+① `csp` 改回 `null` → 「CSP 没有挡住页面里的内联脚本」；② 泄漏比对的针换成页面上必然存在的
+「bod 工作台」→ 「会话密钥出现在 DOM 里（DOM 长 3414 字节）」。顺带记一坑：给 `script-src` 加
+`'unsafe-inline'` **不会**让探针通过——Tauri 注入的 CSP 带 nonce，带 nonce 时 `unsafe-inline` 按规范失效。
+
+**八、读数（实跑）。**
+`cargo test --workspace` **2278 passed / 0 failed（66 套件）**（主工作区未改，与上一轮同数）·
+`window_smoke` view 档 **1/0（5.28s，8 步）** · 壳 `cargo clippy --all-targets -D warnings` **0**、
+`cargo fmt --check` clean · `verify --stage P0` 8 项 PASS（`[G-1e]` 桥接与 CSP、
+`[G-1f]` 出口 6 条 5 met / 1 unmet）· openspec **26**。
+
+**九、边界（未消灭）。**
+① 冒烟只在 Windows + WebView2 + 交互式会话可跑，**不进 CI**，覆盖到「渲染与接线」为止，
+不含 CSS 布局与像素；② `full` 档要 `--ignored` 才跑，且现在是红的（缺口未修）；
+③ 渠道登记只有 `--db` 一条路，且在宿主运行期也能写——与 ADR-0011「宿主唯一写者」的关系待定（报告第八节）；
+④ 导出那次后台全量曾挂 28 分钟无输出，改「写日志文件」后才推进——**输出捕获本身会卡**，不是编译卡。
+
+📦 下次工程卡
+- 本次已交付：7.7（真窗口冒烟：驱动 + 夹具 + view 档 8 步）、出口 5 判词更新（欠项=产品缺口）、
+  报告第一/三/七/八节、任务 7.7 勾选、档案第四十一件。
+- 下次回来做什么：先定**导入不建目标**修哪一档（① `import_artifact` 收到 targets 就建目标 /
+  ② 受理后自动走一次挂目标 / ③ 工作台补「挂目标」入口）。定了之后启用
+  `full_submit_chain_from_the_window`，出口 5 才可能改判。
+- 另三处旧的待定夺：`reconcile_send_intent` 缺 `StageRequirement::Release`、`accept_deploy_correction`
+  缺成员闸门、HTTP 导入不写来源修订（第三十九件第五条）。
+- 需带来的材料：本档案 + `tasks.md` 第 7 章 + 报告第一/七/八节 + `apps/desktop/shell/tests/window_smoke.rs`。
+- 四个已知坑：① 冒烟必须 `BOD_BIN` 指向真宿主二进制，否则夹具起不来；② 业务接口要 `session_key`
+  （握手拿），`handshake_token` 只用于握手；③ 宿主不替不存在的库建 schema；④ 后台跑全量别用命令替换
+  捕获输出，写文件再看。
+- 回访触发条件：导入建目标的修法定了，或用户要提交时回来（工作区未提交，十一轮改动在树里）。

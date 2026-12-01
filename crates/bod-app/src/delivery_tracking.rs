@@ -62,6 +62,11 @@ pub enum DeliveryError {
     TrackingNotFound(String),
     /// 资源版本无法表示为无符号版本号。
     InvalidVersion(i64),
+    /// 更正行里的 `affected_json` 不是 ID 数组。
+    ///
+    /// 单独一档而不是「跳过这一条」：时间线的全部价值是「一条都不能少」，
+    /// 静默跳过的结果是用户看到一份少了一条的历史，还以为那就是全部。
+    UnreadableCorrection(String),
 }
 
 impl DeliveryError {
@@ -76,6 +81,7 @@ impl DeliveryError {
             Self::EmptyManualEvidenceNote => "DELIVERY_MANUAL_EVIDENCE_WITHOUT_NOTE",
             Self::TrackingNotFound(_) => "DELIVERY_TRACKING_NOT_FOUND",
             Self::InvalidVersion(_) => "DELIVERY_INVALID_VERSION",
+            Self::UnreadableCorrection(_) => "DELIVERY_UNREADABLE_CORRECTION",
         }
     }
 
@@ -105,6 +111,9 @@ impl DeliveryError {
             }
             Self::TrackingNotFound(id) => format!("跟踪项 {id} 不存在"),
             Self::InvalidVersion(value) => format!("资源版本 {value} 不是正数"),
+            Self::UnreadableCorrection(detail) => {
+                format!("更正行的 affected 不是 ID 数组：{detail}")
+            }
         }
     }
 }
@@ -627,6 +636,77 @@ pub fn gaps_for(input: &CoverageInput, verdict: &CoverageVerdict) -> Vec<&'stati
             }
             gaps
         }
+    }
+}
+
+/// 目标详情需要的**原始事实**，不做判定。
+///
+/// 与 `TargetCoverageView` 分开：那个是「结论 + 依据」，这个是「结论所依据的三件事各自长什么样」。
+/// 交付物详情要把分发、验证、现场分列展示（规格：执行完成 / 测试通过 / 现场生效 MUST 分列），
+/// 而结论本身只有一个码，装不下三项。
+///
+/// 取最新观察的规则与 `coverage_input` **同一份**（`latest` / `rollback_wins`），
+/// 否则详情页说「现场已生效」而判定说「未观察」这种自相矛盾迟早出现。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetFactsView {
+    /// 制品修订与摘要：取最近一条带摘要的观察（部署观察与人工补证都可能携带）。
+    pub artifact_revision: Option<String>,
+    pub artifact_digest: Option<String>,
+    /// `observed` / `rolled-back` / `not-observed`。
+    pub deployment: &'static str,
+    pub deployment_revision: Option<String>,
+    pub deployment_observed_at: Option<String>,
+    /// 离线安装回执（人工补证）。`None` 表示没有这条证据，不是「没通过」。
+    pub installation: Option<InstallationReceipt>,
+    pub verification: VerificationConclusion,
+}
+
+/// 从观察序列抽出详情所需事实。**不判覆盖**，只回答「三件事各自的最新事实是什么」。
+pub fn target_facts(
+    observations: &[ObservationRow],
+    verification: VerificationConclusion,
+) -> TargetFactsView {
+    let deployed = latest(observations, ObservationKind::Deployment);
+    let rolled_back = latest(observations, ObservationKind::Rollback);
+    let deployment = match (deployed, rolled_back) {
+        (Some(deployed), Some(rolled_back)) if rollback_wins(rolled_back, deployed) => {
+            ("rolled-back", Some(rolled_back))
+        }
+        (Some(deployed), _) => ("observed", Some(deployed)),
+        (None, Some(rolled_back)) => ("rolled-back", Some(rolled_back)),
+        (None, None) => ("not-observed", None),
+    };
+    // 摘要取「最近一条带摘要的观察」，与 `coverage_input` 一致：只认部署观察会让
+    // 离线安装的制品永远显示为空，而它其实有摘要。
+    let with_digest = observations
+        .iter()
+        .filter(|observation| !observation.digest.trim().is_empty())
+        .max_by_key(|observation| (observation.observed_at_ms, observation.recorded_at_ms));
+    TargetFactsView {
+        artifact_revision: with_digest.and_then(|observation| {
+            observation
+                .artifact_revision
+                .clone()
+                .filter(|revision| !revision.trim().is_empty())
+        }),
+        artifact_digest: with_digest.map(|observation| observation.digest.clone()),
+        deployment: deployment.0,
+        deployment_revision: deployment
+            .1
+            .map(|observation| observation.revision.clone())
+            .filter(|revision| !revision.trim().is_empty()),
+        deployment_observed_at: deployment
+            .1
+            .map(|observation| observation.observed_at.clone()),
+        installation: latest(observations, ObservationKind::ManualEvidence).map(|observation| {
+            InstallationReceipt {
+                unit_id: String::new(),
+                by: observation.actor_id.clone(),
+                at: observation.observed_at.clone(),
+                authorized: observation.authorized,
+            }
+        }),
+        verification,
     }
 }
 

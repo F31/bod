@@ -71,8 +71,12 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
   `verification/gates.yaml` + `bod verify-index` + `xtask verify` 的 G-50 覆盖检查、
   P0 支持矩阵与已知限制、
   宿主控制面 `bod serve`（受保护握手/健康检查/授权停止，6 项单测 + 2 项真实子进程 e2e）、
-  `apps/workbench` 前端工作台（Vue 3.5 + Vite 6，`vue-tsc` 类型检查、`node --test` 8 例、
-  `vite build` 产出 `dist/`；ci/typecheck/test/build 四项实测通过）。
+  `apps/workbench` 前端工作台（Vue 3.5 + Vite 6，`vue-tsc` 类型检查、`node --test` 42 例、
+  `vite build` 产出 `dist/`；业务类型由
+  `cargo xtask workbench-dto` 从 `verification/openapi.json` 生成到 `src/generated/api.ts`，
+  70 个组件，`[G-1c]` 漂移 + `[G-1d]` 手抄两条守卫在 `xtask verify --stage P0`；
+  屏幕 3.1 交办与屏幕 3.2 待决都只走宿主 HTTP API，`host_session` 只交地址与凭据、不入界面；
+  屏幕 3.2 的请求体与宿主用例共用 `testdata/screen32-observe.json`）。
 - **已知限制**（P0 归档时如实保留，未作为 Supported 承诺）：桌面壳 `bundle.active=false` 未打安装包、
   图标为占位、未断言页面渲染内容；Tauri 窗口只覆盖关窗与进程退出，未覆盖系统关机/崩溃路径；
   前端证据仅 headless 与窗口启动，不含页面 DOM 断言。详见 `docs/spec-notes/p0-desktop.md` §2.4 与
@@ -790,6 +794,90 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
     `tokio` / `axum`；业务 handler 不得写成 `async fn`。Vue 3 由 ADR-0012 允许，仅进入
     `apps/workbench`，且排在写路由 `served` 之后；Rust crate 不得出现 vue/vite
     （`xtask verify --stage P0` 的 `[G-1b]` 守卫；内联与 `[dependencies.vue]` 表形式都拦）。
+
+33. **禁止在客户端手抄契约字段**：`apps/workbench` 的业务类型只能来自
+    `src/generated/api.ts`——它由 `cargo xtask workbench-dto` 从 `verification/openapi.json`
+    生成（`npm run gen:api`），字段**保持契约的 snake_case**，前端不做驼峰转换。
+    两条守卫在 `xtask verify --stage P0`：`[G-1c]` 生成物与契约逐字一致（改 DTO/路由后
+    不重生成即红，报错会指出第一处不同行的内容），`[G-1d]` 生成物之外不得声明与契约组件
+    同名的类型。生成物是**产物**：手改它，下一轮 `--check` 就红，改契约才是改法。
+    生成器遇到未实现的 schema 构造（`additionalProperties` 映射表、多类型联合、内联空对象、
+    悬空 `$ref`）一律报错，**不许回落 `any`**——回落 `any` 等于让「字段名写错也能编译」回来。
+    唯独 Tauri 命令面（如 `connection_status` / `host_session`）没有 HTTP 契约，其桥接形状
+    不属于本条，按 6.6 的桥接白名单收口；不得借「桥接」名义把业务字段搬进去。
+
+34. **浏览器直连宿主只对白名单来源开 CORS**：屏幕 3.1 起工作台在 WebView 里 fetch
+    产品接口（ADR-0012「屏幕只调用宿主 API」），所以 `host_guard::cors_origin` 只在
+    **恰好一个** Origin 且规范化后命中 `HostPolicy` 白名单时回显
+    `Access-Control-Allow-Origin` + `Vary: Origin`；**绝不允许 `*`**，也**不发**
+    `Access-Control-Allow-Credentials`。`OPTIONS` 预检在 `host_handshake::handle` 里
+    过完 Host/Origin 校验后立即短路，不进路由、不触发任何写；非白名单来源连预检都是 403
+    且不带 CORS 头。会话密钥只经 `host_session` 交到 WebView 内存，**不得**进 DOM、
+    日志或错误文案；`connection_status` 继续只回可公开事实。
+    已知边界（未消灭，不假装已解决）：桌面壳 `tauri.conf.json` 的 `csp` 已由 6.6 从
+    `null` 收紧为 `script-src 'self'` + `connect-src` 白名单（IPC 与 127.0.0.1/localhost），
+    注入脚本既不能内联执行、也不能把密钥发去别的主机；`[G-1e]` 守着它（退回 `null`、
+    缺 `script-src`、`script-src` 带 `unsafe` 都 FAIL）。**但真窗口仍未验证**
+    （6.6 只到「配置被接受且能构建」），所以这条仍列在已知限制里，直到 6.7 的真窗口断言跑过。
+
+35. **待决的动作码要分清「宿主有入口」与「本入口能派发」**：`POST /workbench/decisions/{id}`
+    只派发 `observe`（`delivery_api::submit_workbench_decision` 的 `match` 只有这一支）；
+    `draft` / `send` / `link-source` 各有自己的已实现路由，但从决策入口提交会回 422
+    `DECISION_ACTION_UNSUPPORTED`。`DecisionItem.available_actions` 是前者（宿主有入口）
+    的投影，**不是**后者。界面按 `screen32.ts` 的 `here` 分离：四个码都展示，只有
+    `observe` 可提交，其余写明去交办页——**不得**为了让按钮可点而在决策入口里加一支
+    绕过既有写入口的分支（ADR-0011 宿主唯一写者），也不得把宿主缺口藏起来只说「暂不可用」。
+
+36. **详情读投影不合成状态码，也不输出没有来源的字段**：交付物详情
+    （`GET /api/v1/workbench/deliverables/{id}`）按目标分列**分发受理 / 验证结论 / 现场观察**
+    三件事，任何一件都能独立成立——外部执行完成而现场仍是旧版时，合成一个状态码必然说谎。
+    「制品」「分发」「验证」「现场」四者的最新事实只在 `delivery_tracking::target_facts` 里算
+    一次，与覆盖判定共用同一份「最新观察」规则（`latest` / `rollback_wins`），
+    详情页不得自己再取一次最新。
+    本仓**没有**客户验收回执的存储，所以详情响应里没有「客户已使用」这类字段：
+    少一个字段好过给一个恒 `false` 的字段——后者会被读成「查过了，没有」。
+    更正时间线的「当时版本」取自**被更正的发送意图**（`text_revision` /
+    `evidence_revision`），不得用跟踪项今天的 `resource_version` 冒充；
+    意图不在快照里时输出 0 / 空串并由界面写「当时版本未知」。
+    可见性判定只有 `read_container` + `target_visible` 两处，与 `GET /delivery-tracking/{id}`
+    同源；一条目标都不可见时回 404，不回 200 空 `targets`（那等于承认「存在，但你没份」）。
+
+37. **原生桥接只许白名单，列表只认最后一次请求**：`apps/workbench` 能调到壳的只有两条
+    命令（`connection_status` / `host_session`），两条都只读。这条不靠自觉：
+    - 前端只有 `src/bridge.ts` 碰 `__TAURI_INTERNALS__`；业务文件（`api.ts`、`screens/*`、
+      `screen3*.ts`）里出现 `invoke` 或 `__TAURI_INTERNALS__` 即红，报错给出文件与命中词
+      （`bridge.test.ts` 的静态扫描）。
+    - 壳侧 `generate_handler![...]` 与前端 `BRIDGE_COMMANDS` 必须**集合相等**，且都落在
+      `xtask/src/bridge_guard.rs` 的 `ALLOWED` 里（`[G-1e]`）。只改一边也算漂移：
+      加了命令前端不知道、或前端白名单写了壳没有的命令，两侧都报错。
+      `apps/desktop/shell` 是**独立 workspace**（tauri 依赖图约 427 个包），
+      `cargo test --workspace` 根本不编译它，所以这条是壳侧唯一的门禁。
+    - 业务写（交办 / 草稿 / 提交 / 决定）一律走宿主 HTTP API。往白名单加命令等于扩大
+      授权，必须同步改 `ALLOWED` 并写清理由；`[G-1e]` 连「窗口层出现 `rusqlite` /
+      `Connection::open`」也拦，因为那意味着有人在窗口里开了第二个库。
+    - 列表与详情另有一条：**只认最后一次请求**（`src/latest.ts`）。先查 project-a（慢）、
+      再改成 project-b（快）时，a 后到的响应必须判 `stale` 并**整份丢弃**——
+      列表、总数、错误、`loading` 一律不写。三个屏幕各写一遍必然出现三种略有差别的实现，
+      差别只在竞态下暴露，所以判据只有一份。
+    - 界面上「当前视图」指**已提交**的项目（`committedProject`），不是输入框里的文字。
+      输入改了但没点刷新时如实显示两者不一致，不让「框里写 b、列表是 a」看起来是对的。
+
+38. **出口结论不能超出证据，矩阵不许自己升格**：`docs/reports/s1-zero-agent-workbench.md`
+    的六条出口与 `docs/spec-notes/p0-support-matrix.md` §17 都是**结论**，而结论是整份仓里
+    最容易在没人看的时候被改一个词的东西——把 `unmet` 改成 `ready`、把某行改成 `Supported`，
+    不会让任何测试变红。所以 `[G-1f]`（`xtask/src/exit_guard.rs`）把结论钉在三层证据上：
+    - **结论词只有 `met` / `unmet`。** `ready` / `Supported` / `done` / `verified` 不在词表，
+      写进去即 FAIL。要表达「已支持」请去改支持矩阵并过独立评审，不是改结论的措辞。
+    - **判 `met` 必须有产出它的任务。** 结论块里列的依赖任务（如 `7.1`）必须在 `tasks.md`
+      里已勾选；任务没勾却写 `met` 会红。出口不是靠一句话宣布的。
+    - **证据 token 必须解析得开。** 每个 token 要么是源码里的 `fn` / `mod` 名，要么是真实存在的
+      仓库相对路径；引用不存在的用例名会红，`unmet` 行同样要能解析——引错了也是撒谎。
+    - **矩阵 §17 不许出现 `Supported` 行**（proposal 出口条款），计数块必须与表格行数相等，
+      状态词只用 `Unverified` / `Planned`；空表同样红（空表也是「0 Supported」，那是假绿）。
+    - **两份文件同源**：报告必须写出矩阵当前的 `N Supported / M Unverified` 读数，改了矩阵
+      忘了改报告也算漂移。
+    - 关键理由：这三份文件不在任何 crate 的测试范围内，`cargo test --workspace` 读不到它们；
+      没有这条守卫，「结论」这一层在本仓没有任何门禁。
 
 ## 验证与完成规则
 

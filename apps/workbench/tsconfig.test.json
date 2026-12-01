@@ -6,5 +6,23 @@
     "rootDir": "src",
     "sourceMap": true
   },
-  "include": ["src/connection.ts", "src/connection.test.ts"]
+  "include": [
+    "src/connection.ts",
+    "src/connection.test.ts",
+    "src/api.ts",
+    "src/api.test.ts",
+    "src/bridge.ts",
+    "src/bridge.test.ts",
+    "src/latest.ts",
+    "src/latest.test.ts",
+    "src/listview.ts",
+    "src/listview.test.ts",
+    "src/result.ts",
+    "src/screen31.ts",
+    "src/screen31.test.ts",
+    "src/screen32.ts",
+    "src/screen32.test.ts",
+    "src/screen33.ts",
+    "src/screen33.test.ts"
+  ]
 }

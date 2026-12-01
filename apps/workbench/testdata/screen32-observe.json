@@ -1,0 +1,10 @@
+{
+  "action": "observe",
+  "expected_revision": "1",
+  "idempotency_key": "dec-coverage-trk-a-t-a",
+  "note": "复验：现场版本 3.5.2，界面已修复",
+  "observed_at": "2026-12-01T10:00:00Z",
+  "digest": null,
+  "revision": "",
+  "artifact_revision": null
+}

@@ -621,3 +621,44 @@ fn explicit_database_that_does_not_exist_fails_startup_without_creating_it() {
     assert!(!descriptor.exists(), "启动失败不得留下描述文件");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 桌面侧与 CLI 同一份结论：同一条跟踪项，HTTP 响应体与 `bod tracking --json` 逐字相同。
+///
+/// 两个入口不是各写一套投影——CLI 读的是同一个库、走的是同一个 `evaluate_read`，
+/// 所以这里比的是**整份 JSON**，不是几个字段。差一个字段、差一个缺口码都算不一致。
+/// 边界如实记：CLI 的**读**命令仍直接打开库（`--db`），只有写命令经宿主；
+/// 这条断言证明的是「同一份事实 → 同一份结论」，不是「读也走了 HTTP」。
+#[test]
+fn cli_and_http_agree_on_the_same_tracking_conclusion() {
+    let dir = temp_dir("cli-http-parity");
+    let db = dir.join("bod.db");
+    seed_database(&db);
+    seed_member(&db, HOST_PRINCIPAL);
+
+    let host = start_host("cli-parity-host", Some(&db));
+    let address = address_of(&host);
+    let key = session_key(&host, &address);
+
+    let (status, body) = get_tracking(&address, &key, "dt-host", "");
+    assert_eq!(status, 200, "宿主应可读：{body}");
+    let via_http: serde_json::Value = serde_json::from_str(&body).expect("HTTP 响应是 JSON");
+
+    let db_arg = db.to_string_lossy().to_string();
+    let (code, stdout, stderr) = run_cli(
+        HOST_PRINCIPAL,
+        &["tracking", "--db", &db_arg, "--id", "dt-host", "--json"],
+    );
+    assert_eq!(code, 0, "CLI 读应成功：{stderr}");
+    let via_cli: serde_json::Value = serde_json::from_str(&stdout).expect("CLI 输出是 JSON");
+
+    assert_eq!(via_cli, via_http, "两条入口的结论必须逐字相同");
+    // 逐字相等也可能是「两边都是空壳」——所以再钉一次这不是空响应。
+    assert_eq!(via_cli["tracking_id"], "dt-host");
+    assert_eq!(
+        via_cli["targets"].as_array().map(Vec::len),
+        Some(2),
+        "两个目标都要在：{via_cli}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

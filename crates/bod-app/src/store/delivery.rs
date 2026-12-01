@@ -386,6 +386,160 @@ pub(crate) fn tracking_view(
     }))
 }
 
+/// 6.5 交付物详情读路径：在 `tracking_view` 之上补三件事——每目标的原始事实、分发、更正。
+///
+/// 为什么另开一个函数而不是扩 `tracking_view`：那个视图是既有契约（`DeliveryTrackingView`），
+/// 目标项里没有制品/分发/验收的位置，塞进去要改契约；详情走独立端点，形状可以自由定。
+///
+/// 查询条数固定（视图 1 组 + 观察 1 + 验证 1 + 分发 1 + 意图 1 + 更正 1），不按目标数增长。
+pub(crate) fn delivery_detail_rows(
+    conn: &rusqlite::Connection,
+    company_id: &str,
+    tracking_id: &str,
+) -> Result<Option<crate::deliverable_detail::DetailRows>, StoreError> {
+    use crate::deliverable_detail::{CorrectionRecord, DetailRows, DispatchRecord, IntentRecord};
+
+    let Some(view) = tracking_view(conn, company_id, tracking_id)? else {
+        return Ok(None);
+    };
+
+    // 观察按目标分组后交给 `target_facts`：那里的「最新观察」规则与判定共用一份，
+    // 详情页与结论不会各说各的。
+    let mut stmt = conn.prepare(&format!(
+        "{OBSERVATION_SELECT} WHERE o.company_id = ?1 AND o.tracking_id = ?2
+         ORDER BY o.observed_at_ms DESC, o.recorded_at_ms DESC, o.observation_id DESC"
+    ))?;
+    let observations = stmt
+        .query_map(params![company_id, tracking_id], map_observation_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    let conclusions = delivery_verification_conclusions(conn, company_id, tracking_id)?;
+    let facts = view
+        .targets
+        .iter()
+        .map(|target| {
+            let related: Vec<_> = observations
+                .iter()
+                .filter(|observation| observation.target_id == target.target.target_id)
+                .cloned()
+                .collect();
+            let conclusion = conclusions
+                .get(&target.target.target_id)
+                .copied()
+                .unwrap_or(VerificationConclusion::Unknown);
+            crate::delivery_tracking::target_facts(&related, conclusion)
+        })
+        .collect();
+
+    // 分发：评审状态左连接。没有评审行时分发仍要出现——「已受理但还没评审」是事实。
+    let mut stmt = conn.prepare(
+        "SELECT d.dispatch_id, d.target_id, d.artifact_revision, d.channel, d.accepted_by,
+                d.created_at_ms, COALESCE(r.status, 'prepared'), COALESCE(r.block_reason, '')
+           FROM delivery_dispatches d
+           LEFT JOIN delivery_dispatch_reviews r
+             ON r.company_id = d.company_id AND r.dispatch_id = d.dispatch_id
+          WHERE d.company_id = ?1 AND d.tracking_id = ?2
+          ORDER BY d.created_at_ms ASC, d.dispatch_id ASC",
+    )?;
+    let dispatches = stmt
+        .query_map(params![company_id, tracking_id], |row| {
+            Ok(DispatchRecord {
+                dispatch_id: row.get(0)?,
+                target_id: row.get(1)?,
+                artifact_revision: row.get(2)?,
+                channel: row.get(3)?,
+                accepted_by: row.get(4)?,
+                accepted_at_ms: row.get(5)?,
+                review_status: row.get(6)?,
+                review_block_reason: row.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut stmt = conn.prepare(
+        "SELECT send_intent_id, target_channel, text_revision, evidence_revision,
+                status, block_reason, accepted_by, created_at_ms
+           FROM delivery_send_intents
+          WHERE company_id = ?1 AND tracking_id = ?2
+          ORDER BY created_at_ms ASC, send_intent_id ASC",
+    )?;
+    let intents = stmt
+        .query_map(params![company_id, tracking_id], |row| {
+            Ok(IntentRecord {
+                send_intent_id: row.get(0)?,
+                target_channel: row.get(1)?,
+                text_revision: row.get::<_, i64>(2)?.max(0) as u64,
+                evidence_revision: row.get(3)?,
+                status: row.get(4)?,
+                block_reason: row.get(5)?,
+                accepted_by: row.get(6)?,
+                created_at_ms: row.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut stmt = conn.prepare(
+        "SELECT correction_id, previous_send_intent_id, operation, reason, affected_json,
+                replacement_draft_id, created_by, decided_at, created_at_ms
+           FROM delivery_corrections
+          WHERE company_id = ?1 AND tracking_id = ?2
+          ORDER BY decided_at ASC, correction_id ASC",
+    )?;
+    let mut corrections = Vec::new();
+    for row in stmt.query_map(params![company_id, tracking_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, i64>(8)?,
+        ))
+    })? {
+        let (
+            correction_id,
+            previous_send_intent_id,
+            operation,
+            reason,
+            affected_json,
+            replacement_draft_id,
+            created_by,
+            decided_at,
+            created_at_ms,
+        ) = row?;
+        // 存的是 target_id 数组。解析失败不静默跳过——跳过等于把一条更正从时间线里抹掉，
+        // 而时间线的全部价值就在「一条都不能少」。让读取直接失败更诚实。
+        let affected: Vec<String> = serde_json::from_str(&affected_json).map_err(|err| {
+            StoreError::Delivery(
+                crate::delivery_tracking::DeliveryError::UnreadableCorrection(format!(
+                    "更正 {correction_id}：{err}"
+                )),
+            )
+        })?;
+        corrections.push(CorrectionRecord {
+            correction_id,
+            previous_send_intent_id,
+            operation,
+            reason,
+            affected,
+            replacement_draft_id,
+            created_by,
+            decided_at,
+            created_at_ms,
+        });
+    }
+
+    Ok(Some(DetailRows {
+        view,
+        facts,
+        dispatches,
+        intents,
+        corrections,
+    }))
+}
+
 /// 三证投影的读路径（v1.3.3 §一之一；阶段 3）。固定 4—5 条查询，不写库、不产生审计。
 ///
 /// 三组证据各查各的，**不做任何交叉推断**：某一组在，不能替另一组补上。
@@ -871,6 +1025,15 @@ impl SqliteStore {
         tracking_id: &str,
     ) -> Result<Option<TrackingView>, StoreError> {
         tracking_view(&self.conn, company_id, tracking_id)
+    }
+
+    /// 交付物详情（6.5）。包装自由函数，与 `delivery_tracking_view` 同样的分层。
+    pub fn delivery_detail_rows(
+        &self,
+        company_id: &str,
+        tracking_id: &str,
+    ) -> Result<Option<crate::deliverable_detail::DetailRows>, StoreError> {
+        delivery_detail_rows(&self.conn, company_id, tracking_id)
     }
 
     /// 列出某 Company 的跟踪项与目标数量。

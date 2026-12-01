@@ -92,6 +92,16 @@ pub trait TrackingRead: Send + Sync {
         tracking_id: &str,
     ) -> Result<Option<crate::delivery_tracking::TrackingView>, StageFactsError>;
 
+    /// 交付物详情（6.5 屏幕 3.3–3.4）。默认 `None`：测试替身不必为了编译实现它，
+    /// 而 `None` 在 HTTP 上就是 404——不会默默给出一份空详情。
+    fn deliverable_detail(
+        &self,
+        _company_id: &str,
+        _tracking_id: &str,
+    ) -> Result<Option<crate::deliverable_detail::DetailRows>, StageFactsError> {
+        Ok(None)
+    }
+
     /// 列出本公司跟踪项（有界）。默认空：测试替身不必实现列表。
     fn list_tracking(
         &self,
@@ -829,6 +839,51 @@ fn read_workbench_deliverables(
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
     read_workbench(server, endpoint, WorkbenchKind::Deliverables)
+}
+
+/// `GET /api/v1/workbench/deliverables/{id}`（6.5 屏幕 3.3–3.4）。
+///
+/// 与列表端点同一套授权：容器可见性 + 目标粒度**都在 `deliverable_detail::project` 里**，
+/// 这里只负责装配事实与把「看不见」映射成 404。看不见与不存在同答——回 200 空 targets
+/// 会泄漏「这条记录存在，只是里面没有你的目标」。
+fn read_workbench_deliverable_detail(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    use crate::deliverable_detail::DetailHidden;
+    use crate::domain::{DomainId, Scope};
+
+    let Some(actor) = server.delivery_actor() else {
+        return Err(deny(RecordRejection::ApiDenied));
+    };
+    let Some(reader) = server.tracking_read() else {
+        return Err(deny(RecordRejection::ApiDenied));
+    };
+    let Some(tracking_id) = endpoint.param("id") else {
+        return Err(deny(RecordRejection::NotFound));
+    };
+    let facts = reader
+        .stage_facts(&actor.company_id, &actor.principal)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    if facts.revoked_at_revision.is_some() {
+        return Err(deny(RecordRejection::ApiDenied));
+    }
+    let Some(rows) = reader
+        .deliverable_detail(&actor.company_id, tracking_id)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?
+    else {
+        return Err(deny(RecordRejection::NotFound));
+    };
+    let scope = Scope {
+        company_id: DomainId::new(actor.company_id.as_str()),
+        project_id: Some(DomainId::new(rows.view.tracking.project_id.as_str())),
+        issue_id: None,
+    };
+    match crate::deliverable_detail::project(&facts, &actor.principal, &rows, &scope) {
+        Ok(detail) => json_ok(&detail),
+        Err(DetailHidden) => Err(deny(RecordRejection::NotFound)),
+    }
 }
 
 fn read_workbench(
@@ -2653,6 +2708,30 @@ static ROUTES: &[Route<HostServer>] = &[
             status: crate::http_router::Implementation::Served,
         },
         handler: read_workbench_deliverables,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/api/v1/workbench/deliverables/{id}",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体（6.5 屏幕 3.3–3.4）。按当前授权过滤：客户协作者只见本客户的目标，\
+               一条都不可见时回 BOD_NOT_FOUND（与不存在同答）。三件事分列输出——分发受理、验证结论、\
+               现场观察，不合成单一状态码；更正时间线保留每条当时的证据版本。\
+               不提供「客户已使用」的验收回执：本仓没有该来源，缺字段好过恒 false 的字段",
+        contract: Contract {
+            summary: "读取一个跟踪项按目标分列的交付详情与更正时间线",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "每个可见目标：制品、分发受理、验证结论、现场观察与安装回执；另有更正时间线与待对账条目",
+                Some(ContractBody::json(
+                    "DeliverableDetail",
+                    crate::openapi::schema_of::<crate::deliverable_detail::DeliverableDetail>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: read_workbench_deliverable_detail,
     },
     Route {
         method: Method::Post,
@@ -4512,6 +4591,7 @@ mod tests {
             (Method::Get, "/api/v1/workbench/decisions"),
             (Method::Post, "/api/v1/workbench/decisions/{id}"),
             (Method::Get, "/api/v1/workbench/deliverables"),
+            (Method::Get, "/api/v1/workbench/deliverables/{id}"),
             (Method::Post, "/api/v1/delivery-observations"),
             (Method::Post, "/api/v1/feedback-receipts/{id}/drafts"),
             (
@@ -5661,6 +5741,21 @@ mod tests {
                 .unwrap_or(0)
         ));
         let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store));
+        register_local_channel(&port, dest);
+        let server = HostServer::bind("127.0.0.1:0", &descriptor, 0)
+            .expect("应可绑定")
+            .with_writable_delivery(port.clone(), port.clone(), actor("user-dev"));
+        (server, port)
+    }
+
+    /// 登记一条本地文件渠道：目的地身份绑定在登记这一刻的目录上。
+    ///
+    /// 抽成函数不是为了少写几行——V01 要证明「经已登记渠道分发」，而登记这一步
+    /// 在分发夹具与 V01 夹具里必须**完全同一套**，否则两边测的就不是同一条渠道。
+    fn register_local_channel(
+        port: &crate::store::read_port::StoreTrackingRead,
+        dest: &std::path::Path,
+    ) {
         port.with_store_mut(|store| {
             let principal = crate::authorization::Principal {
                 id: crate::domain::DomainId::new("user-dev"),
@@ -5693,10 +5788,6 @@ mod tests {
             Ok(())
         })
         .expect("渠道登记应成功");
-        let server = HostServer::bind("127.0.0.1:0", &descriptor, 0)
-            .expect("应可绑定")
-            .with_writable_delivery(port.clone(), port.clone(), actor("user-dev"));
-        (server, port)
     }
 
     fn dispatch_body() -> serde_json::Value {
@@ -5722,7 +5813,9 @@ mod tests {
         .map(json_of)
     }
 
-    fn draft_then_send(server: &HostServer) -> String {
+    /// 只走草稿这一步。受理点取证要在「草稿已在、意图还没建」的中间态撤权，
+    /// 所以「存草稿」与「发送」必须能分开调——复制一份草稿请求就成了第二条路径。
+    fn draft_only(server: &HostServer) -> (String, u64, String) {
         let (status, draft) = json_of(
             create_tracking_draft(
                 server,
@@ -5742,28 +5835,46 @@ mod tests {
             .expect("草稿应可保存"),
         );
         assert_eq!(status, 200, "{draft}");
-        let draft_id = draft["draft_id"].as_str().expect("草稿 ID").to_string();
-        let revision = draft["revision"].as_u64().expect("草稿修订");
-        let evidence = draft["evidence_revision"]
-            .as_str()
-            .expect("证据修订")
-            .to_string();
-        let (status, sent) = json_of(
-            send_tracking_draft(
-                server,
-                post_endpoint(
-                    &format!("/api/v1/feedback-receipts/tracking-1/drafts/{draft_id}/send"),
-                    vec![("id", "tracking-1".to_string()), ("draft_id", draft_id)],
-                    serde_json::json!({
-                        "text_revision": revision,
-                        "evidence_revision": evidence,
-                        "target_channel": CHANNEL,
-                        "idempotency_key": "k-send-1"
-                    }),
-                ),
-            )
-            .expect("发送应受理"),
-        );
+        (
+            draft["draft_id"].as_str().expect("草稿 ID").to_string(),
+            draft["revision"].as_u64().expect("草稿修订"),
+            draft["evidence_revision"]
+                .as_str()
+                .expect("证据修订")
+                .to_string(),
+        )
+    }
+
+    fn send_draft_json(
+        server: &HostServer,
+        draft_id: &str,
+        revision: u64,
+        evidence: &str,
+        key: &str,
+    ) -> Result<(u16, serde_json::Value), RouteError> {
+        send_tracking_draft(
+            server,
+            post_endpoint(
+                &format!("/api/v1/feedback-receipts/tracking-1/drafts/{draft_id}/send"),
+                vec![
+                    ("id", "tracking-1".to_string()),
+                    ("draft_id", draft_id.to_string()),
+                ],
+                serde_json::json!({
+                    "text_revision": revision,
+                    "evidence_revision": evidence,
+                    "target_channel": CHANNEL,
+                    "idempotency_key": key
+                }),
+            ),
+        )
+        .map(json_of)
+    }
+
+    fn draft_then_send(server: &HostServer) -> String {
+        let (draft_id, revision, evidence) = draft_only(server);
+        let (status, sent) = send_draft_json(server, &draft_id, revision, &evidence, "k-send-1")
+            .expect("发送应受理");
         assert_eq!(status, 200, "{sent}");
         assert_eq!(sent["delivery_status"], "unknown");
         sent["send_intent_id"]
@@ -5816,6 +5927,76 @@ mod tests {
             dest_names(&dest).is_empty(),
             "被拒时不得写出：{:?}",
             dest_names(&dest)
+        );
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// T04 第一时点：受理点自己就挡住了——撤权发生在「草稿已在、意图还没建」之间。
+    ///
+    /// 与第二时点（`http_dispatch_after_revoke_writes_no_dest_file`）配成一对：两处都挡，
+    /// 但**不是同一个码**。受理点的拒绝由 `StageRequirement::Release` 给出
+    /// （`SEND_NOT_RELEASE_OPERATOR`），外调点的拒绝由已登记渠道的发布操作人名单给出
+    /// （`FILE_UPLOAD_UNAUTHORIZED`）。两处共用一个码，事后翻审计就分不清
+    /// 「根本没受理」和「受理了但没发出去」——这两件事的下一步完全不同。
+    #[test]
+    fn send_after_revoke_creates_no_intent_and_writes_no_dest_file() {
+        let dest = dest_dir();
+        let (server, port) = writable_dispatch_mount(&dest);
+        let (draft_id, revision, evidence) = draft_only(&server);
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "UPDATE release_operators SET active = 0 WHERE company_id = 'company-1'",
+            )
+        })
+        .expect("撤权应可写入");
+
+        let err = match send_draft_json(&server, &draft_id, revision, &evidence, "k-accept-denied")
+        {
+            Err(err) => err,
+            Ok((_, value)) => panic!("撤权后不得受理发送：{value}"),
+        };
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "SEND_NOT_RELEASE_OPERATOR");
+        assert!(
+            dest_names(&dest).is_empty(),
+            "受理点被拒时不得写出：{:?}",
+            dest_names(&dest)
+        );
+        assert_eq!(
+            count_rows(&port, "delivery_send_intents"),
+            0,
+            "受理点被拒时一行意图都不该有"
+        );
+
+        // 被拒那一次不能留下幂等记录。换个 key 能再发不算证据（本来就没人占这个 key）；
+        // 只有**同一个 key** 重放时 `replayed=false` 才说明前一次真的什么都没写。
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "UPDATE release_operators SET active = 1 WHERE company_id = 'company-1'",
+            )
+        })
+        .expect("恢复权限应可写入");
+        let (status, sent) =
+            send_draft_json(&server, &draft_id, revision, &evidence, "k-accept-denied")
+                .expect("恢复后应可受理");
+        assert_eq!(status, 200, "{sent}");
+        assert_eq!(sent["replayed"], false, "被拒那次不该留下幂等记录");
+        assert_eq!(
+            count_rows(&port, "delivery_send_intents"),
+            1,
+            "恢复后只应有一条意图"
+        );
+        let intent = sent["send_intent_id"]
+            .as_str()
+            .expect("意图 ID")
+            .to_string();
+        let (status, receipt) =
+            dispatch_json(&server, &intent, dispatch_body()).expect("外调应成功");
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(
+            dest_names(&dest),
+            vec![format!("{intent}.txt")],
+            "恢复后这一条正好写出一个文件"
         );
         let _ = std::fs::remove_dir_all(&dest);
     }
@@ -6088,12 +6269,24 @@ mod tests {
         text: &str,
         send_key: &str,
     ) -> (String, String) {
+        draft_then_send_on(server, "tracking-1", customer_id, text, send_key)
+    }
+
+    /// 在指定跟踪项上对某个客户做「草稿 + 发送」。V01 的跟踪项是导入时生成的，
+    /// 拿不到固定的 `tracking-1`，所以路径必须参数化而不是复制一份。
+    fn draft_then_send_on(
+        server: &HostServer,
+        tracking_id: &str,
+        customer_id: &str,
+        text: &str,
+        send_key: &str,
+    ) -> (String, String) {
         let (status, draft) = json_of(
             create_tracking_draft(
                 server,
                 post_endpoint(
-                    "/api/v1/feedback-receipts/tracking-1/drafts",
-                    vec![("id", "tracking-1".to_string())],
+                    &format!("/api/v1/feedback-receipts/{tracking_id}/drafts"),
+                    vec![("id", tracking_id.to_string())],
                     serde_json::json!({
                         "target": {"customer_id": customer_id, "environment": "prod"},
                         "purpose": "fixed-notice",
@@ -6117,15 +6310,17 @@ mod tests {
             send_tracking_draft(
                 server,
                 post_endpoint(
-                    &format!("/api/v1/feedback-receipts/tracking-1/drafts/{draft_id}/send"),
+                    &format!("/api/v1/feedback-receipts/{tracking_id}/drafts/{draft_id}/send"),
                     vec![
-                        ("id", "tracking-1".to_string()),
+                        ("id", tracking_id.to_string()),
                         ("draft_id", draft_id.clone()),
                     ],
                     serde_json::json!({
                         "text_revision": revision,
                         "evidence_revision": evidence,
-                        "target_channel": "channel-local",
+                        // 分发要按已登记渠道复核：意图上的渠道与登记的那条对不上会被拒
+                        // （FILE_UPLOAD_CHANNEL_MISMATCH），所以这里直接用登记的那个 ID。
+                        "target_channel": CHANNEL,
                         "idempotency_key": send_key
                     }),
                 ),
@@ -7033,6 +7228,55 @@ mod tests {
         assert_eq!(count_rows(&port, "delivery_observations"), observations + 1);
     }
 
+    /// 6.4：屏幕 3.2 装配出的请求体，喂给 4.2/4.3 同一夹具的提交入口必须被受理。
+    ///
+    /// 请求体来自 `apps/workbench/testdata/screen32-observe.json`——正是前端用例
+    /// `screen32.test.ts` 断言的同一份文本。两边共用一个文件，字段改名时不会各测各的绿：
+    /// 前端改了字段名，`WorkbenchDecisionRequest` 的 `deny_unknown_fields` 在这里就报错。
+    #[test]
+    fn workbench_decision_accepts_the_workbench_request_body() {
+        const BODY: &str = include_str!("../../../apps/workbench/testdata/screen32-observe.json");
+        let (server, port) = writable_list_mount("user-dev");
+        let before = get_list(&server, "/api/v1/workbench/decisions");
+        assert_eq!(
+            before["items"][0]["id"], "coverage:trk-a:t-a",
+            "夹具变了：屏幕 3.2 的那份请求体是按这条待决装配的"
+        );
+        assert_eq!(
+            before["items"][0]["expected_revision"], "1",
+            "夹具的修订变了：请求体里的 expected_revision 要一起改"
+        );
+        let body: serde_json::Value = serde_json::from_str(BODY).expect("请求体应是合法 JSON");
+        let observations = count_rows(&port, "delivery_observations");
+
+        let (status, receipt) = post_decision(&server, "coverage:trk-a:t-a", body)
+            .expect("屏幕 3.2 装配的请求体应被受理");
+        assert_eq!(status, 200);
+        assert_eq!(receipt["action"], "observe");
+        assert_eq!(receipt["replayed"], false);
+        assert_eq!(receipt["dispatched"], true);
+        assert_eq!(count_rows(&port, "delivery_observations"), observations + 1);
+
+        // 备注与观察时刻原样落库：界面写的「什么时候看到的」不能被宿主收文时刻替换。
+        let stored: String = port
+            .with_store_mut(|store| {
+                store
+                    .read_connection()
+                    .query_row(
+                        "SELECT note || '|' || observed_at FROM delivery_observations
+                         WHERE source_ref = 'workbench-decision:coverage:trk-a:t-a'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("补证应落库");
+        assert_eq!(
+            stored,
+            "复验：现场版本 3.5.2，界面已修复|2026-12-01T10:00:00Z"
+        );
+    }
+
     /// 评审 CR-001：经 HTTP 提交的补证必须把**版本**原样落库。
     ///
     /// 之前这一行把 `digest` 填进 `revision`，于是「同一版本两份摘要」这条判据
@@ -7184,6 +7428,1006 @@ mod tests {
         let list = get_list(&server, "/api/v1/workbench/assignments");
         assert_eq!(list["total"], 1);
         assert_eq!(list["items"][0]["tracking_id"], tracking_id);
+    }
+
+    /// 屏幕 3.1 的草稿入口。返回 `(draft_id, revision, evidence_revision)`。
+    fn save_draft_with_text(server: &HostServer, text: &str) -> (String, u64, String) {
+        let (status, draft) = json_of(
+            create_tracking_draft(
+                server,
+                post_endpoint(
+                    "/api/v1/feedback-receipts/tracking-1/drafts",
+                    vec![("id", "tracking-1".to_string())],
+                    serde_json::json!({
+                        "target": {"customer_id": "customer-a", "environment": "prod"},
+                        "purpose": "fixed-notice",
+                        "evidence_revision": "",
+                        "references": [],
+                        "gaps": [],
+                        "text": text
+                    }),
+                ),
+            )
+            .expect("草稿应可保存"),
+        );
+        assert_eq!(status, 200, "{draft}");
+        (
+            draft["draft_id"].as_str().expect("草稿 ID").to_string(),
+            draft["revision"].as_u64().expect("草稿修订"),
+            draft["evidence_revision"]
+                .as_str()
+                .expect("证据修订")
+                .to_string(),
+        )
+    }
+
+    /// 6.3 判据一：保存草稿后 outbox 为 0。
+    ///
+    /// 「草稿未提交」不能靠界面上的文案保证，只能靠这张表仍是空的。发送意图表一起断言：
+    /// 草稿若顺手登记了意图，outbox 为 0 也可能只是还没派发。
+    #[test]
+    fn http_draft_save_leaves_outbox_and_intents_empty() {
+        let (server, port) = writable_correction_mount();
+        let before = count_rows(&port, "delivery_drafts");
+        let (draft_id, revision, _) = save_draft_with_text(&server, "初稿：已按约定修复");
+        assert!(!draft_id.is_empty());
+        assert!(revision >= 1, "草稿应有修订号：{revision}");
+        assert_eq!(
+            count_rows(&port, "delivery_drafts"),
+            before + 1,
+            "草稿必须真的落库，否则「未提交」无从谈起"
+        );
+        assert_eq!(
+            count_rows(&port, "delivery_send_intents"),
+            0,
+            "保存草稿不得登记发送意图"
+        );
+        assert_eq!(
+            count_rows(&port, "outbox_deliveries"),
+            0,
+            "保存草稿不得产生出站行"
+        );
+    }
+
+    /// 6.3 判据二：提交走 HTTP 幂等键，同键重放返回首次受理。
+    #[test]
+    fn http_draft_send_replays_on_the_same_idempotency_key() {
+        let (server, port) = writable_correction_mount();
+        let (draft_id, revision, evidence) = save_draft_with_text(&server, "已按约定修复");
+        let body = serde_json::json!({
+            "text_revision": revision,
+            "evidence_revision": evidence,
+            "target_channel": "channel-local",
+            "idempotency_key": "k-http-send-1"
+        });
+        let send = |payload: serde_json::Value| {
+            json_of(
+                send_tracking_draft(
+                    &server,
+                    post_endpoint(
+                        &format!("/api/v1/feedback-receipts/tracking-1/drafts/{draft_id}/send"),
+                        vec![
+                            ("id", "tracking-1".to_string()),
+                            ("draft_id", draft_id.clone()),
+                        ],
+                        payload,
+                    ),
+                )
+                .expect("发送应受理"),
+            )
+        };
+
+        let (status, first) = send(body.clone());
+        assert_eq!(status, 200, "{first}");
+        assert_eq!(first["replayed"], false, "首次不得标成重放：{first}");
+        assert_eq!(count_rows(&port, "delivery_send_intents"), 1);
+        assert_eq!(count_rows(&port, "outbox_deliveries"), 1);
+
+        let (status, second) = send(body);
+        assert_eq!(status, 200, "{second}");
+        assert_eq!(
+            second["replayed"], true,
+            "同键必须落回首次受理，而不是再发一次：{second}"
+        );
+        assert_eq!(
+            second["send_intent_id"], first["send_intent_id"],
+            "重放要给同一个意图 ID，否则调用方无法拿它去对账"
+        );
+        assert_eq!(
+            count_rows(&port, "delivery_send_intents"),
+            1,
+            "重放不得追加意图"
+        );
+        assert_eq!(
+            count_rows(&port, "outbox_deliveries"),
+            1,
+            "重放不得追加出站行"
+        );
+    }
+
+    /// 6.3：交办提交也走同一套幂等语义。响应没有 `replayed`，用 `created` 与行数判。
+    #[test]
+    fn http_assignment_replays_on_the_same_idempotency_key() {
+        let (server, port) = writable_mount();
+        let body = serde_json::json!({
+            "kind": "import-artifact",
+            "project_id": "project-1",
+            "idempotency_key": "k-assign-replay",
+            "source": {
+                "connection_id": "gh-1",
+                "object_type": "pull-request",
+                "object_id": "PR_kw318",
+                "url": "acme/web#318",
+                "observed_at": "2026-11-29T12:00:00Z"
+            },
+            "targets": [{"customer_id": "acme", "environment": "prod"}],
+            "acceptance": "登录偶发 500"
+        });
+        let (status, first) = post_assignment(&server, body.clone()).expect("首次导入应成功");
+        assert_eq!(status, 200);
+        assert_eq!(first["created"], true);
+        let tracking = count_rows(&port, "delivery_tracking");
+
+        let (status, second) = post_assignment(&server, body).expect("重放应成功");
+        assert_eq!(status, 200);
+        assert_eq!(second["created"], false, "同键重放不是新建：{second}");
+        assert_eq!(
+            second["tracking_id"], first["tracking_id"],
+            "重放要给同一个宿主引用"
+        );
+        assert_eq!(second["version"], first["version"], "重放不得推进版本");
+        assert_eq!(
+            count_rows(&port, "delivery_tracking"),
+            tracking,
+            "重放不得追加跟踪项"
+        );
+        assert_eq!(count_rows(&port, "outbox_deliveries"), 0, "导入不是出站");
+    }
+
+    // -----------------------------------------------------------------------
+    // 6.5 交付物详情（屏幕 3.3–3.4）
+    // -----------------------------------------------------------------------
+
+    /// 两客户共享同一跟踪项；甲有分发 + 现场观察 + 验证通过，乙只有一条旧的部署观察。
+    ///
+    /// 甲、乙刻意共享同一个制品修订 `rev-1`：规格要求「同一制品被两个目标引用时，
+    /// 各目标的验收与回执独立呈现」，共享制品才测得出「结论没被对方传染」。
+    fn store_with_detail() -> crate::store::SqliteStore {
+        let store = crate::store::SqliteStore::in_memory(&config()).expect("内存库应可打开");
+        store
+            .execute_batch_for_test(
+                "INSERT INTO delivery_tracking (
+                     tracking_id, company_id, project_id, title, resource_version,
+                     created_at_ms, updated_at_ms)
+                 VALUES ('tracking-1', 'company-1', 'project-1', '共享制品的交付', 5, 1000, 1000);
+                 INSERT INTO delivery_targets (
+                     target_id, company_id, tracking_id, customer_id, environment,
+                     acceptance, switch_state, population_known, created_at_ms, updated_at_ms)
+                 VALUES
+                   ('target-a', 'company-1', 'tracking-1', 'customer-a', 'prod',
+                    '验收条款：现场可用', 'synced', 1, 1000, 1000),
+                   ('target-b', 'company-1', 'tracking-1', 'customer-b', 'prod',
+                    '验收条款：现场可用', 'synced', 1, 1000, 1000);
+                 INSERT INTO delivery_observations (
+                     observation_id, company_id, tracking_id, target_id, kind, source_kind,
+                     source_ref, revision, digest, artifact_revision, actor_id, authorized,
+                     observed_at, observed_at_ms, recorded_at_ms)
+                 VALUES
+                   ('obs-a', 'company-1', 'tracking-1', 'target-a', 'deployment', 'connector',
+                    'conn-a', 'rev-a', 'sha256:aaa', 'rev-1', 'user-dev', 1,
+                    '2026-11-20T00:00:00Z', 1000, 1000),
+                   ('obs-b', 'company-1', 'tracking-1', 'target-b', 'deployment', 'connector',
+                    'conn-b', 'rev-b', 'sha256:aaa', 'rev-1', 'user-dev', 1,
+                    '2026-11-18T00:00:00Z', 900, 900);
+                 INSERT INTO verification_records (record_id, company_id, revision_id, state,
+                     actor_id, reason, evidence_refs, verification_rules, environment, observed_at_ms)
+                 VALUES ('vr-1', 'company-1', 'rev-1', 'verified', 'ci', '', '[]', 'smoke', 'prod', 1001);
+                 INSERT INTO delivery_dispatches (
+                     dispatch_id, company_id, project_id, tracking_id, target_id,
+                     artifact_revision, verdict, verdict_evidence_revision, channel,
+                     dest_environment, dest_identity, accepted_by, created_at_ms)
+                 VALUES ('disp-a', 'company-1', 'project-1', 'tracking-1', 'target-a',
+                         'rev-1', 'covered', 'rev-1', 'deploy', 'prod', 'deploy-bot',
+                         'user-dev', 2000);
+                 INSERT INTO delivery_drafts (
+                     draft_id, company_id, tracking_id, target_id, purpose, status, revision,
+                     evidence_revision, recipients_json, references_json, gaps_json, text,
+                     summary, authored_by, created_at_ms, updated_at_ms)
+                 VALUES ('draft-1', 'company-1', 'tracking-1', 'target-a', 'fixed-notice', 'draft',
+                         2, 'rev-1', '[]', '[]', '[]', '已修复', '修复通知', 'user-dev', 1500, 1500);
+                 INSERT INTO delivery_send_intents (
+                     send_intent_id, company_id, tracking_id, draft_id, target_channel,
+                     text_revision, evidence_revision, status, accepted_by, created_at_ms,
+                     updated_at_ms)
+                 VALUES ('si-1', 'company-1', 'tracking-1', 'draft-1', 'deploy',
+                         2, 'rev-1', 'prepared', 'user-dev', 1600, 1600);
+                 INSERT INTO delivery_corrections (
+                     correction_id, company_id, tracking_id, previous_send_intent_id,
+                     operation, reason, affected_json, coverage, replacement_draft_id,
+                     created_by, correlation_id, decided_at, created_at_ms)
+                 VALUES ('cor-1', 'company-1', 'tracking-1', 'si-1', 'withdraw',
+                         '依据撤回：现场是旧版', '[\"target-a\"]', 'partial', '',
+                         'user-dev', 'corr-1', '2026-11-21T00:00:00Z', 2100),
+                        ('cor-2', 'company-1', 'tracking-1', 'si-1', 'supersede',
+                         '改用新依据重发', '[\"target-a\"]', 'partial', 'draft-1',
+                         'user-dev', 'corr-2', '2026-11-22T00:00:00Z', 2200);
+                 INSERT INTO project_members (
+                     company_id, project_id, principal_id, kind, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'project-1', 'user-dev', 'user', 1, 1, 1000);
+                 INSERT INTO customer_bindings (
+                     company_id, principal_id, customer_id, revision, active, updated_at_ms)
+                 VALUES
+                   ('company-1', 'user-cust-a', 'customer-a', 1, 1, 1000),
+                   ('company-1', 'user-cust-none', 'customer-z', 1, 1, 1000);",
+            )
+            .expect("详情夹具应写入成功");
+        store
+    }
+
+    fn detail_mount(principal: &str) -> HostServer {
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(
+            store_with_detail(),
+        ));
+        bind_host("wb-detail").with_delivery(port, actor(principal))
+    }
+
+    fn get_detail(server: &HostServer, tracking_id: &str) -> Result<serde_json::Value, RouteError> {
+        let endpoint = EndpointRequest {
+            request: crate::http_router::Request::new(
+                "GET",
+                &format!("/api/v1/workbench/deliverables/{tracking_id}"),
+            ),
+            params: vec![("id", tracking_id.to_string())],
+        };
+        read_workbench_deliverable_detail(server, endpoint).map(|reply| json_of(reply).1)
+    }
+
+    /// 6.5 判据一：同一制品被两个目标引用，三件事各自独立呈现。
+    ///
+    /// 甲：已分发、已验证、现场已观察；乙：只有旧观察，没有分发也没有验证。
+    /// 若把三件事合成一个状态码，乙就会被甲的验证结论带成「已覆盖」。
+    #[test]
+    fn detail_keeps_distribution_verification_and_field_separate_per_target() {
+        let server = detail_mount("user-dev");
+        let body = get_detail(&server, "tracking-1").expect("成员应可读详情");
+        let targets = body["targets"].as_array().expect("targets 是数组");
+        assert_eq!(targets.len(), 2, "两个目标都在：{body}");
+
+        let find = |customer: &str| {
+            targets
+                .iter()
+                .find(|target| target["target"]["customer_id"] == customer)
+                .unwrap_or_else(|| panic!("缺 {customer}：{body}"))
+        };
+        let a = find("customer-a");
+        let b = find("customer-b");
+
+        assert_eq!(a["distribution"]["dispatch_id"], "disp-a");
+        assert_eq!(a["distribution"]["artifact_revision"], "rev-1");
+        assert_eq!(a["verification"]["conclusion"], "passed");
+        assert_eq!(a["field"]["deployment"], "observed");
+        assert_eq!(a["artifact"]["digest"], "sha256:aaa");
+
+        assert!(
+            b["distribution"].is_null(),
+            "乙没有分发，不能借用甲的分发：{b}"
+        );
+        assert_eq!(
+            b["verification"]["conclusion"], "passed",
+            "验证按制品修订归属，共享制品时两边同结论——这是事实，不是传染"
+        );
+        assert_eq!(b["field"]["deployment"], "observed");
+        assert_eq!(
+            b["field"]["observed_at"], "2026-11-18T00:00:00Z",
+            "乙的现场时间是它自己的观察，不是甲那条"
+        );
+
+        // 规格明令：现场未生效时不得给出「客户已使用」的验收回执。本仓没有该来源，
+        // 所以字段根本不存在——用一个恒 false 的字段会被读成「查过了，没有」。
+        assert!(
+            body.get("customer_used_receipt").is_none() && a.get("customer_used").is_none(),
+            "不得凭空输出验收回执字段：{body}"
+        );
+    }
+
+    /// 6.5 判据二：更正时间线保留每条当时的证据版本，并标出当前适用性。
+    #[test]
+    fn detail_timeline_keeps_the_version_each_correction_replaced() {
+        let server = detail_mount("user-dev");
+        let body = get_detail(&server, "tracking-1").expect("成员应可读详情");
+        let entries = body["corrections"].as_array().expect("corrections 是数组");
+        assert_eq!(entries.len(), 2, "两条更正都要在：{body}");
+
+        assert_eq!(entries[0]["correction_id"], "cor-1");
+        assert_eq!(entries[0]["operation"], "withdraw");
+        assert_eq!(entries[0]["applicability"], "superseded");
+        assert_eq!(entries[1]["applicability"], "current");
+
+        // 「当时版本」取自被更正的发送意图，不是跟踪项今天的 5。
+        for entry in entries {
+            assert_eq!(entry["previous_text_revision"], 2, "{entry}");
+            assert_eq!(entry["previous_evidence_revision"], "rev-1", "{entry}");
+        }
+        assert_eq!(entries[1]["replacement_draft_id"], "draft-1");
+        assert!(
+            entries[0].get("replacement_draft_id").is_none(),
+            "撤回没有替代草稿，空串不该出现：{}",
+            entries[0]
+        );
+    }
+
+    /// 6.5 判据三：客户协作者只见本客户的目标；一条都不可见时与不存在同答。
+    #[test]
+    fn detail_hides_other_customers_targets_and_says_not_found_when_none_remain() {
+        let server = detail_mount("user-cust-a");
+        let body = get_detail(&server, "tracking-1").expect("绑定客户应可读");
+        let targets = body["targets"].as_array().expect("targets 是数组");
+        assert_eq!(targets.len(), 1, "只见本客户：{body}");
+        assert_eq!(targets[0]["target"]["customer_id"], "customer-a");
+
+        let entries = body["corrections"].as_array().expect("corrections 是数组");
+        assert_eq!(entries.len(), 2);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["affected"].as_array().map(Vec::len) == Some(1)),
+            "更正里只留自己能看的目标：{body}"
+        );
+
+        let none = detail_mount("user-cust-none");
+        let err = get_detail(&none, "tracking-1").expect_err("看不到任何目标时必须 404");
+        assert_eq!(err.status, 404);
+        assert_eq!(err.code, "BOD_NOT_FOUND");
+    }
+
+    /// 递归收集对象键名。问「有没有冒出某个字段」必须扫全树：只看第一层，
+    /// 嵌在目标里的那一格就会漏掉。
+    fn all_keys(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, inner) in map {
+                    out.push(key.clone());
+                    all_keys(inner, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    all_keys(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// C03 具名用例：外部执行完成、测试通过、现场仍是旧版——三格分列，没有「客户已使用」。
+    ///
+    /// 时间顺序全走产品入口：导入 → 挂目标 → 部署观察（art-v02）→ 草稿/发送（已交通道）
+    /// → 回滚观察（现场回到 art-old）→ 撤回更正。只有两行事实是直写的，理由如下：
+    /// ① `verification_records`——CI 写验证记录不在切片 1 的 HTTP 入口内；
+    /// ② `delivery_dispatches`——受理分发（P10 2.1）要接受记录、通道策略、目的地授权三套
+    ///    夹具，那是 P10 自己的用例；C03 要证的是投影有没有把三件事分开，不是再证一遍受理。
+    ///
+    /// 要证的是**三件事不能互相冒充**：分发受理过、测试通过过，都不能把「现场仍是旧版」
+    /// 变成「客户已用上」。所以断言落在同一条目标上：分发布、验证 passed、现场 rolled-back
+    /// 到 art-old，三者并存，覆盖结论仍是待核实。
+    #[test]
+    fn c03_external_completion_test_pass_and_stale_field_stay_three_separate_cells() {
+        let dest = dest_dir();
+        let (server, port) = v01_mount(&dest);
+
+        // ① 导入只建跟踪项与来源身份，不点目标。
+        let (status, imported) = json_of(
+            import_tracking(
+                &server,
+                post_endpoint(
+                    "/api/v1/delivery-tracking/imports",
+                    Vec::new(),
+                    import_body(),
+                ),
+            )
+            .expect("导入应受理"),
+        );
+        assert_eq!(status, 200, "{imported}");
+        let tracking_id = imported["tracking_id"]
+            .as_str()
+            .expect("导入返回跟踪项")
+            .to_string();
+        let source_id = imported["source_id"]
+            .as_str()
+            .expect("导入返回来源 ID")
+            .to_string();
+
+        // HTTP 导入不写来源修订（V01 已登记的同一缺口）；连接器观察要挂「哪一版」，
+        // 所以用公开写入原语补那一行，之后的断言不再碰夹具。
+        port.with_store_mut(|store| {
+            let uow = store.transaction()?;
+            uow.append_source_revision(&crate::delivery_source::SourceRevisionRow {
+                source_revision_id: "sha256:v02".to_string(),
+                company_id: "company-1".to_string(),
+                source_id: source_id.clone(),
+                version: "v2".to_string(),
+                digest: "sha256:v02".to_string(),
+                content_fingerprint: "v2\u{1f}sha256:v02".to_string(),
+                actor_id: "user-dev".to_string(),
+                observed_at: "2026-12-01T09:00:00Z".to_string(),
+                observed_at_ms: 1000,
+                recorded_at_ms: 1000,
+            })?;
+            uow.commit()?;
+            Ok(())
+        })
+        .expect("来源修订应可写入");
+
+        // ② 一件制品挂到一个客户。
+        let version = get_json(&server, &tracking_id)["version"]
+            .as_u64()
+            .expect("视图带版本");
+        let (status, linked) = json_of(
+            append_tracking_link(
+                &server,
+                post_endpoint(
+                    &format!("/api/v1/delivery-tracking/{tracking_id}/links"),
+                    vec![("id", tracking_id.clone())],
+                    serde_json::json!({
+                        "source": {
+                            "connection_id": "gh-1",
+                            "object_type": "pull-request",
+                            "object_id": "PR_kw318",
+                            "url": "acme/web#318",
+                            "digest": "sha256:v02",
+                            "observed_at": "2026-11-29T12:00:00Z"
+                        },
+                        "targets": [{"customer_id": "customer-a", "environment": "prod"}],
+                        "expected_version": version,
+                        "idempotency_key": "k-c03-link"
+                    }),
+                ),
+            )
+            .expect("挂目标应受理"),
+        );
+        assert_eq!(status, 200, "{linked}");
+        assert_eq!(
+            linked["created_targets"].as_array().map(Vec::len),
+            Some(1),
+            "一个客户一行目标：{linked}"
+        );
+
+        // ③ 部署观察：现场当时确实装上了 art-v02。
+        let (status, recorded) = json_of(
+            record_observation(
+                &server,
+                post_endpoint(
+                    "/api/v1/delivery-observations",
+                    Vec::new(),
+                    serde_json::json!({
+                        "tracking_id": tracking_id,
+                        "project_id": "project-1",
+                        "targets": [{"customer_id": "customer-a", "environment": "prod"}],
+                        "artifact": {"artifact_revision": "art-v02", "digest": "sha256:v02"},
+                        "source": {
+                            "connection_id": "gh-1",
+                            "object_type": "pull-request",
+                            "object_id": "PR_kw318",
+                            "url": "acme/web#318",
+                            "digest": "sha256:v02",
+                            "observed_at": "2026-12-01T10:00:00Z"
+                        },
+                        "source_sequence": 1,
+                        "kind": "deployment",
+                        "revision": "art-v02",
+                        "note": "C03：现场先装上了 v2",
+                        "idempotency_key": "k-c03-obs-deploy"
+                    }),
+                ),
+            )
+            .expect("部署观察应受理"),
+        );
+        assert_eq!(status, 200, "{recorded}");
+        assert_eq!(recorded["recorded"], true, "{recorded}");
+
+        // ④ 两行直写事实（理由见函数文档）：CI 的验证结论、已受理的分发。
+        let target_id: String = port
+            .with_store_mut(|store| {
+                store
+                    .read_connection()
+                    .query_row(
+                        "SELECT target_id FROM delivery_targets
+                          WHERE company_id = 'company-1' AND tracking_id = ?1",
+                        [&tracking_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("目标应可读");
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(&format!(
+                "INSERT INTO verification_records (record_id, company_id, revision_id, state,
+                    actor_id, reason, evidence_refs, verification_rules, environment, observed_at_ms)
+                 VALUES ('vr-c03', 'company-1', 'art-v02', 'verified', 'ci', '', '[]', 'smoke',
+                         'prod', 2000);
+                 INSERT INTO delivery_dispatches (
+                    dispatch_id, company_id, project_id, tracking_id, target_id,
+                    artifact_revision, verdict, verdict_evidence_revision, channel,
+                    dest_environment, dest_identity, accepted_by, created_at_ms)
+                 VALUES ('disp-c03', 'company-1', 'project-1', '{tracking_id}', '{target_id}',
+                         'art-v02', 'covered', 'sha256:v02', 'deploy', 'prod', 'deploy-bot',
+                         'user-dev', 2000);"
+            ))
+        })
+        .expect("验证与分发事实应可写入");
+
+        // ⑤ 已交通道：草稿 + 发送。这一步只登记意图，不等于送达。
+        let (_draft_id, intent) =
+            draft_then_send_on(&server, &tracking_id, "customer-a", "已修复", "k-c03-send");
+
+        // ⑥ 现场退回旧版：回滚是**新的观察**，不改写第 ③ 条。
+        //    不带 `artifact`：这条观察没有摘要，制品那格仍取第 ③ 条（art-v02）。
+        let (status, rolled) = json_of(
+            record_observation(
+                &server,
+                post_endpoint(
+                    "/api/v1/delivery-observations",
+                    Vec::new(),
+                    serde_json::json!({
+                        "tracking_id": tracking_id,
+                        "project_id": "project-1",
+                        "targets": [{"customer_id": "customer-a", "environment": "prod"}],
+                        "source": {
+                            "connection_id": "gh-1",
+                            "object_type": "pull-request",
+                            "object_id": "PR_kw318",
+                            "url": "acme/web#318",
+                            "observed_at": "2026-12-01T12:00:00Z"
+                        },
+                        "source_revision": "sha256:v02",
+                        "source_sequence": 2,
+                        "kind": "rollback",
+                        "revision": "art-old",
+                        "note": "C03：现场退回旧版",
+                        "idempotency_key": "k-c03-obs-rollback"
+                    }),
+                ),
+            )
+            .expect("回滚观察应受理"),
+        );
+        assert_eq!(status, 200, "{rolled}");
+
+        // ⑦ T05：撤回更正追加在原意图上，原答复与当时版本逐字保留。
+        let (status, correction) = correct_json(
+            &server,
+            &tracking_id,
+            withdraw_body(&intent, "customer-a", "k-c03-correction"),
+        )
+        .expect("撤回更正应受理");
+        assert_eq!(status, 200, "{correction}");
+
+        // ⑧ 读详情：三格各说各的。
+        let body = get_detail(&server, &tracking_id).expect("成员应可读详情");
+        let targets = body["targets"].as_array().expect("targets 是数组");
+        assert_eq!(targets.len(), 1, "只有一条目标：{body}");
+        let target = &targets[0];
+
+        // 制品：交付的是 art-v02，来自第 ③ 条观察。
+        assert_eq!(target["artifact"]["revision"], "art-v02", "{target}");
+        assert_eq!(target["artifact"]["digest"], "sha256:v02", "{target}");
+        // 分发：已受理并交给通道（外部执行完成的那一侧事实）。
+        assert_eq!(
+            target["distribution"]["dispatch_id"], "disp-c03",
+            "{target}"
+        );
+        assert_eq!(
+            target["distribution"]["artifact_revision"], "art-v02",
+            "{target}"
+        );
+        // 验证：测试通过，按制品修订归属。
+        assert_eq!(target["verification"]["conclusion"], "passed", "{target}");
+        // 现场：回滚到旧版。这一格不因为「分发过、验证过」变成生效。
+        assert_eq!(target["field"]["deployment"], "rolled-back", "{target}");
+        assert_eq!(target["field"]["revision"], "art-old", "{target}");
+        assert_eq!(
+            target["field"]["observed_at"], "2026-12-01T12:00:00Z",
+            "{target}"
+        );
+        // 三件事并存时，覆盖结论仍是待核实——「曾分发 + 曾验证」不是「现场生效」。
+        // 停在哪一朵闸门由目标的输入决定，不由本用例决定：`links` 建出来的目标是
+        // `acceptance = ''` / `switch_state = 'unknown'` / `population_known = 0`
+        // （`store/delivery.rs` 的插入语句写死），实测补上 acceptance 之后又停在
+        // 「受影响人群未知」。切片 1 的 HTTP 路径因此造不出 `covered` 目标——这条缺口已登记，
+        // 所以这里只要求「没有声称已生效」，并把原因是否给出也钉住。
+        assert_eq!(target["verdict"], "pending-verification", "{target}");
+        assert!(
+            !target["reason"].as_str().unwrap_or_default().is_empty(),
+            "待核实必须给原因：{target}"
+        );
+
+        // 更正时间线：当时版本取自被更正的发送意图，不是跟踪项今天的版本。
+        let intent_text_revision: i64 = port
+            .with_store_mut(|store| {
+                store
+                    .read_connection()
+                    .query_row(
+                        "SELECT text_revision FROM delivery_send_intents
+                          WHERE send_intent_id = ?1",
+                        [&intent],
+                        |row| row.get(0),
+                    )
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("意图应可读");
+        let entries = body["corrections"].as_array().expect("corrections 是数组");
+        assert_eq!(entries.len(), 1, "更正已追加：{body}");
+        assert_eq!(entries[0]["operation"], "withdraw", "{}", entries[0]);
+        assert_eq!(entries[0]["applicability"], "current", "{}", entries[0]);
+        assert_eq!(
+            entries[0]["previous_text_revision"].as_u64(),
+            Some(intent_text_revision as u64),
+            "当时版本取自意图行：{}",
+            entries[0]
+        );
+        assert_eq!(
+            entries[0]["previous_evidence_revision"], "sha256:v02",
+            "{}",
+            entries[0]
+        );
+
+        // 规格明令：现场未生效时没有「客户已使用」的验收回执。本仓没有这个来源，
+        // 所以它不能以任何字段形式出现——扫全树，不只扫第一层。
+        let mut keys = Vec::new();
+        all_keys(&body, &mut keys);
+        for key in &keys {
+            assert!(
+                !key.contains("used") && !key.contains("acceptance"),
+                "不得凭空输出验收/使用回执字段 `{key}`：{body}"
+            );
+        }
+        let text = serde_json::to_string(&body).expect("序列化");
+        assert!(
+            !text.contains("客户已使用") && !text.contains("客户已用上"),
+            "不得凭空写出「客户已使用」：{body}"
+        );
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// V01 的起点：库里只有成员、发布操作人与管理权，业务数据全部由 HTTP 写出来。
+    ///
+    /// 不预置跟踪项、目标与观察：那些是 V01 要证明的东西。预置等于先把结论摆好，
+    /// 再断言「结论存在」。
+    fn v01_mount(
+        dest: &std::path::Path,
+    ) -> (
+        HostServer,
+        std::sync::Arc<crate::store::read_port::StoreTrackingRead>,
+    ) {
+        let store = crate::store::SqliteStore::in_memory(&config()).expect("内存库应可打开");
+        store
+            .execute_batch_for_test(
+                "INSERT INTO project_members (
+                     company_id, project_id, principal_id, kind, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'project-1', 'user-dev', 'user', 1, 1, 1000);
+                 INSERT INTO release_operators (
+                     company_id, principal_id, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'user-dev', 1, 1, 1000);
+                 INSERT INTO grants (principal_id, company_id, project_id, permission, revision, active)
+                 VALUES ('user-dev', 'company-1', 'project-1', 'ManageScope', 1, 1);",
+            )
+            .expect("V01 夹具应写入");
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store));
+        register_local_channel(&port, dest);
+        let server = bind_host("wb-v01").with_writable_delivery(
+            port.clone(),
+            port.clone(),
+            actor("user-dev"),
+        );
+        (server, port)
+    }
+
+    /// V01：两客户共享一件已导入的制品，甲更正只动甲，乙的结论与历史逐字保留。
+    ///
+    /// 走的是产品入口而不是直写库：导入 → 挂两个目标 → 两条部署观察 → 逐目标判定 →
+    /// 草稿/发送/分发 → 回执 → 甲撤回更正。每一步都留下外部可见的事实
+    /// （目的地文件、意图行、更正行），所以「预期写入」可以逐条比对，而不是只报结论。
+    #[test]
+    fn v01_two_customers_share_one_artifact_and_withdrawal_leaves_customer_b_intact() {
+        let dest = dest_dir();
+        let (server, port) = v01_mount(&dest);
+
+        // ① 导入已有制品：成品来自一次 PR。导入只建跟踪项与来源身份，
+        //    不替调用方点目标——目标是一次独立的决定，不是导入的副作用。
+        let (status, imported) = json_of(
+            import_tracking(
+                &server,
+                post_endpoint(
+                    "/api/v1/delivery-tracking/imports",
+                    Vec::new(),
+                    import_body(),
+                ),
+            )
+            .expect("导入应受理"),
+        );
+        assert_eq!(status, 200, "{imported}");
+        assert_eq!(
+            imported["created"], true,
+            "首次导入应新建跟踪项：{imported}"
+        );
+        assert!(
+            imported.get("targets").is_none(),
+            "导入本身不指定目标：目标是一次独立决定，不是导入的副作用：{imported}"
+        );
+        let tracking_id = imported["tracking_id"]
+            .as_str()
+            .expect("导入返回跟踪项")
+            .to_string();
+
+        // 导入只登记来源身份，不写来源修订——HTTP 导入路径上没有这一步（只有 git 导入会
+        // 顺带写下修订）。连接器观察要挂的正是「哪一版」，所以这里用公开写入原语补那一行；
+        // 之后所有断言都从目标判定开始，不再碰夹具。
+        let source_id = imported["source_id"]
+            .as_str()
+            .expect("导入返回来源 ID")
+            .to_string();
+        port.with_store_mut(|store| {
+            let uow = store.transaction()?;
+            uow.append_source_revision(&crate::delivery_source::SourceRevisionRow {
+                source_revision_id: "sha256:v01".to_string(),
+                company_id: "company-1".to_string(),
+                source_id: source_id.clone(),
+                version: "v1".to_string(),
+                digest: "sha256:v01".to_string(),
+                // 指纹是「版本 + 摘要」的拼接，不是摘要本身：同一摘要换版本是正常更新。
+                content_fingerprint: "v1\u{1f}sha256:v01".to_string(),
+                actor_id: "user-dev".to_string(),
+                observed_at: "2026-12-01T09:00:00Z".to_string(),
+                observed_at_ms: 1000,
+                recorded_at_ms: 1000,
+            })?;
+            uow.commit()?;
+            Ok(())
+        })
+        .expect("来源修订应可写入");
+
+        // ② 一件制品挂到两个客户：来源一个，目标两行。
+        let version = get_json(&server, &tracking_id)["version"]
+            .as_u64()
+            .expect("视图带版本");
+        let (status, linked) = json_of(
+            append_tracking_link(
+                &server,
+                post_endpoint(
+                    &format!("/api/v1/delivery-tracking/{tracking_id}/links"),
+                    vec![("id", tracking_id.clone())],
+                    serde_json::json!({
+                        "source": {
+                            "connection_id": "gh-1",
+                            "object_type": "pull-request",
+                            "object_id": "PR_kw318",
+                            "url": "acme/web#318",
+                            // 与观察同一份来源身份：object_id 决定「哪个对象」，
+                            // digest 决定「哪一版」，两者都不能省。
+                            "digest": "sha256:v01",
+                            "observed_at": "2026-11-29T12:00:00Z"
+                        },
+                        "targets": [
+                            {"customer_id": "customer-a", "environment": "prod"},
+                            {"customer_id": "customer-b", "environment": "prod"}
+                        ],
+                        "expected_version": version,
+                        "idempotency_key": "k-v01-link"
+                    }),
+                ),
+            )
+            .expect("挂两个目标应受理"),
+        );
+        assert_eq!(status, 200, "{linked}");
+        assert_eq!(
+            linked["created_targets"].as_array().map(Vec::len),
+            Some(2),
+            "两个客户各建一行目标：{linked}"
+        );
+
+        // ③ 同一个构建（art-v01）在两个现场各部署一次：这是「共享制品」，
+        //    不是两次不同交付；两条观察各记一份来源序号，互不覆盖。
+        for (sequence, customer) in [(1_u64, "customer-a"), (2_u64, "customer-b")] {
+            let (status, recorded) = json_of(
+                record_observation(
+                    &server,
+                    post_endpoint(
+                        "/api/v1/delivery-observations",
+                        Vec::new(),
+                        serde_json::json!({
+                            "tracking_id": tracking_id,
+                            "project_id": "project-1",
+                            "targets": [{"customer_id": customer, "environment": "prod"}],
+                            "artifact": {
+                                "artifact_revision": "art-v01",
+                                "digest": "sha256:v01"
+                            },
+                            "source": {
+                                "connection_id": "gh-1",
+                                "object_type": "pull-request",
+                                "object_id": "PR_kw318",
+                                "url": "acme/web#318",
+                                "digest": "sha256:v01",
+                                "observed_at": format!("2026-12-01T1{sequence}:00:00Z")
+                            },
+                            "source_sequence": sequence,
+                            "kind": "deployment",
+                            "revision": "art-v01",
+                            "note": "V01：同一构建部署到两个客户现场",
+                            "idempotency_key": format!("k-v01-obs-{customer}")
+                        }),
+                    ),
+                )
+                .expect("部署观察应受理"),
+            );
+            assert_eq!(status, 200, "{recorded}");
+            assert_eq!(recorded["recorded"], true, "{recorded}");
+        }
+
+        // ④ 逐目标判定：共享的是构建版本，不是结论。
+        let before = get_json(&server, &tracking_id);
+        let target_a_before = target_of(&before, "customer-a");
+        let target_b_before = target_of(&before, "customer-b");
+        assert_eq!(
+            before["targets"].as_array().expect("视图带 targets").len(),
+            2,
+            "两个客户必须是两行目标：{before}"
+        );
+        assert_eq!(
+            target_a_before["evidence_revision"], target_b_before["evidence_revision"],
+            "共享制品：两个客户依据同一版来源：{before}"
+        );
+        assert_eq!(
+            target_a_before["evidence_revision"], "sha256:v01",
+            "依据是导入登记的那一版来源：{target_a_before}"
+        );
+
+        // ⑤ 负责人侧：两条草稿、两次发送、两次分发。受理不算外调。
+        let (draft_a, intent_a) = draft_then_send_on(
+            &server,
+            &tracking_id,
+            "customer-a",
+            "答复甲原文",
+            "k-v01-send-a",
+        );
+        let (draft_b, intent_b) = draft_then_send_on(
+            &server,
+            &tracking_id,
+            "customer-b",
+            "答复乙原文",
+            "k-v01-send-b",
+        );
+        assert!(
+            dest_names(&dest).is_empty(),
+            "受理不是外调：草稿与意图不得写出文件：{:?}",
+            dest_names(&dest)
+        );
+
+        let (status, receipt_a) =
+            dispatch_json(&server, &intent_a, dispatch_body()).expect("甲的分发应成功");
+        assert_eq!(status, 200, "{receipt_a}");
+        assert_eq!(receipt_a["delivery_status"], "confirmed", "{receipt_a}");
+        assert_eq!(receipt_a["outbound_calls"], 1, "{receipt_a}");
+        assert_eq!(receipt_a["replayed"], false, "{receipt_a}");
+        let (status, receipt_b) =
+            dispatch_json(&server, &intent_b, dispatch_body()).expect("乙的分发应成功");
+        assert_eq!(status, 200, "{receipt_b}");
+        assert_eq!(receipt_b["outbound_calls"], 1, "{receipt_b}");
+        let intent_status = |id: &str| {
+            query_text(
+                &port,
+                &format!("SELECT status FROM delivery_send_intents WHERE send_intent_id = '{id}'"),
+            )
+        };
+        let statuses_after_dispatch = (intent_status(&intent_a), intent_status(&intent_b));
+
+        // 外部副作用计数：恰好两个文件，一个意图一个，正文逐字等于草稿。
+        let mut expected = vec![format!("{intent_a}.txt"), format!("{intent_b}.txt")];
+        expected.sort();
+        assert_eq!(
+            dest_names(&dest),
+            expected,
+            "外部副作用恰好两个文件，且按意图命名"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join(format!("{intent_a}.txt"))).expect("甲的文件"),
+            "答复甲原文"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join(format!("{intent_b}.txt"))).expect("乙的文件"),
+            "答复乙原文"
+        );
+
+        // ⑥ 甲更正：撤回自己的答复。已写出的文件不会被收回来——更正改的是结论与历史。
+        let b_before_correction = target_of(&get_json(&server, &tracking_id), "customer-b");
+        let (status, corrected) = correct_json(
+            &server,
+            &tracking_id,
+            withdraw_body(&intent_a, "customer-a", "k-v01-correct-a"),
+        )
+        .expect("甲的撤回更正应受理");
+        assert_eq!(status, 200, "{corrected}");
+        assert_eq!(corrected["operation"], "withdraw", "{corrected}");
+        assert_eq!(corrected["affected_count"], 1, "只影响甲：{corrected}");
+        assert_eq!(corrected["recorded"], true, "{corrected}");
+
+        let after = get_json(&server, &tracking_id);
+        assert_eq!(
+            target_of(&after, "customer-b"),
+            b_before_correction,
+            "乙的结论不得因甲的更正改写：{after}"
+        );
+        assert_eq!(
+            target_of(&after, "customer-a"),
+            target_a_before,
+            "更正改的是答复历史，不是覆盖判定：甲的部署事实没变，目标结论也不该变：{after}"
+        );
+        assert_eq!(
+            (intent_status(&intent_a), intent_status(&intent_b)),
+            statuses_after_dispatch,
+            "更正只追加一行事件，不改写任何一条发送意图的状态"
+        );
+        assert_eq!(
+            dest_names(&dest).len(),
+            2,
+            "撤销不是收回已经写出的文件：{:?}",
+            dest_names(&dest)
+        );
+
+        // ⑦ 历史保留：两份草稿逐字不变，两条意图都还在，更正只追加一行。
+        assert_eq!(
+            query_text(
+                &port,
+                &format!("SELECT text FROM delivery_drafts WHERE draft_id = '{draft_a}'")
+            ),
+            "答复甲原文",
+            "原答复必须逐字保留"
+        );
+        assert_eq!(
+            query_text(
+                &port,
+                &format!("SELECT text FROM delivery_drafts WHERE draft_id = '{draft_b}'")
+            ),
+            "答复乙原文"
+        );
+        assert_eq!(count_rows(&port, "delivery_send_intents"), 2);
+        assert_eq!(count_rows(&port, "delivery_corrections"), 1);
+        let target_a_id = query_text(
+            &port,
+            "SELECT target_id FROM delivery_targets WHERE customer_id = 'customer-a'",
+        );
+        assert_eq!(
+            query_text(&port, "SELECT affected_json FROM delivery_corrections"),
+            serde_json::json!([target_a_id]).to_string(),
+            "受影响目标只有甲"
+        );
+
+        // ⑧ 负责人侧的详情视图与列表结论一致：更正落在时间线上，乙的分发不受影响。
+        let detail = get_detail(&server, &tracking_id).expect("交付物详情应可读");
+        assert_eq!(
+            detail["targets"].as_array().expect("详情带 targets").len(),
+            2,
+            "{detail}"
+        );
+        let target_detail_a = detail["targets"]
+            .as_array()
+            .expect("详情带 targets")
+            .iter()
+            .find(|target| target["target"]["customer_id"] == "customer-a")
+            .expect("甲的目标应在详情里");
+        assert_eq!(
+            target_detail_a["artifact"]["revision"], "art-v01",
+            "构建版本是共享制品的 art-v01：{target_detail_a}"
+        );
+        let corrections = detail["corrections"].as_array().expect("详情带更正时间线");
+        assert_eq!(corrections.len(), 1, "只追加了一条更正：{detail}");
+        assert_eq!(corrections[0]["operation"], "withdraw");
+        assert_eq!(
+            corrections[0]["affected"],
+            serde_json::json!([{"customer_id": "customer-a", "environment": "prod"}]),
+            "更正点名的目标与写入时一致：{detail}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dest);
     }
 }
 

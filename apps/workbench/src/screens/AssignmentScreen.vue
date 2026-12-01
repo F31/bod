@@ -1,0 +1,351 @@
+<script setup lang="ts">
+/**
+ * 屏幕 3.1「交办」。
+ *
+ * 三段顺序是刻意的：导入 → 草稿 → 提交。草稿挂在跟踪项上，没有宿主引用就没有
+ * 草稿；提交挂在一份已保存的草稿上，没有修订号就没有可审的版本。界面用禁用状态
+ * 表达这条链，而不是让人点了再被 422 拒绝。
+ *
+ * 业务判断全部在 `screen31.ts`，这里只做状态与画法。
+ */
+import { computed, reactive, ref, watch } from "vue";
+
+import { describeError, newIdempotencyKey } from "../api.js";
+import type { HostClient } from "../api.js";
+import {
+  ASSIGNMENT_KINDS,
+  buildAssignment,
+  buildDraft,
+  buildSend,
+  describeAssignment,
+  describeDraft,
+  describeSend,
+  toTargets,
+} from "../screen31.js";
+import type { AssignmentForm, DraftForm, TargetInput } from "../screen31.js";
+import type {
+  DraftResponse,
+  DraftSendResponse,
+  WorkbenchAssignmentResponse,
+} from "../generated/api.js";
+
+const props = defineProps<{ client: HostClient }>();
+
+const form = reactive({
+  kind: "import-artifact",
+  projectId: "",
+  acceptance: "",
+  targets: [{ customerId: "", environment: "", deploymentUnit: "" }] as TargetInput[],
+  connectionId: "",
+  objectType: "pull-request",
+  objectId: "",
+  url: "",
+  gitPath: "",
+  gitRef: "",
+});
+
+const draft = reactive<DraftForm>({
+  purpose: "fixed-notice",
+  text: "",
+  gaps: "",
+  recipients: "",
+});
+
+const targetChannel = ref("");
+const busy = ref(false);
+const error = ref("");
+const notice = ref("");
+
+const assignment = ref<WorkbenchAssignmentResponse | null>(null);
+const savedDraft = ref<DraftResponse | null>(null);
+const receipt = ref<DraftSendResponse | null>(null);
+
+/** 幂等键由界面持有：失败重试要落回同一次，改表单才换新键。 */
+const assignKey = ref("");
+const sendKey = ref("");
+const chosenTarget = ref(0);
+
+watch(form, () => {
+  assignKey.value = "";
+}, { deep: true });
+
+const kindNote = computed(
+  () => ASSIGNMENT_KINDS.find((item) => item.value === form.kind)?.note ?? "",
+);
+
+const targetRows = computed(() => toTargets(form.targets));
+
+function addTarget() {
+  form.targets.push({ customerId: "", environment: "", deploymentUnit: "" });
+}
+
+function removeTarget(index: number) {
+  if (form.targets.length <= 1) {
+    return;
+  }
+  form.targets.splice(index, 1);
+  chosenTarget.value = Math.min(chosenTarget.value, form.targets.length - 1);
+}
+
+async function run(task: () => Promise<void>) {
+  busy.value = true;
+  error.value = "";
+  notice.value = "";
+  try {
+    await task();
+  } catch (err) {
+    // 宿主的 `reason` 只用于展示；代码路径按 `ApiError.code` 分流（见 api.ts）。
+    error.value = describeError(err);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function submitAssignment() {
+  if (assignKey.value === "") {
+    assignKey.value = newIdempotencyKey("assign");
+  }
+  const built = buildAssignment(form as AssignmentForm, new Date().toISOString(), assignKey.value);
+  if (!built.ok) {
+    error.value = built.error;
+    return;
+  }
+  await run(async () => {
+    const response = await props.client.post<WorkbenchAssignmentResponse>(
+      "/api/v1/workbench/assignments",
+      built.value,
+    );
+    assignment.value = response;
+    savedDraft.value = null;
+    receipt.value = null;
+    // 成功即消费掉这个键：再点一次是「又一次导入」，不是「重试」。
+    assignKey.value = "";
+    notice.value = describeAssignment(response);
+  });
+}
+
+async function saveDraft() {
+  if (!assignment.value) {
+    return;
+  }
+  const rows = targetRows.value;
+  if (!rows.ok) {
+    error.value = rows.error;
+    return;
+  }
+  const target = rows.value[chosenTarget.value] ?? rows.value[0];
+  if (!target) {
+    error.value = "请选择一个客户目标";
+    return;
+  }
+  const built = buildDraft(draft, target);
+  if (!built.ok) {
+    error.value = built.error;
+    return;
+  }
+  const trackingId = assignment.value.tracking_id;
+  await run(async () => {
+    const response = await props.client.post<DraftResponse>(
+      `/api/v1/feedback-receipts/${encodeURIComponent(trackingId)}/drafts`,
+      built.value,
+    );
+    savedDraft.value = response;
+    receipt.value = null;
+    notice.value = describeDraft(response);
+  });
+}
+
+async function submitDraft() {
+  if (!assignment.value || !savedDraft.value) {
+    return;
+  }
+  if (sendKey.value === "") {
+    sendKey.value = newIdempotencyKey("send");
+  }
+  const built = buildSend(savedDraft.value, targetChannel.value, sendKey.value);
+  if (!built.ok) {
+    error.value = built.error;
+    return;
+  }
+  const trackingId = assignment.value.tracking_id;
+  const draftId = savedDraft.value.draft_id;
+  await run(async () => {
+    const response = await props.client.post<DraftSendResponse>(
+      `/api/v1/feedback-receipts/${encodeURIComponent(trackingId)}/drafts/${encodeURIComponent(draftId)}/send`,
+      built.value,
+    );
+    receipt.value = response;
+    sendKey.value = "";
+    notice.value = describeSend(response);
+  });
+}
+</script>
+
+<template>
+  <section class="stack">
+    <article class="card">
+      <h2>1 · 导入已有成果</h2>
+      <p class="hint">
+        本切片只接受已有成果导入。需求、问题单、设计材料、测试材料与场景包在这里只显示、
+        不可提交——宿主会把它们以稳定原因拒绝，界面提前说明。
+      </p>
+
+      <fieldset class="kinds">
+        <legend>交办类型</legend>
+        <label
+          v-for="kind in ASSIGNMENT_KINDS"
+          :key="kind.value"
+          class="kind"
+          :class="{ closed: !kind.open }"
+        >
+          <input v-model="form.kind" type="radio" :value="kind.value" :disabled="!kind.open" />
+          <span>{{ kind.label }}</span>
+          <small>{{ kind.note }}</small>
+        </label>
+      </fieldset>
+      <p class="hint">{{ kindNote }}</p>
+
+      <div class="grid">
+        <label>
+          项目标识
+          <input v-model="form.projectId" type="text" placeholder="project-1" />
+        </label>
+        <label>
+          验收 / 需求
+          <input v-model="form.acceptance" type="text" placeholder="登录偶发 500" />
+        </label>
+      </div>
+
+      <fieldset class="targets">
+        <legend>客户目标</legend>
+        <div v-for="(row, index) in form.targets" :key="index" class="target-row">
+          <input v-model="row.customerId" type="text" placeholder="客户 ID（acme）" />
+          <input v-model="row.environment" type="text" placeholder="环境（prod）" />
+          <input v-model="row.deploymentUnit" type="text" placeholder="部署单元（可空）" />
+          <button type="button" class="ghost" :disabled="form.targets.length <= 1" @click="removeTarget(index)">
+            移除
+          </button>
+        </div>
+        <button type="button" class="ghost" @click="addTarget">再加一个目标</button>
+      </fieldset>
+
+      <fieldset v-if="form.kind === 'import-artifact'" class="source">
+        <legend>来源（已有制品）</legend>
+        <div class="grid">
+          <label>
+            连接标识
+            <input v-model="form.connectionId" type="text" placeholder="gh-1" />
+          </label>
+          <label>
+            对象类型
+            <input v-model="form.objectType" type="text" placeholder="pull-request" />
+          </label>
+          <label>
+            对象标识
+            <input v-model="form.objectId" type="text" placeholder="PR_kw318" />
+          </label>
+          <label>
+            链接（可空）
+            <input v-model="form.url" type="text" placeholder="acme/web#318" />
+          </label>
+        </div>
+        <p class="hint">观察时刻由本页在提交时取当下，不从输入框来。</p>
+      </fieldset>
+
+      <fieldset v-else class="source">
+        <legend>来源（Git 提交）</legend>
+        <div class="grid">
+          <label>
+            连接标识
+            <input v-model="form.connectionId" type="text" placeholder="gh-1" />
+          </label>
+          <label>
+            本地仓库路径
+            <input v-model="form.gitPath" type="text" placeholder="E:\\work\\repo" />
+          </label>
+          <label>
+            提交或引用
+            <input v-model="form.gitRef" type="text" placeholder="HEAD" />
+          </label>
+        </div>
+        <p class="hint">路径由宿主读取；界面不传字节，也不复制仓库。</p>
+      </fieldset>
+
+      <button type="button" :disabled="busy" @click="submitAssignment">
+        {{ busy ? "提交中…" : "导入" }}
+      </button>
+
+      <p v-if="assignment" id="assignment-receipt" class="receipt mono">
+        宿主引用 {{ assignment.tracking_id }} · 修订 {{ assignment.version }} ·
+        {{ assignment.created ? "新建" : "同键重放" }}
+      </p>
+    </article>
+
+    <article class="card" :class="{ inactive: !assignment }">
+      <h2>2 · 答复草稿</h2>
+      <p class="hint">
+        草稿挂在刚导入的跟踪项上。保存草稿不产生任何出站：发送意图与 outbox 都不动。
+      </p>
+
+      <div class="grid">
+        <label>
+          答复用途
+          <input v-model="draft.purpose" type="text" placeholder="fixed-notice" />
+        </label>
+        <label>
+          落在哪个目标
+          <select v-model.number="chosenTarget" :disabled="!assignment">
+            <option v-for="(row, index) in form.targets" :key="index" :value="index">
+              {{ row.customerId || "未填客户" }} · {{ row.environment || "未填环境" }}
+            </option>
+          </select>
+        </label>
+      </div>
+
+      <label>
+        正文
+        <textarea v-model="draft.text" rows="4" placeholder="已按约定修复，请复核。" />
+      </label>
+      <div class="grid">
+        <label>
+          已知缺口（每行一条）
+          <textarea v-model="draft.gaps" rows="2" placeholder="旧版本客户端未覆盖" />
+        </label>
+        <label>
+          收件人（逗号分隔，留空用目标客户）
+          <textarea v-model="draft.recipients" rows="2" placeholder="ops@example.com" />
+        </label>
+      </div>
+
+      <button type="button" :disabled="busy || !assignment" @click="saveDraft">
+        保存草稿
+      </button>
+      <p v-if="savedDraft" class="receipt mono">
+        草稿 {{ savedDraft.draft_id }} · 修订 {{ savedDraft.revision }} · 状态
+        {{ savedDraft.status }} · 未提交
+      </p>
+    </article>
+
+    <article class="card" :class="{ inactive: !savedDraft }">
+      <h2>3 · 提交</h2>
+      <p class="hint">
+        提交拿已保存的那一版去受理：回传文本修订与证据修订，带上界面持有的幂等键。
+        受理只登记意图，送达状态由宿主对账，不在这里重发。
+      </p>
+      <label>
+        目标通道
+        <input v-model="targetChannel" type="text" placeholder="channel-local" />
+      </label>
+      <button type="button" :disabled="busy || !savedDraft" @click="submitDraft">
+        提交
+      </button>
+      <p v-if="receipt" class="receipt mono">
+        意图 {{ receipt.send_intent_id }} · 送达 {{ receipt.delivery_status }} ·
+        修订 {{ receipt.text_revision }}{{ receipt.replayed ? " · 同键重放" : "" }}
+      </p>
+    </article>
+
+    <p v-if="notice" class="notice">{{ notice }}</p>
+    <p v-if="error" class="error" role="alert">{{ error }}</p>
+  </section>
+</template>

@@ -3,11 +3,13 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "P0 桌面壳的前端工作台：只显示连接事实，不接触会话密钥",
+  "description": "bod 桌面工作台：业务读写只走宿主 HTTP API，凭据只进内存不入界面",
   "scripts": {
     "typecheck": "vue-tsc --noEmit -p tsconfig.json",
     "test": "node ./node_modules/typescript/bin/tsc -p tsconfig.test.json && node --test \".test-build/**/*.test.js\"",
     "build": "vue-tsc --noEmit -p tsconfig.json && vite build",
+    "gen:api": "cargo xtask workbench-dto",
+    "api:drift": "cargo xtask workbench-dto --check",
     "dev": "vite",
     "clean": "node -e \"for (const d of ['dist','.test-build']) require('node:fs').rmSync(d,{recursive:true,force:true})\""
   },

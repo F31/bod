@@ -5,8 +5,13 @@
 //!
 //! 僵死接管（任务 1.3）：OS 锁到手之后读锁文件里的旧身份，存活判定是
 //! **pid 仍在且启动时间吻合**。PID 被复用时启动时间对不上，按僵死接管并推进 epoch。
-//! 活进程持锁由 OS 锁挡住；同进程二次 `try_lock` 另有登记表，避免 Unix `flock`
-//! 对同一进程放行第二把锁。
+//!
+//! 活进程持锁由 OS 锁挡住。同进程二次 `try_lock` 另有进程内登记表，理由**不是**
+//! 「Unix `flock` 会放行第二把锁」——Linux/BSD 按 open file description 互斥，
+//! 第二个 `open` 再 `flock` 会被拒。理由是平台不一致：NFS 与 Solaris 把 `flock`
+//! 模拟成 per-process 记录锁，同一进程第二把会成功。登记表把这一半差异吃掉，
+//! 于是调用方无论挂在什么文件系统上都只看到 `BOD_HOST_ALREADY_RUNNING`，
+//! 重复打开也挡在 `open` 之前。
 
 use crate::config::BodConfig;
 use crate::store::host::HostRuntimeRow;
@@ -1078,8 +1083,8 @@ mod tests {
                 "_is_zero_ms()",
             ],
             [
-                "    #[test]\n    #[cfg(unix)]\n    fn unix_flock_allows_a_second",
-                "_descriptor_in_the_same_process()",
+                "    #[test]\n    #[cfg(unix)]\n    fn unix_second_try_lock",
+                "_in_the_same_process_is_already_running()",
             ],
             [
                 "    #[test]\n    #[cfg(unix)]\n    fn unix_kill_zero_sees",
@@ -1136,8 +1141,9 @@ mod tests {
         assert_eq!(proc_stat_reports_dead("1 (empty)"), None);
     }
 
-    /// 跨进程才测得到真正的 OS 锁。同进程二次 `try_lock` 先撞登记表，
-    /// Unix flock 对第二 fd 还会放行。
+    /// 跨进程才测得到真正的 OS 锁。同进程二次 `try_lock` 先撞登记表；
+    /// 底层 `flock` 对第二 fd 是拒还是放行随文件系统变，见
+    /// `unix_second_try_lock_in_the_same_process_is_already_running`。
     #[test]
     fn os_lock_blocks_a_second_process() {
         const ENV_DB: &str = "BOD_HOST_LEASE_PEER_DB";
@@ -1228,16 +1234,26 @@ mod tests {
         assert_eq!(filetime_to_unix_ms(before), None);
     }
 
+    /// 同进程第二次 `try_lock` **必须**得到 `AlreadyRunning`，不管底层 `flock`
+    /// 在这个文件系统上是哪种语义。
+    ///
+    /// 底层事实是**不稳定**的：Linux 本地盘按 open file description 互斥，第二个 `open`
+    /// 拿到的描述符再 `flock` 会被拒（`EWOULDBLOCK`）；而 NFS 与 Solaris 上是把 `flock`
+    /// 模拟成 per-process 记录锁，同一进程第二把会「成功」。押注其中任何一种都会在另一种
+    /// 挂载上翻车——2026-12-01 这条用例在 WSL 上就是因此红的（原断言写的是「第二把会成功」）。
+    /// 所以这里测的是**上层承诺**：登记表把平台差异吃掉，调用方看到的只有一个错误码。
     #[test]
     #[cfg(unix)]
-    fn unix_flock_allows_a_second_descriptor_in_the_same_process() {
+    fn unix_second_try_lock_in_the_same_process_is_already_running() {
         let root = TempRoot::create("unix-flock");
-        let path = lock_path_for(&root.db()).unwrap();
-        let first = sys::try_lock_file(&path).expect("第一把 flock");
-        let second = sys::try_lock_file(&path)
-            .expect("同一进程第二 fd 的 flock 会成功：这就是进程内登记表存在的原因");
+        let db = root.db();
+        let first = try_lock(&db).expect("第一把锁");
+        let err = try_lock(&db).expect_err("同进程第二把锁必须被拒");
+        assert_eq!(err.as_code(), ALREADY_RUNNING);
         drop(first);
-        drop(second);
+        // 释放后必须能再取：否则一次失败尝试就会让下次启动永远起不来。
+        let again = try_lock(&db).expect("释放后必须能再锁");
+        drop(again);
     }
 
     #[test]
