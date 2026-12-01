@@ -1,8 +1,9 @@
-//! `bod tracking import|link|draft|send|correct`：交付写子命令的宿主客户端（切片 1 / 5.1）。
+//! `bod tracking` 写子命令的宿主客户端（切片 1 / 5.1）。
 //!
-//! 五条命令都是**写**命令：它们各自推进一次交付记录（导入来源、追加关联、装配草稿、
-//! 登记发送意图、追加更正）。切片 1 之后，写库的只有本机宿主（ADR-0011），所以这里
-//! 没有一行 `SqliteStore::open`——第二把写连接不是被约定禁止，而是不存在。
+//! 这里的每条命令都是**写**命令：它们各自推进一次交付记录（导入来源、追加关联、
+//! 装配草稿、登记发送/分发意图、重验、对账、更正、委任……）。切片 1 之后，写库的
+//! 只有本机宿主（ADR-0011），所以这里没有一行 `SqliteStore::open`——第二把写连接
+//! 不是被约定禁止，而是不存在。
 //!
 //! 这一层只做四件事：解析命令行、把请求交给宿主、把回执说成人话、把拒绝码翻成下一步。
 //! **业务判定一律留在宿主**：客户端不预判「我是不是成员」「证据是否还新鲜」，
@@ -51,7 +52,7 @@ fn refuse_legacy_flag(command: &str, flag: &str) -> String {
     }
 }
 
-/// 连宿主 → 发一个 JSON 请求。五条命令共用，免得「没有宿主」的措辞漂成五份。
+/// 连宿主 → 发一个 JSON 请求。各写命令共用，免得「没有宿主」的措辞漂成十几份。
 fn post_to_host(
     descriptor: Option<PathBuf>,
     path: &str,
@@ -331,6 +332,243 @@ pub fn import(flags: &[String]) -> Result<String, String> {
         }
     }
     if outcome.replayed {
+        let _ = writeln!(
+            out,
+            "本次是重放：同一幂等键的载荷已经执行过，没有再次写入。"
+        );
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// bod tracking import-git
+// ---------------------------------------------------------------------------
+
+/// `bod tracking import-git`：从已登记仓库读一次真实提交并登记来源身份。
+///
+/// **它和 `import` 的差别不是输出格式，而是「谁读 Git」**：这条命令从不接受
+/// `--commit` / `--digest` —— 对象 ID 与内容摘要必须由宿主从仓库里读出，命令行只是
+/// 一个「按这个引用去读」的指示。宿主是本机回环进程，所以 `--path` 指的仍是本机路径。
+///
+/// 走 `POST /api/v1/workbench/assignments`（`kind=import-git`），与桌面工作台的
+/// 「导入已有成果 → Git」是同一条写路由、同一份判定，不是第二套。
+pub fn import_git(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_api::WorkbenchAssignmentResponse;
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut key: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut connection: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut git_ref: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut requirement = String::new();
+    let mut owner: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--key" => {
+                key = Some(arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--project" => {
+                project = Some(arg(flags, index, "--project")?);
+                index += 2;
+            }
+            "--connection" => {
+                connection = Some(arg(flags, index, "--connection")?);
+                index += 2;
+            }
+            "--path" => {
+                path = Some(arg(flags, index, "--path")?);
+                index += 2;
+            }
+            "--ref" => {
+                git_ref = Some(arg(flags, index, "--ref")?);
+                index += 2;
+            }
+            "--title" => {
+                title = Some(arg(flags, index, "--title")?);
+                index += 2;
+            }
+            "--requirement" => {
+                requirement = arg(flags, index, "--requirement")?;
+                index += 2;
+            }
+            "--owner" => {
+                owner = Some(arg(flags, index, "--owner")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            flag @ ("--db" | "--company" | "--as") => {
+                return Err(refuse_legacy_flag("import-git", flag));
+            }
+            // 这四个不是「不支持」，是「不许由命令行声称」：它们必须来自仓库。
+            flag @ ("--commit" | "--digest" | "--object-type" | "--provider-object-id") => {
+                return Err(format!(
+                    "tracking import-git 不接受 {flag}：提交对象与摘要由宿主从仓库读出，\
+                     不能由调用方声称——能声称就能伪造一次「已交付」。"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "tracking import-git 不支持参数 {other}\n\n{}",
+                    usage()
+                ));
+            }
+        }
+    }
+
+    let key = key.ok_or_else(|| {
+        format!(
+            "tracking import-git 需要 --key <幂等键>（重试要落回同一次导入）\n\n{}",
+            usage()
+        )
+    })?;
+    let project = project
+        .ok_or_else(|| format!("tracking import-git 需要 --project <项目>\n\n{}", usage()))?;
+    let connection = connection.ok_or_else(|| {
+        format!(
+            "tracking import-git 需要 --connection <已登记仓库>\n\n{}",
+            usage()
+        )
+    })?;
+    let path =
+        path.ok_or_else(|| format!("tracking import-git 需要 --path <仓库路径>\n\n{}", usage()))?;
+    let git_ref =
+        git_ref.ok_or_else(|| format!("tracking import-git 需要 --ref <引用>\n\n{}", usage()))?;
+
+    let mut payload = serde_json::json!({
+        "kind": "import-git",
+        "project_id": project,
+        "idempotency_key": key,
+        "connection_id": connection,
+        "path": path,
+        "git_ref": git_ref,
+        "acceptance": requirement,
+    });
+    // 只有真给了才写进请求体：`null` 与「字段缺失」在宿主侧是两件事，
+    // 而 `deny_unknown_fields` 之后 `null` 会被当成「明确要空值」。
+    if let Some(object) = payload.as_object_mut() {
+        for (name, value) in [
+            ("title", title),
+            ("owner_id", owner),
+            ("correlation_id", correlation),
+            ("decided_at", decided_at),
+        ] {
+            if let Some(value) = value {
+                object.insert(name.to_string(), serde_json::json!(value));
+            }
+        }
+    }
+    let (client, status, body) =
+        post_to_host(descriptor, "/api/v1/workbench/assignments", &payload)?;
+    if status != 200 {
+        let (code, reason) = rejection_fields(&body);
+        let hint = match code.as_str() {
+            "BOD_SCOPE_DENIED" => format!(
+                "\n下一步：当前本机账户不是项目 {project} 的成员——导入写的是调用方点名的项目。\
+                 由该项目的管理者执行 `bod member add --project {project} --principal <本机账户>` \
+                 登记后再导入。"
+            ),
+            "BOD_NOT_FOUND" => format!(
+                "\n下一步：仓库 {connection} 没有登记在宿主里，或项目 {project} 不存在。\
+                 先确认连接 ID 与项目 ID；登记仓库用 `bod repository register`。"
+            ),
+            "BOD_INVALID_ARGUMENT" => "\n下一步：宿主读不出这个仓库或这个引用——确认 --path \
+                 指向一个 Git 工作树/仓库，且 --ref 能在其中解析。"
+                .to_string(),
+            "BOD_API_DENIED" => "\n下一步：宿主没有可用的主体或写端口。用本机账户重新启动 \
+                 `bod serve --db <库>`（主体在装配时读取，不接受请求自报）。"
+                .to_string(),
+            _ => String::new(),
+        };
+        return Err(rejection_message(&code, &reason, &hint));
+    }
+    let outcome: WorkbenchAssignmentResponse =
+        serde_json::from_str(&body).map_err(|_| unreadable_receipt(&body))?;
+    // 没有 `git` 就是契约破了：`import-git` 的回执必须带提交事实。
+    let git = outcome.git.clone().ok_or_else(|| {
+        format!(
+            "宿主回执缺 git 段：`import-git` 必须返回读到的提交事实，\
+             收到的是 {body}"
+        )
+    })?;
+
+    if json {
+        let mut value =
+            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        // 把提交事实摊到顶层：`--json` 的既有消费者按 `object_id` / `content_sha256`
+        // 取名，套一层 `git` 会让它们全部读空值，而这种破坏是静默的。
+        if let Some(object) = value.as_object_mut() {
+            object.remove("git");
+            if let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(&git) {
+                for (name, field) in fields {
+                    object.insert(name, field);
+                }
+            }
+            object.insert("project_id".to_string(), serde_json::json!(project));
+            object.insert(
+                "host".to_string(),
+                serde_json::json!({
+                    "instance_id": client.instance_id(),
+                    "address": client.address(),
+                }),
+            );
+        }
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", host_line(&client));
+    let _ = writeln!(out, "项目 {project}  仓库 {connection}  引用 {git_ref}");
+    let _ = writeln!(
+        out,
+        "跟踪项 {}（{}）",
+        outcome.tracking_id,
+        if git.created_tracking {
+            "新建"
+        } else {
+            "已有，未新建"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "来源 {}（{}）",
+        git.source_id.as_deref().unwrap_or("—"),
+        if git.created_source {
+            "新建"
+        } else {
+            "已有，未新建"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "提交 {}（{}） 内容 sha256 {}",
+        git.object_id, git.object_format, git.content_sha256
+    );
+    let _ = writeln!(out, "外发 {}", git.outbound);
+    let _ = writeln!(out, "当前版本 {}", outcome.version);
+    if git.replayed {
         let _ = writeln!(
             out,
             "本次是重放：同一幂等键的载荷已经执行过，没有再次写入。"
@@ -931,6 +1169,446 @@ pub fn send(flags: &[String]) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
+// bod tracking send-check / send-reconcile
+// ---------------------------------------------------------------------------
+
+/// `bod tracking send-check`：出站工作者的重验点，**不执行外发**。
+///
+/// 走 `POST /api/v1/delivery-send-intents/{id}/check`。请求只带意图 ID：
+/// 草稿、修订、证据、通道全由宿主从库里读——让命令行声明「我认为发的是第几版」
+/// 正是双点重验要挡的事。
+///
+/// 重验通过只表示可以进入渠道；真实文件写出走 `bod tracking dispatch`。
+pub fn send_check(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_api::SendCheckResponse;
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut intent: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--intent" => {
+                intent = Some(arg(flags, index, "--intent")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            flag @ ("--db" | "--company" | "--as") => {
+                return Err(refuse_legacy_flag("send-check", flag));
+            }
+            other => {
+                return Err(format!(
+                    "tracking send-check 不支持参数 {other}\n\n{}",
+                    usage()
+                ));
+            }
+        }
+    }
+
+    let intent = intent.ok_or_else(|| {
+        format!(
+            "tracking send-check 需要 --intent <发送意图>\n\n{}",
+            usage()
+        )
+    })?;
+    let mut payload = serde_json::json!({});
+    if let Some(object) = payload.as_object_mut() {
+        for (name, value) in [("correlation_id", correlation), ("decided_at", decided_at)] {
+            if let Some(value) = value {
+                object.insert(name.to_string(), serde_json::json!(value));
+            }
+        }
+    }
+    let path = format!("/api/v1/delivery-send-intents/{intent}/check");
+    let (client, status, body) = post_to_host(descriptor, &path, &payload)?;
+    if status != 200 {
+        let (code, reason) = rejection_fields(&body);
+        let hint = match code.as_str() {
+            // 阻断不是回滚式拒绝：意图与草稿已经转待重审，别让人以为「重跑一次就好」。
+            "SEND_BLOCKED" => format!(
+                "\n下一步：意图 {intent} 与草稿已转待重审、仍可查；核对差异后重新审签。\
+                 不要重发旧意图。"
+            ),
+            "SEND_INTENT_NOT_FOUND" => {
+                format!(
+                    "\n下一步：确认意图 ID {intent} 有没有抄错。`bod tracking send` 的回执里带 send_intent_id。"
+                )
+            }
+            "SEND_NOT_RELEASE_OPERATOR" => "\n下一步：发送需要发布操作人授权。请管理员用 \
+                 `bod release-operator` 登记本机主体，或换有权限的账户。"
+                .to_string(),
+            "BOD_API_DENIED" => "\n下一步：宿主没有可用的主体或写端口。用本机账户重新启动 \
+                 `bod serve --db <库>`。"
+                .to_string(),
+            _ => String::new(),
+        };
+        return Err(rejection_message(&code, &reason, &hint));
+    }
+    let outcome: SendCheckResponse =
+        serde_json::from_str(&body).map_err(|_| unreadable_receipt(&body))?;
+
+    if json {
+        let mut value =
+            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "host".to_string(),
+                serde_json::json!({
+                    "instance_id": client.instance_id(),
+                    "address": client.address(),
+                }),
+            );
+        }
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", host_line(&client));
+    let _ = writeln!(
+        out,
+        "发送意图 {}  重验通过 {}",
+        outcome.send_intent_id, outcome.ready
+    );
+    let _ = writeln!(out, "{}", outcome.note);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// bod tracking upload
+// ---------------------------------------------------------------------------
+
+/// `bod tracking upload`：把已审草稿正文写进已登记的本地目录（P8 2.2 的第二时点）。
+///
+/// 走 `POST /api/v1/delivery-send-intents/{id}/dispatch`。**目的地只在
+/// `bod channel register --path` 时绑定**，所以本命令不接受 `--path`：命令行再指定
+/// 一次目录，等于把「东西投到另一个地方」降级成一次参数手误。同样不接受
+/// `--digest` / `--commit`——摘要必须由写出后读回得到，否则回执证明的是调用方的说法。
+///
+/// 结果未知不得重发：判定在宿主（`outbox.status` 是 `unknown`/`dispatched` 就拒），
+/// 客户端只把拒绝码翻成「先去对账」。
+pub fn upload(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_api::DispatchSendResponse;
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut intent: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut connection: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--intent" => {
+                intent = Some(arg(flags, index, "--intent")?);
+                index += 2;
+            }
+            "--project" => {
+                project = Some(arg(flags, index, "--project")?);
+                index += 2;
+            }
+            "--connection" => {
+                connection = Some(arg(flags, index, "--connection")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            flag @ ("--db" | "--company" | "--as") => {
+                return Err(refuse_legacy_flag("upload", flag));
+            }
+            // 不是「还不支持」，是「语义上不该存在」：目的地由渠道登记决定。
+            "--path" => {
+                return Err(
+                    "tracking upload 不接受 --path：目的地目录在 `bod channel register --path` \
+                     时绑定，外发时不得另指一个目录（否则同一渠道的旧登记可以被绕过）。\n\
+                     下一步：要换目录，先 `bod channel revoke` 撤销旧登记，再按新目录 \
+                     `bod channel register --path` 重新登记——目的地只在登记那一步决定。"
+                        .to_string(),
+                );
+            }
+            "--digest" | "--commit" => {
+                return Err(
+                    "tracking upload 不接受调用方声称的摘要：必须由写出后读回得到。".to_string(),
+                );
+            }
+            other => {
+                return Err(format!("tracking upload 不支持参数 {other}\n\n{}", usage()));
+            }
+        }
+    }
+    let intent =
+        intent.ok_or_else(|| format!("tracking upload 需要 --intent <发送意图>\n\n{}", usage()))?;
+    let project =
+        project.ok_or_else(|| format!("tracking upload 需要 --project <项目>\n\n{}", usage()))?;
+    let connection = connection.ok_or_else(|| {
+        format!(
+            "tracking upload 需要 --connection <已登记渠道>\n\n{}",
+            usage()
+        )
+    })?;
+
+    let payload = serde_json::json!({
+        "project_id": project,
+        "channel_id": connection,
+        "correlation_id": correlation,
+        "decided_at": decided_at,
+    });
+    let path = format!("/api/v1/delivery-send-intents/{intent}/dispatch");
+    let (client, status, body) = post_to_host(descriptor, &path, &payload)?;
+    if status != 200 {
+        let (code, reason) = rejection_fields(&body);
+        let hint = match code.as_str() {
+            "FILE_UPLOAD_UNKNOWN_NO_RESEND" => format!(
+                "\n下一步：先 `bod tracking send-reconcile --intent {intent} --result \
+                 unknown|not-dispatched`，不要再 upload。"
+            ),
+            "FILE_UPLOAD_UNAUTHORIZED" => {
+                "\n下一步：本机主体不在发布操作人名单里。由公司管理者用 `bod operator add` \
+                 登记（CLI 上写不出别的归属）。"
+                    .to_string()
+            }
+            "FILE_UPLOAD_NOT_REGISTERED" => format!(
+                "\n下一步：渠道 {connection} 还没登记，先 `bod channel register --project <项目> \
+                 --channel-id {connection} --path <目录>`。"
+            ),
+            "FILE_UPLOAD_CHANNEL_REVOKED" => format!(
+                "\n下一步：渠道 {connection} 已撤销，旧身份不得再指向目的地；按现目录重新登记。"
+            ),
+            "FILE_UPLOAD_IDENTITY_MISMATCH" => {
+                "\n下一步：登记时的目录身份与现在的不一致（目录被替换或挂载换了）。核对清楚正确 \
+                 目录后，`bod channel revoke` 撤销旧登记，再按现目录 `bod channel register --path` \
+                 重新登记。"
+                    .to_string()
+            }
+            "FILE_UPLOAD_CHANNEL_MISMATCH" => format!(
+                "\n下一步：意图绑定的不是 {connection}。用 `--connection` 传回它原本的通道。"
+            ),
+            "FILE_UPLOAD_SCOPE_MISMATCH" => format!(
+                "\n下一步：渠道 {connection} 不属于项目 {project}；确认 --project 与登记时一致。"
+            ),
+            "FILE_UPLOAD_DEST_CONFLICT" => {
+                "\n下一步：目的地已有同名但内容不同的文件。本命令不覆盖：人工确认后清掉它，\
+                 或换一条通道。"
+                    .to_string()
+            }
+            "SEND_BLOCKED" => "\n下一步：草稿或意图已被转回待重审（授权、证据或目标变了）。读 \
+                 `bod tracking --id <跟踪项>` 看当前状态，重审后再 send。"
+                .to_string(),
+            "FILE_UPLOAD_INTENT_NOT_FOUND" | "BOD_NOT_FOUND" => {
+                format!("\n下一步：核对发送意图 ID {intent} 有没有抄错。")
+            }
+            "BOD_API_DENIED" => "\n下一步：宿主没有可用的主体或写端口。用本机账户重新启动 \
+                 `bod serve --db <库>`。"
+                .to_string(),
+            _ => String::new(),
+        };
+        return Err(rejection_message(&code, &reason, &hint));
+    }
+    let receipt: DispatchSendResponse =
+        serde_json::from_str(&body).map_err(|_| unreadable_receipt(&body))?;
+
+    if json {
+        let mut value =
+            serde_json::to_value(&receipt).map_err(|err| format!("序列化失败：{err}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "host".to_string(),
+                serde_json::json!({
+                    "instance_id": client.instance_id(),
+                    "address": client.address(),
+                }),
+            );
+        }
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", host_line(&client));
+    let _ = writeln!(
+        out,
+        "发送意图 {}  渠道 {}  文件 {}  sha256 {}",
+        receipt.send_intent_id, receipt.channel_id, receipt.dest_file, receipt.content_sha256
+    );
+    let _ = writeln!(
+        out,
+        "外调 {}  状态 {}",
+        receipt.outbound_calls,
+        match receipt.delivery_status {
+            bod_app::delivery_api::DispatchDeliveryStatus::Confirmed => "confirmed",
+        }
+    );
+    if receipt.replayed {
+        let _ = writeln!(out, "本次是重放：已有回执，没有再次写入。");
+    }
+    Ok(out)
+}
+
+/// `bod tracking send-reconcile`：回包丢失后的对账登记，**不推断送达**。
+///
+/// 走 `POST /api/v1/delivery-send-intents/{id}/reconcile`。只接受
+/// `unknown` 与 `not-dispatched`：渠道是否送达必须另有查证记录，
+/// 「口头 delivered」不入库，也不会触发补发。
+pub fn send_reconcile(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_api::SendReconcileResponse;
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut intent: Option<String> = None;
+    let mut result: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--intent" => {
+                intent = Some(arg(flags, index, "--intent")?);
+                index += 2;
+            }
+            "--result" => {
+                result = Some(arg(flags, index, "--result")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            flag @ ("--db" | "--company" | "--as") => {
+                return Err(refuse_legacy_flag("send-reconcile", flag));
+            }
+            other => {
+                return Err(format!(
+                    "tracking send-reconcile 不支持参数 {other}\n\n{}",
+                    usage()
+                ));
+            }
+        }
+    }
+
+    let intent = intent.ok_or_else(|| {
+        format!(
+            "tracking send-reconcile 需要 --intent <发送意图>\n\n{}",
+            usage()
+        )
+    })?;
+    let result = result.ok_or_else(|| {
+        format!(
+            "tracking send-reconcile 需要 --result unknown|not-dispatched\n\n{}",
+            usage()
+        )
+    })?;
+    // 本地先挡一次词法错误：这条拒绝不归属任何业务对象，宿主那边也没有事务可回滚。
+    // 取值域由宿主的 `ReconcileResult` 定，这里只复述，不另立一份答案。
+    if !matches!(result.as_str(), "unknown" | "not-dispatched") {
+        return Err(format!(
+            "对账结果 {result} 不允许：只接受 unknown 或 not-dispatched；\
+             渠道送达必须另有查证记录，不能口头写 confirmed（SEND_RECONCILE_RESULT_INVALID）"
+        ));
+    }
+    let mut payload = serde_json::json!({ "result": result });
+    if let Some(object) = payload.as_object_mut() {
+        for (name, value) in [("correlation_id", correlation), ("decided_at", decided_at)] {
+            if let Some(value) = value {
+                object.insert(name.to_string(), serde_json::json!(value));
+            }
+        }
+    }
+    let path = format!("/api/v1/delivery-send-intents/{intent}/reconcile");
+    let (client, status, body) = post_to_host(descriptor, &path, &payload)?;
+    if status != 200 {
+        let (code, reason) = rejection_fields(&body);
+        let hint = match code.as_str() {
+            "SEND_INTENT_NOT_FOUND" => {
+                format!(
+                    "\n下一步：确认意图 ID {intent} 有没有抄错。`bod tracking send` 的回执里带 send_intent_id。"
+                )
+            }
+            "SEND_INTENT_STATE" => "\n下一步：意图已转待重审，说明它已经被判过「未进入渠道」。\
+                 重走发送请重新审签，不要再用对账改状态。"
+                .to_string(),
+            "SEND_CHANNEL_UNBOUND" => "\n下一步：意图绑定的通道在出站台账里没有对应条目。\
+                 先核对 outbox 与意图，不要按另一行派发。"
+                .to_string(),
+            "BOD_API_DENIED" => "\n下一步：宿主没有可用的主体或写端口。用本机账户重新启动 \
+                 `bod serve --db <库>`。"
+                .to_string(),
+            _ => String::new(),
+        };
+        return Err(rejection_message(&code, &reason, &hint));
+    }
+    let outcome: SendReconcileResponse =
+        serde_json::from_str(&body).map_err(|_| unreadable_receipt(&body))?;
+
+    if json {
+        let mut value =
+            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "host".to_string(),
+                serde_json::json!({
+                    "instance_id": client.instance_id(),
+                    "address": client.address(),
+                }),
+            );
+        }
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", host_line(&client));
+    let _ = writeln!(
+        out,
+        "发送意图 {}  对账 {}",
+        outcome.send_intent_id, outcome.result
+    );
+    let _ = writeln!(out, "意图状态 {}  送达状态 unknown", outcome.intent_status);
+    let _ = writeln!(out, "{}", outcome.note);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // bod tracking correct
 // ---------------------------------------------------------------------------
 
@@ -1119,6 +1797,874 @@ pub fn correct(flags: &[String]) -> Result<String, String> {
         out,
         "受影响目标 {}  已知下游 {}（均为待通知，未尝试投递）",
         outcome.affected_count, outcome.downstream_count
+    );
+    if outcome.replayed {
+        let _ = writeln!(out, "幂等重放：返回首次执行结果，未新增记录。");
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// bod tracking dispatch / dispatch-check
+// ---------------------------------------------------------------------------
+
+/// `bod tracking dispatch`：受理制品分发意图（P10 2.1）。只登记六项绑定，不外调。
+///
+/// 走 `POST /api/v1/delivery-tracking/{id}/dispatches`。这条与
+/// `bod tracking send` 之后的文件外发**不是一回事**：它只回答「哪一版制品、
+/// 经哪条获准通道、发往哪个目的地」，`delivery_status` 恒为 `unknown`。
+///
+/// 不接受 `--as`：主体由本机账户确定，自报会让对外动作的归属可改写。
+pub fn dispatch(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_api::DispatchAcceptResponse;
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut tracking_id: Option<String> = None;
+    let mut target_id: Option<String> = None;
+    let mut project_id: Option<String> = None;
+    let mut artifact_revision: Option<String> = None;
+    let mut verdict: Option<String> = None;
+    let mut verdict_evidence: Option<String> = None;
+    let mut channel: Option<String> = None;
+    let mut dest_environment: Option<String> = None;
+    let mut dest_identity: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--id" => {
+                tracking_id = Some(arg(flags, index, "--id")?);
+                index += 2;
+            }
+            "--target" => {
+                target_id = Some(arg(flags, index, "--target")?);
+                index += 2;
+            }
+            "--project" => {
+                project_id = Some(arg(flags, index, "--project")?);
+                index += 2;
+            }
+            "--artifact-revision" => {
+                artifact_revision = Some(arg(flags, index, "--artifact-revision")?);
+                index += 2;
+            }
+            "--verdict" => {
+                verdict = Some(arg(flags, index, "--verdict")?);
+                index += 2;
+            }
+            "--verdict-evidence" => {
+                verdict_evidence = Some(arg(flags, index, "--verdict-evidence")?);
+                index += 2;
+            }
+            "--channel" => {
+                channel = Some(arg(flags, index, "--channel")?);
+                index += 2;
+            }
+            "--dest-environment" => {
+                dest_environment = Some(arg(flags, index, "--dest-environment")?);
+                index += 2;
+            }
+            "--dest-identity" => {
+                dest_identity = Some(arg(flags, index, "--dest-identity")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            flag @ ("--db" | "--company" | "--as") => {
+                return Err(refuse_legacy_flag("dispatch", flag));
+            }
+            other => {
+                return Err(format!(
+                    "tracking dispatch 不支持参数 {other}\n\n{}",
+                    usage()
+                ));
+            }
+        }
+    }
+
+    let tracking_id = tracking_id
+        .ok_or_else(|| format!("tracking dispatch 需要 --id <跟踪项>\n\n{}", usage()))?;
+    let target_id = target_id
+        .ok_or_else(|| format!("tracking dispatch 需要 --target <目标 ID>\n\n{}", usage()))?;
+    let project_id = project_id
+        .ok_or_else(|| format!("tracking dispatch 需要 --project <项目>\n\n{}", usage()))?;
+    let artifact_revision = artifact_revision.ok_or_else(|| {
+        format!(
+            "tracking dispatch 需要 --artifact-revision <已接受制品版本>\n\n{}",
+            usage()
+        )
+    })?;
+    let verdict = verdict
+        .ok_or_else(|| format!("tracking dispatch 需要 --verdict <当前判定>\n\n{}", usage()))?;
+    let verdict_evidence = verdict_evidence.ok_or_else(|| {
+        format!(
+            "tracking dispatch 需要 --verdict-evidence <判定依据的证据修订>\n\n{}",
+            usage()
+        )
+    })?;
+    let channel = channel
+        .ok_or_else(|| format!("tracking dispatch 需要 --channel <获准通道>\n\n{}", usage()))?;
+    let dest_environment = dest_environment.ok_or_else(|| {
+        format!(
+            "tracking dispatch 需要 --dest-environment <环境>\n\n{}",
+            usage()
+        )
+    })?;
+    let dest_identity = dest_identity.ok_or_else(|| {
+        format!(
+            "tracking dispatch 需要 --dest-identity <部署身份>\n\n{}",
+            usage()
+        )
+    })?;
+
+    let payload = serde_json::json!({
+        "project_id": project_id,
+        "target_id": target_id,
+        "artifact_revision": artifact_revision,
+        "verdict": verdict,
+        "verdict_evidence_revision": verdict_evidence,
+        "channel": channel,
+        "dest_environment": dest_environment,
+        "dest_identity": dest_identity,
+        "correlation_id": correlation,
+        "decided_at": decided_at,
+    });
+    let path = format!("/api/v1/delivery-tracking/{tracking_id}/dispatches");
+    let (client, status, body) = post_to_host(descriptor, &path, &payload)?;
+    if status != 200 {
+        let (code, reason) = rejection_fields(&body);
+        let hint = match code.as_str() {
+            "DISPATCH_ARTIFACT_NOT_ACCEPTED" => {
+                "\n下一步：先接受该制品版本，再带着同一修订来分发。".to_string()
+            }
+            "DISPATCH_VERDICT_MISSING" | "DISPATCH_VERDICT_MISMATCH" => format!(
+                "\n下一步：用 `bod tracking --descriptor <描述文件> --id {tracking_id} --json` \
+                 读当前判定再回传。"
+            ),
+            "DISPATCH_EVIDENCE_REVISION_MISMATCH" => format!(
+                "\n下一步：证据修订也跟着变了。重读目标 `{target_id}` 的当前证据修订再提交。"
+            ),
+            "DISPATCH_TARGET_UNAUTHORIZED"
+            | "DISPATCH_APPROVAL_REQUIRED"
+            | "DISPATCH_POLICY_MISSING" => {
+                "\n下一步：由项目负责人授予该目的地（必要时留下逐次批准）后再受理。".to_string()
+            }
+            "DISPATCH_TRACKING_NOT_FOUND" => {
+                format!("\n下一步：确认跟踪项 ID {tracking_id} 有没有抄错。")
+            }
+            "BOD_API_DENIED" => "\n下一步：宿主没有可用的主体或写端口。用本机账户重新启动 \
+                 `bod serve --db <库>`。"
+                .to_string(),
+            _ => String::new(),
+        };
+        return Err(rejection_message(&code, &reason, &hint));
+    }
+    let outcome: DispatchAcceptResponse =
+        serde_json::from_str(&body).map_err(|_| unreadable_receipt(&body))?;
+
+    if json {
+        let mut value =
+            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "host".to_string(),
+                serde_json::json!({
+                    "instance_id": client.instance_id(),
+                    "address": client.address(),
+                }),
+            );
+        }
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", host_line(&client));
+    let _ = writeln!(
+        out,
+        "分发意图 {}  目标 {}  制品 {}",
+        outcome.dispatch_id, outcome.target_id, outcome.artifact_revision
+    );
+    let _ = writeln!(
+        out,
+        "判定 {}  通道 {}  目的地 {}:{}",
+        outcome.verdict, outcome.channel, outcome.dest_environment, outcome.dest_identity
+    );
+    let _ = writeln!(
+        out,
+        "送达状态 unknown：本次只登记意图，**没有渠道调用、没有外发**。"
+    );
+    if outcome.replayed {
+        let _ = writeln!(
+            out,
+            "本次是重放：同一组绑定返回首次受理的结果，没有第二行。"
+        );
+    }
+    Ok(out)
+}
+
+/// `bod tracking dispatch-check`：出站前按原绑定重验（P10 2.2）。不外发。
+///
+/// 走 `POST /api/v1/delivery-dispatches/{id}/check`。请求只带意图 ID：
+/// 绑定、通道策略与当前判定全由宿主读——让命令行声明「绑的是哪个目的地」
+/// 正是双点重验要挡的事。
+pub fn dispatch_check(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_api::DispatchCheckResponse;
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut dispatch_id: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--dispatch" => {
+                dispatch_id = Some(arg(flags, index, "--dispatch")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            flag @ ("--db" | "--company" | "--as") => {
+                return Err(refuse_legacy_flag("dispatch-check", flag));
+            }
+            other => {
+                return Err(format!(
+                    "tracking dispatch-check 不支持参数 {other}\n\n{}",
+                    usage()
+                ));
+            }
+        }
+    }
+
+    let dispatch_id = dispatch_id.ok_or_else(|| {
+        format!(
+            "tracking dispatch-check 需要 --dispatch <分发意图>\n\n{}",
+            usage()
+        )
+    })?;
+    let mut payload = serde_json::json!({});
+    if let Some(object) = payload.as_object_mut() {
+        for (name, value) in [("correlation_id", correlation), ("decided_at", decided_at)] {
+            if let Some(value) = value {
+                object.insert(name.to_string(), serde_json::json!(value));
+            }
+        }
+    }
+    let path = format!("/api/v1/delivery-dispatches/{dispatch_id}/check");
+    let (client, status, body) = post_to_host(descriptor, &path, &payload)?;
+    if status != 200 {
+        let (code, reason) = rejection_fields(&body);
+        let hint = match code.as_str() {
+            // 阻断不是回滚式拒绝：意图已转待复核，别让人以为「重跑一次就好」。
+            "DISPATCH_BLOCKED" => "\n下一步：分发意图已转待复核、仍可查；核对通道策略或当前判定\
+                 后再重新受理。不要重发旧意图。"
+                .to_string(),
+            "DISPATCH_INTENT_NOT_FOUND" => format!(
+                "\n下一步：确认分发意图 ID {dispatch_id} 有没有抄错。`bod tracking dispatch` 的回执里带 dispatch_id。"
+            ),
+            "DISPATCH_INTENT_STATE" => "\n下一步：这条意图已经不在 `prepared`，先读它的当前状态，\
+                 不要拿旧状态再试。"
+                .to_string(),
+            "BOD_API_DENIED" => "\n下一步：宿主没有可用的主体或写端口。用本机账户重新启动 \
+                 `bod serve --db <库>`。"
+                .to_string(),
+            _ => String::new(),
+        };
+        return Err(rejection_message(&code, &reason, &hint));
+    }
+    let outcome: DispatchCheckResponse =
+        serde_json::from_str(&body).map_err(|_| unreadable_receipt(&body))?;
+
+    if json {
+        let mut value =
+            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "host".to_string(),
+                serde_json::json!({
+                    "instance_id": client.instance_id(),
+                    "address": client.address(),
+                }),
+            );
+        }
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", host_line(&client));
+    let _ = writeln!(
+        out,
+        "分发意图 {}  重验通过 {}",
+        outcome.dispatch_id, outcome.ready
+    );
+    let _ = writeln!(out, "{}", outcome.note);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// bod tracking deploy-correct
+// ---------------------------------------------------------------------------
+
+/// `bod tracking deploy-correct`：受理部署纠正意图（P11 2.2 / MP-T6）。只登记，不外发。
+///
+/// 走 `POST /api/v1/delivery-dispatches/{id}/corrections`。与 `bod tracking correct`
+/// （P8 答复更正）是两条命令：那边改的是「发给客户的答复」，绑发送意图与替代草稿；
+/// 这边是「已落到环境的部署要回滚或重部署」，绑原分发行、要独立授权，原行只被引用
+/// 不被改写（design D3）。
+///
+/// 四项输入刻意很少：原动作、获准修订、授予（必要时逐次批准）、幂等键。目标与目的地
+/// 由原动作决定——命令行上再给一次，就等于把纠正变成一次新分发。
+pub fn deploy_correct(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_api::DeployCorrectionResponse;
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut original: Option<String> = None;
+    let mut revision: Option<String> = None;
+    let mut grant: Option<String> = None;
+    let mut approval: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--dispatch" => {
+                original = Some(arg(flags, index, "--dispatch")?);
+                index += 2;
+            }
+            "--revision" => {
+                revision = Some(arg(flags, index, "--revision")?);
+                index += 2;
+            }
+            "--grant" => {
+                grant = Some(arg(flags, index, "--grant")?);
+                index += 2;
+            }
+            "--approval" => {
+                approval = Some(arg(flags, index, "--approval")?);
+                index += 2;
+            }
+            "--key" => {
+                key = Some(arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            flag @ ("--db" | "--company" | "--as") => {
+                return Err(refuse_legacy_flag("deploy-correct", flag));
+            }
+            // 不是「不支持」，是「语义上不该存在」：原动作已经定了目标与目的地，
+            // 再来一个就成了另一次分发。所以先说清为什么，而不是给一句参数错误。
+            flag @ ("--target" | "--dest-environment" | "--dest-identity") => {
+                return Err(format!(
+                    "deploy-correct 不接受 {flag}：纠正只能针对原动作的那个目标与目的地，\
+                     另行指定就等于把纠正变成一次新分发。"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "tracking deploy-correct 不支持参数 {other}\n\n{}",
+                    usage()
+                ));
+            }
+        }
+    }
+
+    let original = original.ok_or_else(|| {
+        format!(
+            "tracking deploy-correct 需要 --dispatch <原分发意图>\n\n{}",
+            usage()
+        )
+    })?;
+    let revision = revision.ok_or_else(|| {
+        format!(
+            "tracking deploy-correct 需要 --revision <获准修订>\n\n{}",
+            usage()
+        )
+    })?;
+    let grant = grant.ok_or_else(|| {
+        format!(
+            "tracking deploy-correct 需要 --grant <部署授予>\n\n{}",
+            usage()
+        )
+    })?;
+    let key =
+        key.ok_or_else(|| format!("tracking deploy-correct 需要 --key <幂等键>\n\n{}", usage()))?;
+
+    let payload = serde_json::json!({
+        "approved_revision": revision,
+        "grant_id": grant,
+        "approval_id": approval,
+        "idempotency_key": key,
+        "correlation_id": correlation,
+        "decided_at": decided_at,
+    });
+    let path = format!("/api/v1/delivery-dispatches/{original}/corrections");
+    let (client, status, body) = post_to_host(descriptor, &path, &payload)?;
+    if status != 200 {
+        let (code, reason) = rejection_fields(&body);
+        let hint = match code.as_str() {
+            // 「未知先对账」是这条命令的核心判定，提示必须给出下一步而不是「被拒了」。
+            "DEPLOY_CORRECTION_ORIGINAL_UNKNOWN" => format!(
+                "\n下一步：先用回执或环境证据确认分发 {original} 到底有没有落地；\
+                 对账完成前既不要重发，也不要另起纠正。"
+            ),
+            "DEPLOY_CORRECTION_ORIGINAL_NOT_FOUND" => {
+                "\n下一步：核对 --dispatch 是否抄错；该跟踪项的分发记录可用 \
+                 `bod tracking versions` 查看。"
+                    .to_string()
+            }
+            "DEPLOY_CORRECTION_REVISION_NOT_ACCEPTED" => {
+                "\n下一步：先接受该制品版本（验收记录未被取代），再带着同一修订来纠正。"
+                    .to_string()
+            }
+            "DEPLOY_CORRECTION_GRANT_NOT_LIVE"
+            | "DEPLOY_CORRECTION_APPROVAL_REQUIRED"
+            | "DEPLOY_CORRECTION_APPROVAL_MISMATCH"
+            | "DEPLOY_CORRECTION_POLICY_MISSING"
+            | "DEPLOY_CORRECTION_POLICY_DISABLED" => {
+                "\n下一步：由项目负责人为该目的地补一条当前有效的授予（必要时留下逐次批准）后再提交。"
+                    .to_string()
+            }
+            "DEPLOY_CORRECTION_IDEMPOTENCY_CONFLICT" => {
+                "\n下一步：重放请原样重提；要改内容就换 --key。".to_string()
+            }
+            "BOD_API_DENIED" => "\n下一步：宿主没有可用的主体或写端口。用本机账户重新启动 \
+                 `bod serve --db <库>`。"
+                .to_string(),
+            _ => String::new(),
+        };
+        return Err(rejection_message(&code, &reason, &hint));
+    }
+    let outcome: DeployCorrectionResponse =
+        serde_json::from_str(&body).map_err(|_| unreadable_receipt(&body))?;
+
+    if json {
+        let mut value =
+            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "host".to_string(),
+                serde_json::json!({
+                    "instance_id": client.instance_id(),
+                    "address": client.address(),
+                }),
+            );
+        }
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", host_line(&client));
+    let _ = writeln!(
+        out,
+        "纠正 {}  原分发 {}  目标 {}",
+        outcome.correction_id, outcome.original_dispatch_id, outcome.target_id
+    );
+    let _ = writeln!(
+        out,
+        "获准修订 {}  目的地 {}:{}",
+        outcome.approved_revision, outcome.dest_environment, outcome.dest_identity
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        if outcome.replayed {
+            "同一幂等键重放：未新增行，原分发行也未改写。"
+        } else {
+            "已登记纠正意图：原分发行未被改写；本次未外发，落地与否要看环境证据。"
+        }
+    );
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// bod tracking delegate / delegate-revoke
+// ---------------------------------------------------------------------------
+
+/// `bod tracking delegate`：登记一条持续观察委任（P8 7.3.2）。
+///
+/// 委任回答的是「谁允许持续看哪个目标、看到什么时候」，不是「让某人执行什么」。
+/// 六要素缺一不可：缺期限的持续观察不会自己停，缺预算的委任一登记就已耗尽。
+///
+/// 走 `POST /api/v1/delivery-tracking/{id}/delegations`。**目标必须已经挂在跟踪项上**——
+/// 委任不能凭一次笔误建出客户记录，所以它和观察用同一道准入。
+pub fn delegate(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_api::{DelegationCreateResponse, TargetRef};
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut tracking_id: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut target: Option<TargetRef> = None;
+    let mut principal: Option<String> = None;
+    let mut expires_at_raw: Option<String> = None;
+    let mut frequency_secs: Option<i64> = None;
+    let mut budget: Option<i64> = None;
+    let mut allowed_actions: Vec<String> = Vec::new();
+    let mut stop_conditions: Vec<String> = Vec::new();
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--id" => {
+                tracking_id = Some(arg(flags, index, "--id")?);
+                index += 2;
+            }
+            "--key" => {
+                key = Some(arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--target" => {
+                if target.is_some() {
+                    return Err(
+                        "delegate 只接受一个 --target：一条委任对应一个客户目标".to_string()
+                    );
+                }
+                target = Some(parse_target(&arg(flags, index, "--target")?)?);
+                index += 2;
+            }
+            "--principal" => {
+                principal = Some(arg(flags, index, "--principal")?);
+                index += 2;
+            }
+            "--expires-at" => {
+                expires_at_raw = Some(arg(flags, index, "--expires-at")?);
+                index += 2;
+            }
+            "--frequency-secs" => {
+                frequency_secs = Some(
+                    arg(flags, index, "--frequency-secs")?
+                        .parse::<i64>()
+                        .map_err(|err| format!("--frequency-secs 必须是整数秒：{err}"))?,
+                );
+                index += 2;
+            }
+            "--budget" => {
+                budget = Some(
+                    arg(flags, index, "--budget")?
+                        .parse::<i64>()
+                        .map_err(|err| format!("--budget 必须是整数条数：{err}"))?,
+                );
+                index += 2;
+            }
+            "--allowed-action" => {
+                allowed_actions.push(arg(flags, index, "--allowed-action")?);
+                index += 2;
+            }
+            "--stop-condition" => {
+                stop_conditions.push(arg(flags, index, "--stop-condition")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            flag @ ("--db" | "--company" | "--as") => {
+                return Err(refuse_legacy_flag("delegate", flag));
+            }
+            other => {
+                return Err(format!(
+                    "tracking delegate 不支持参数 {other}\n\n{}",
+                    usage()
+                ));
+            }
+        }
+    }
+
+    let tracking_id = tracking_id
+        .ok_or_else(|| format!("tracking delegate 需要 --id <跟踪项>\n\n{}", usage()))?;
+    let key = key.ok_or_else(|| format!("tracking delegate 需要 --key <幂等键>\n\n{}", usage()))?;
+    let target = target.ok_or_else(|| {
+        format!(
+            "tracking delegate 需要恰好一个 --target <客户>:<环境>[:<部署单元>]\n\n{}",
+            usage()
+        )
+    })?;
+    let principal = principal
+        .ok_or_else(|| format!("tracking delegate 需要 --principal <主体>\n\n{}", usage()))?;
+    let expires_at_raw = expires_at_raw.ok_or_else(|| {
+        format!(
+            "tracking delegate 需要 --expires-at <RFC3339>：没有期限的持续观察不会自己停\n\n{}",
+            usage()
+        )
+    })?;
+    // 本地先解析一次只为把话说清（哪一段不对、长什么样）；宿主入库前会再解析并规范化。
+    let (expires_at, _) = bod_app::delivery_observation::parse_observed_at(&expires_at_raw)
+        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
+    let frequency_secs = frequency_secs.ok_or_else(|| {
+        format!(
+            "tracking delegate 需要 --frequency-secs <秒>\n\n{}",
+            usage()
+        )
+    })?;
+    let budget =
+        budget.ok_or_else(|| format!("tracking delegate 需要 --budget <条数>\n\n{}", usage()))?;
+
+    let mut payload = serde_json::json!({
+        "idempotency_key": key,
+        "target": target,
+        "principal_id": principal,
+        "expires_at": expires_at,
+        "frequency_secs": frequency_secs,
+        "budget": budget,
+        "allowed_actions": allowed_actions,
+        "stop_conditions": stop_conditions,
+    });
+    if let Some(object) = payload.as_object_mut() {
+        for (name, value) in [("correlation_id", correlation), ("decided_at", decided_at)] {
+            if let Some(value) = value {
+                object.insert(name.to_string(), serde_json::json!(value));
+            }
+        }
+    }
+    let path = format!("/api/v1/delivery-tracking/{tracking_id}/delegations");
+    let (client, status, body) = post_to_host(descriptor, &path, &payload)?;
+    if status != 200 {
+        let (code, reason) = rejection_fields(&body);
+        let hint = match code.as_str() {
+            "DELEGATION_TARGET_NOT_FOUND" => "\n下一步：先用 `bod tracking link` 把该目标挂到\
+                 这条跟踪项；委任不会凭空建客户记录。"
+                .to_string(),
+            "BOD_NOT_FOUND" | "DELEGATION_NOT_FOUND" => format!(
+                "\n下一步：跟踪项 {tracking_id} 在该宿主里不存在（或当前主体看不到）。\
+                 先确认 ID。"
+            ),
+            "DELEGATION_ALREADY_REVOKED" => {
+                "\n下一步：这条委任已撤销；历史仍可查。要恢复持续观察请登记一条新的委任。"
+                    .to_string()
+            }
+            "BOD_API_DENIED" => "\n下一步：宿主没有可用的主体或写端口。用本机账户重新启动 \
+                 `bod serve --db <库>`。"
+                .to_string(),
+            _ => String::new(),
+        };
+        return Err(rejection_message(&code, &reason, &hint));
+    }
+    let outcome: DelegationCreateResponse =
+        serde_json::from_str(&body).map_err(|_| unreadable_receipt(&body))?;
+
+    if json {
+        let mut value =
+            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "host".to_string(),
+                serde_json::json!({
+                    "instance_id": client.instance_id(),
+                    "address": client.address(),
+                }),
+            );
+        }
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", host_line(&client));
+    let _ = writeln!(
+        out,
+        "委任 {}  跟踪项 {}  主体 {}",
+        outcome.delegation_id, outcome.tracking_id, outcome.principal_id
+    );
+    let _ = writeln!(
+        out,
+        "目标 {}  至 {}  当前状态 {}",
+        outcome.target_id, outcome.expires_at, outcome.state
+    );
+    if outcome.replayed {
+        let _ = writeln!(out, "幂等重放：返回首次执行结果，未新增记录。");
+    }
+    Ok(out)
+}
+
+/// `bod tracking delegate-revoke`：撤销一条持续观察委任（P8 7.3.3）。
+///
+/// 撤销是**追加一条撤权事件**，原委任逐字不改：历史与「当时为什么撤」都要留着。
+/// 走 `POST /api/v1/delivery-delegations/{id}/revoke`。
+pub fn delegate_revoke(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_api::DelegationRevokeResponse;
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut delegation_id: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--delegation" => {
+                delegation_id = Some(arg(flags, index, "--delegation")?);
+                index += 2;
+            }
+            "--key" => {
+                key = Some(arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--reason" => {
+                reason = Some(arg(flags, index, "--reason")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            flag @ ("--db" | "--company" | "--as") => {
+                return Err(refuse_legacy_flag("delegate-revoke", flag));
+            }
+            other => {
+                return Err(format!(
+                    "tracking delegate-revoke 不支持参数 {other}\n\n{}",
+                    usage()
+                ));
+            }
+        }
+    }
+
+    let delegation_id = delegation_id.ok_or_else(|| {
+        format!(
+            "tracking delegate-revoke 需要 --delegation <委任 ID>\n\n{}",
+            usage()
+        )
+    })?;
+    let key = key.ok_or_else(|| {
+        format!(
+            "tracking delegate-revoke 需要 --key <幂等键>\n\n{}",
+            usage()
+        )
+    })?;
+    let reason = reason.ok_or_else(|| {
+        format!(
+            "tracking delegate-revoke 需要 --reason <原因>\n\n{}",
+            usage()
+        )
+    })?;
+
+    let mut payload = serde_json::json!({
+        "idempotency_key": key,
+        "reason": reason,
+    });
+    if let Some(object) = payload.as_object_mut() {
+        for (name, value) in [("correlation_id", correlation), ("decided_at", decided_at)] {
+            if let Some(value) = value {
+                object.insert(name.to_string(), serde_json::json!(value));
+            }
+        }
+    }
+    let path = format!("/api/v1/delivery-delegations/{delegation_id}/revoke");
+    let (client, status, body) = post_to_host(descriptor, &path, &payload)?;
+    if status != 200 {
+        let (code, reason_text) = rejection_fields(&body);
+        let hint = match code.as_str() {
+            "DELEGATION_ALREADY_REVOKED" => {
+                "\n下一步：这条委任已撤销；历史仍可查。要恢复持续观察请登记一条新委任。".to_string()
+            }
+            "BOD_NOT_FOUND" | "DELEGATION_NOT_FOUND" => format!(
+                "\n下一步：委任 {delegation_id} 在该宿主里不存在（或当前主体看不到）。\
+                 先确认 ID。"
+            ),
+            "BOD_API_DENIED" => "\n下一步：宿主没有可用的主体或写端口。用本机账户重新启动 \
+                 `bod serve --db <库>`。"
+                .to_string(),
+            _ => String::new(),
+        };
+        return Err(rejection_message(&code, &reason_text, &hint));
+    }
+    let outcome: DelegationRevokeResponse =
+        serde_json::from_str(&body).map_err(|_| unreadable_receipt(&body))?;
+
+    if json {
+        let mut value =
+            serde_json::to_value(&outcome).map_err(|err| format!("序列化失败：{err}"))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "host".to_string(),
+                serde_json::json!({
+                    "instance_id": client.instance_id(),
+                    "address": client.address(),
+                }),
+            );
+        }
+        let rendered = serde_json::to_string(&value).map_err(|err| format!("序列化失败：{err}"))?;
+        return Ok(format!("{rendered}\n"));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", host_line(&client));
+    let _ = writeln!(
+        out,
+        "委任 {}  已撤销 {}  时间 {}",
+        outcome.delegation_id, outcome.revoked, outcome.revoked_at
     );
     if outcome.replayed {
         let _ = writeln!(out, "幂等重放：返回首次执行结果，未新增记录。");

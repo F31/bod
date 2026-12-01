@@ -19,10 +19,21 @@ use crate::authorization::{
     classify_access,
 };
 use crate::delivery_correction::{CreateCorrectionCommand, CreateCorrectionOutcome};
+use crate::delivery_delegation::{
+    CreateDelegationCommand, CreateDelegationOutcome, DelegationError, RevokeDelegationCommand,
+    RevokeDelegationOutcome,
+};
+use crate::delivery_deploy_correction::{AcceptDeployCorrectionCommand, DeployCorrectionOutcome};
+use crate::delivery_dispatch::{
+    AcceptDispatchCommand, DispatchAcceptOutcome, DispatchCheckOutcome, RecheckDispatchCommand,
+};
 use crate::delivery_draft::{CreateDraftCommand, CreateDraftOutcome};
 use crate::delivery_link::{AppendLinkCommand, LinkOutcome};
 use crate::delivery_observation::{RecordObservationCommand, RecordObservationOutcome};
-use crate::delivery_send::{SendDraftCommand, SendDraftOutcome};
+use crate::delivery_send::{
+    CheckSendIntentCommand, ReconcileOutcome, ReconcileSendIntentCommand, SendCheckOutcome,
+    SendDraftCommand, SendDraftOutcome,
+};
 use crate::delivery_source::{ImportOutcome, ImportSourceCommand};
 use crate::domain::{DomainId, Scope};
 use crate::store::{SqliteStore, StoreError};
@@ -269,6 +280,195 @@ pub fn send_draft(
     let attempted = uow.send_delivery_draft(command, &facts, now_ms);
     uow.commit()?;
     attempted
+}
+
+/// 经写宿主做出站前重验（P8 6.2）。不调用渠道：`ready=true` 只表示可以进渠道。
+///
+/// 阻断路径在同一段事务里已经把意图与草稿转了待重审、并写了 `block-send`：
+/// **必须提交**，回滚会让「为什么不能发」这条事实跟着消失。
+pub fn check_send_intent(
+    store: &mut SqliteStore,
+    actor: &Principal,
+    command: &CheckSendIntentCommand,
+    now_ms: i64,
+) -> Result<SendCheckOutcome, StoreError> {
+    let facts = store.stage_facts(&command.company_id, &actor.id)?;
+    let uow = store.transaction()?;
+    let attempted = uow.recheck_send_intent(
+        &command.company_id,
+        &command.intent_id,
+        &facts,
+        actor.id.as_str(),
+        &command.correlation_id,
+        &command.decided_at,
+        now_ms,
+    );
+    uow.commit()?;
+    attempted
+}
+
+/// 经写宿主登记一次对账结论（P8 6.3）。不推断送达，也不自动补发。
+///
+/// 与重验相反：对账成功时状态变更与审计在同一段事务里，提交即落库；
+/// 被拒时一行都没写，让事务回滚，留痕由调用方在事务之外补。
+pub fn reconcile_send_intent(
+    store: &mut SqliteStore,
+    actor: &Principal,
+    command: &ReconcileSendIntentCommand,
+    now_ms: i64,
+) -> Result<ReconcileOutcome, StoreError> {
+    let uow = store.transaction()?;
+    match uow.reconcile_send_intent(
+        &command.company_id,
+        &command.intent_id,
+        command.result,
+        actor.id.as_str(),
+        &command.correlation_id,
+        &command.decided_at,
+        now_ms,
+    ) {
+        Ok(outcome) => {
+            uow.commit()?;
+            Ok(outcome)
+        }
+        Err(err) => {
+            let _ = uow.rollback();
+            Err(err)
+        }
+    }
+}
+
+/// 经写宿主受理一条制品分发意图（P10 2.1）。只登记六项绑定，不调用渠道。
+///
+/// 与发送重验相反：受理点被拒时一行都还没写，业务事务**必须回滚**，
+/// 留痕由调用方在事务之外补——回滚掉的那段里没有可留的东西。
+///
+/// 不接 `actor` 参数：唯一性判定（目的地授权、通道策略、逐次批准）全部读库里
+/// 已登记的事实，`actor_id` 由装配方从会话主体填进 `NewDispatch`，与
+/// `dispatch_send_intent` 同形。
+pub fn accept_dispatch_intent(
+    store: &mut SqliteStore,
+    command: &AcceptDispatchCommand,
+    now_ms: i64,
+) -> Result<DispatchAcceptOutcome, StoreError> {
+    let uow = store.transaction()?;
+    match uow.accept_delivery_dispatch(command, now_ms) {
+        Ok(outcome) => {
+            uow.commit()?;
+            Ok(outcome)
+        }
+        Err(err) => {
+            drop(uow);
+            Err(err)
+        }
+    }
+}
+
+/// 经写宿主做出站前按原绑定重验（P10 2.2）。不调用渠道。
+///
+/// 与发送重验同一套事务语义：阻断路径已经在事务里把意图转待复核并写了
+/// `block-dispatch`，**必须提交**，回滚会让「为什么不能发」跟着消失。
+pub fn recheck_dispatch_intent(
+    store: &mut SqliteStore,
+    command: &RecheckDispatchCommand,
+    now_ms: i64,
+) -> Result<DispatchCheckOutcome, StoreError> {
+    let uow = store.transaction()?;
+    let attempted = uow.recheck_delivery_dispatch(command, now_ms);
+    uow.commit()?;
+    attempted
+}
+
+/// 经写宿主受理一条部署纠正意图（P11 2.2 / MP-T6）。
+///
+/// 与 P10 受理同一套事务语义：受理点被拒时一行都还没写，业务事务**必须回滚**，
+/// 留痕由调用方在事务之外补——回滚掉的那段里没有可留的东西。
+///
+/// 不接 `actor` 参数：判定全部读库里已登记的事实（原分发行、验收、通道策略、
+/// 授予、逐次批准），`requested_by` 由装配方从会话主体填进命令。补一道成员闸门
+/// 会造出 CLI 直连时没有的拒绝类——那是行为变更，不随宿主化顺手做。
+pub fn accept_deploy_correction(
+    store: &mut SqliteStore,
+    command: &AcceptDeployCorrectionCommand,
+    now_ms: i64,
+) -> Result<DeployCorrectionOutcome, StoreError> {
+    let uow = store.transaction()?;
+    match uow.accept_deploy_correction(command, now_ms) {
+        Ok(outcome) => {
+            uow.commit()?;
+            Ok(outcome)
+        }
+        Err(err) => {
+            let _ = uow.rollback();
+            Err(err)
+        }
+    }
+}
+
+/// 经写宿主登记一条持续观察委任（P8 7.3.2）。
+///
+/// 命令点名了跟踪项，委任不凭空建客户记录：目标必须已经挂在跟踪项上，
+/// 所以准入拿 `target.customer_id` 过滤目标——与观察同一道门。
+pub fn create_delegation(
+    store: &mut SqliteStore,
+    actor: &Principal,
+    command: &CreateDelegationCommand,
+    now_ms: i64,
+) -> Result<CreateDelegationOutcome, StoreError> {
+    admit_existing_tracking(
+        store,
+        actor,
+        &command.company_id,
+        &command.tracking_id,
+        Some(command.target.customer_id.as_str()),
+        &command.decided_at,
+    )?;
+    let uow = store.transaction()?;
+    match uow.create_observation_delegation(command, now_ms) {
+        Ok(outcome) => {
+            uow.commit()?;
+            Ok(outcome)
+        }
+        Err(err) => {
+            let _ = uow.rollback();
+            Err(err)
+        }
+    }
+}
+
+/// 经写宿主撤销一条委任（P8 7.3.3）。
+///
+/// 命令只有委任 ID，所以先读快照拿到它所属的跟踪项与目标，再过同一道准入。
+/// 「委任不存在」与「委任存在但当前主体看不到」同答 `NotFound`——先读快照不会
+/// 用返回码枚举存在性，因为两者最后都落到同一个码上。
+pub fn revoke_delegation(
+    store: &mut SqliteStore,
+    actor: &Principal,
+    command: &RevokeDelegationCommand,
+    now_ms: i64,
+) -> Result<RevokeDelegationOutcome, StoreError> {
+    let snapshot = store
+        .delegation_snapshot(&command.company_id, &command.delegation_id)?
+        .ok_or_else(|| DelegationError::NotFound(command.delegation_id.clone()))?;
+    admit_existing_tracking(
+        store,
+        actor,
+        &command.company_id,
+        &snapshot.tracking_id,
+        Some(snapshot.target_id.as_str()),
+        &command.decided_at,
+    )?;
+    let uow = store.transaction()?;
+    match uow.revoke_observation_delegation(command, now_ms) {
+        Ok(outcome) => {
+            uow.commit()?;
+            Ok(outcome)
+        }
+        Err(err) => {
+            let _ = uow.rollback();
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]

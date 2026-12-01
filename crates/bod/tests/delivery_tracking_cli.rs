@@ -301,30 +301,13 @@ fn missing_db_flag_is_refused() {
     assert!(stderr.contains("--db"), "{stderr}");
 }
 
-/// 读命令不建库、不迁移：路径不存在就报错（P8 7.7.3）。
-///
-/// 三条断言各挡一件事：
-/// - **退出码非 0**：缺库不等于「库里没有记录」。用 0 退出，调用方会把空输出当成
-///   「确认了，什么都没有」，而这正是「路径写错」最常见的表现形式。
-/// - **报错里带路径**：否则用户不知道该改哪个参数。
-/// - **文件没被创建**：`SqliteStore::open` 会 `create_dir_all` 并建库跑迁移，
-///   于是一次读取会悄悄变成一次 schema 写入，还在错误的位置留下一份空库。
-#[test]
-fn read_commands_refuse_missing_db_instead_of_creating_it() {
-    for command in ["tracking", "sources"] {
-        let path = db_path();
-        assert!(!path.exists(), "{command}: 前置应为不存在的路径");
-        let db = path.to_string_lossy().to_string();
-        let (code, stdout, stderr) = run(&[command, "--db", &db]);
-        assert_ne!(code, 0, "{command} 缺库必须失败，实际 stdout：{stdout}");
-        assert!(
-            stdout.is_empty(),
-            "{command} 失败不该往 stdout 写半份结果：{stdout}"
-        );
-        assert!(stderr.contains("不存在"), "{command}: {stderr}");
-        assert!(!path.exists(), "{command} 不得创建库");
-    }
-}
+// 读命令不建库、不迁移：路径不存在就报错（P8 7.7.3）——**已搬到 `read_only_cli.rs`**。
+//
+// 这里原先只跑 `tracking` 与 `sources` 两条，而只读族实际有七条（另加 `observe` /
+// `tracking evidence` / `tracking versions` / `coordination gaps` / `coordination resume`）。
+// 5.2 把这张表、0 字节库「不跑迁移」的硬证据、以及 help 里「只读」字样与这张表的
+// 一一对应，一起收进 `crates/bod/tests/read_only_cli.rs`——一个判据两份用例，
+// 迟早只改一份。
 
 /// 写命令没有宿主时必须拒绝，并且**不碰库**（切片 1 / 5.1 的验收判据）。
 ///
@@ -372,11 +355,11 @@ fn observe_without_a_host_refuses_and_creates_nothing() {
     assert!(!path.exists(), "没有宿主时不得打开/创建数据库");
 }
 
-/// 五条写命令在**没有宿主**时也必须拒绝，且一个字节都不碰库。
+/// 所有写命令在**没有宿主**时也必须拒绝，且一个字节都不碰库。
 ///
 /// 判据不是「退出码非 0」：真正的失败是「先建库、再抱怨没有宿主」——
 /// 那会把一台还没有业务库的机器变成「有一个空库」的机器，而空库会让人以为
-/// 交付跟踪已经初始化过了。
+/// 交付跟踪已经初始化过了。5.1 收尾后这张表覆盖全部写子命令（含 `upload`）。
 #[test]
 fn write_commands_without_a_host_refuse_and_create_nothing() {
     let path = db_path();
@@ -470,12 +453,139 @@ fn write_commands_without_a_host_refuse_and_create_nothing() {
                 "acme:prod:web",
             ],
         ),
+        (
+            "import-git",
+            vec![
+                "tracking",
+                "import-git",
+                "--key",
+                "k-1",
+                "--project",
+                "project-1",
+                "--connection",
+                "conn-a",
+                "--path",
+                ".",
+                "--ref",
+                "HEAD",
+            ],
+        ),
+        (
+            "delegate",
+            vec![
+                "tracking",
+                "delegate",
+                "--id",
+                "dt-1",
+                "--key",
+                "k-1",
+                "--target",
+                "acme:prod:web",
+                "--principal",
+                "alice",
+                "--expires-at",
+                "2030-01-01T00:00:00Z",
+                "--frequency-secs",
+                "3600",
+                "--budget",
+                "5",
+                "--allowed-action",
+                "observe",
+                "--stop-condition",
+                "客户要求停止",
+            ],
+        ),
+        (
+            "delegate-revoke",
+            vec![
+                "tracking",
+                "delegate-revoke",
+                "--delegation",
+                "del-1",
+                "--key",
+                "k-1",
+                "--reason",
+                "客户撤权",
+            ],
+        ),
+        (
+            "send-check",
+            vec!["tracking", "send-check", "--intent", "si-1"],
+        ),
+        (
+            "send-reconcile",
+            vec![
+                "tracking",
+                "send-reconcile",
+                "--intent",
+                "si-1",
+                "--result",
+                "unknown",
+            ],
+        ),
+        (
+            "dispatch",
+            vec![
+                "tracking",
+                "dispatch",
+                "--id",
+                "dt-1",
+                "--target",
+                "t-1",
+                "--project",
+                "project-1",
+                "--artifact-revision",
+                "art-rev-1",
+                "--verdict",
+                "covered",
+                "--verdict-evidence",
+                "o-1",
+                "--channel",
+                "deploy",
+                "--dest-environment",
+                "prod",
+                "--dest-identity",
+                "cluster-a",
+            ],
+        ),
+        (
+            "dispatch-check",
+            vec!["tracking", "dispatch-check", "--dispatch", "disp-1"],
+        ),
+        (
+            "deploy-correct",
+            vec![
+                "tracking",
+                "deploy-correct",
+                "--dispatch",
+                "disp-1",
+                "--revision",
+                "art-rev-1",
+                "--grant",
+                "dgr-1",
+                "--key",
+                "k-1",
+            ],
+        ),
+        (
+            "upload",
+            vec![
+                "tracking",
+                "upload",
+                "--intent",
+                "si-1",
+                "--project",
+                "project-1",
+                "--connection",
+                "channel-acme",
+            ],
+        ),
     ];
 
     for (name, command) in cases {
         // `--descriptor` 紧跟在子命令之后：位置不敏感，但放在最前面读起来最省事。
         let mut args: Vec<&str> = command[..2].to_vec();
-        args.extend_from_slice(&["--descriptor", &desc]);
+        args.extend_from_slice(&["--descriptor", desc.as_str()]);
         args.extend_from_slice(&command[2..]);
         let (code, stdout, stderr) = run(&args);
         assert_ne!(code, 0, "{name} 没有宿主必须失败，实际 stdout：{stdout}");
@@ -2052,7 +2162,6 @@ fn send_check_blocks_after_a_post_enqueue_rollback() {
     seed(&path);
     seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
-    let db = path.to_string_lossy().to_string();
     let host = start_host(&path);
     let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-5", "人工正文");
     let (code, stdout, stderr) = run_as(
@@ -2069,8 +2178,8 @@ fn send_check_blocks_after_a_post_enqueue_rollback() {
         &[
             "tracking",
             "send-check",
-            "--db",
-            &db,
+            "--descriptor",
+            host.descriptor(),
             "--intent",
             intent,
             "--json",
@@ -2110,15 +2219,16 @@ fn send_check_blocks_after_a_post_enqueue_rollback() {
 fn a_refused_send_check_leaves_a_denial_audit_and_no_state_change() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    // 写命令必须有宿主：切片 1 之后 CLI 不再自己开库（见无宿主判据）。
+    let host = start_host(&path);
 
     let (code, _, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "send-check",
-            "--db",
-            &db,
+            "--descriptor",
+            host.descriptor(),
             "--intent",
             "si-missing",
             "--json",
@@ -2161,7 +2271,6 @@ fn send_check_ready_explicitly_says_nothing_was_sent() {
     seed(&path);
     seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
-    let db = path.to_string_lossy().to_string();
     let host = start_host(&path);
     let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-6", "人工正文");
     let (code, stdout, stderr) = run_as(
@@ -2177,8 +2286,8 @@ fn send_check_ready_explicitly_says_nothing_was_sent() {
         &[
             "tracking",
             "send-check",
-            "--db",
-            &db,
+            "--descriptor",
+            host.descriptor(),
             "--intent",
             intent,
             "--json",
@@ -2205,7 +2314,6 @@ fn send_reconcile_unknown_never_resends() {
     seed(&path);
     seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
-    let db = path.to_string_lossy().to_string();
     let host = start_host(&path);
     let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-7", "人工正文");
     let (code, stdout, stderr) = run_as(
@@ -2221,8 +2329,8 @@ fn send_reconcile_unknown_never_resends() {
         &[
             "tracking",
             "send-reconcile",
-            "--db",
-            &db,
+            "--descriptor",
+            host.descriptor(),
             "--intent",
             intent,
             "--result",
@@ -2252,7 +2360,6 @@ fn send_reconcile_rejects_delivered_and_reviews_not_dispatched() {
     seed(&path);
     seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
-    let db = path.to_string_lossy().to_string();
     let host = start_host(&path);
     let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-8", "人工正文");
     let (code, stdout, stderr) = run_as(
@@ -2268,8 +2375,8 @@ fn send_reconcile_rejects_delivered_and_reviews_not_dispatched() {
         &[
             "tracking",
             "send-reconcile",
-            "--db",
-            &db,
+            "--descriptor",
+            host.descriptor(),
             "--intent",
             intent,
             "--result",
@@ -2288,8 +2395,8 @@ fn send_reconcile_rejects_delivered_and_reviews_not_dispatched() {
         &[
             "tracking",
             "send-reconcile",
-            "--db",
-            &db,
+            "--descriptor",
+            host.descriptor(),
             "--intent",
             intent,
             "--result",
@@ -2312,21 +2419,21 @@ fn send_reconcile_rejects_delivered_and_reviews_not_dispatched() {
 
 /// 对账指向不存在的意图：一行都没写，但拒绝要留痕。
 ///
-/// 参数词法错误的拒绝（`--result delivered`）不在此列：它在打开库之前就被挡下，
+/// 参数词法错误的拒绝（`--result delivered`）不在此列：它在**连宿主之前**就被挡下，
 /// 没有可归属的业务对象，也没有事务可回滚——拿它写一条 `denied` 只能填猜测。
 #[test]
 fn a_refused_reconcile_leaves_a_denial_audit() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    let host = start_host(&path);
 
     let (code, _, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "send-reconcile",
-            "--db",
-            &db,
+            "--descriptor",
+            host.descriptor(),
             "--intent",
             "si-missing",
             "--result",
@@ -2456,12 +2563,12 @@ fn correct_appends_a_withdrawal_without_resending_the_answer() {
 // P8 7.3：持续观察委任（真二进制端到端）
 // ---------------------------------------------------------------------------
 
-fn delegate_args<'a>(db: &'a str, key: &'a str, expiry: &'a str) -> Vec<&'a str> {
+fn delegate_args<'a>(descriptor: &'a str, key: &'a str, expiry: &'a str) -> Vec<&'a str> {
     vec![
         "tracking",
         "delegate",
-        "--db",
-        db,
+        "--descriptor",
+        descriptor,
         "--id",
         "dt-1",
         "--key",
@@ -2518,7 +2625,6 @@ fn delegation_gates_a_continuous_observation_on_the_real_cli() {
     seed(&path);
     seed_project_member(&path, CLI_USER, "project-1");
     let host = start_host(&path);
-    let db = path.to_string_lossy().to_string();
     let desc = host.descriptor();
 
     // 没有委任就带 --delegation：拒绝，且不建任何关联。
@@ -2531,7 +2637,7 @@ fn delegation_gates_a_continuous_observation_on_the_real_cli() {
 
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &delegate_args(&db, "k-del", "2030-01-01T00:00:00Z"),
+        &delegate_args(desc, "k-del", "2030-01-01T00:00:00Z"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -2579,7 +2685,7 @@ fn expired_delegation_shows_stale_and_refuses_new_observations() {
     let desc = host.descriptor();
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &delegate_args(&db, "k-past", "2020-01-01T00:00:00Z"),
+        &delegate_args(desc, "k-past", "2020-01-01T00:00:00Z"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -2617,7 +2723,7 @@ fn revoked_delegation_shows_unknown_on_the_cli() {
     let desc = host.descriptor();
     let (code, stdout, stderr) = run_as(
         CLI_USER,
-        &delegate_args(&db, "k-live", "2030-01-01T00:00:00Z"),
+        &delegate_args(desc, "k-live", "2030-01-01T00:00:00Z"),
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -2629,8 +2735,8 @@ fn revoked_delegation_shows_unknown_on_the_cli() {
     let revoke = vec![
         "tracking",
         "delegate-revoke",
-        "--db",
-        db.as_str(),
+        "--descriptor",
+        desc,
         "--delegation",
         id.as_str(),
         "--key",
@@ -2656,6 +2762,102 @@ fn revoked_delegation_shows_unknown_on_the_cli() {
     assert!(stdout.contains("unknown（未知，非当前结论）"), "{stdout}");
     assert!(!stdout.contains("证据：o-1"), "{stdout}");
     assert_eq!(table_count(&path, "observation_delegation_revocations"), 1);
+}
+
+/// 委任被拒也必须留 `denied`：宿主化之后这条命令不再自己写审计。
+///
+/// 断言分两半——业务零行（没有凭空建出一条委任）+ 审计恰好一行 `denied`。
+/// 只验前者挡不住「拒绝时静默通过」，只验后者挡不住「留了痕但其实写了」。
+#[test]
+fn a_refused_delegation_leaves_a_denial_audit() {
+    let path = db_path();
+    seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
+    let desc = host.descriptor();
+    let before = table_count(&path, "observation_delegations");
+
+    // 跟踪项不存在：准入答 `BOD_NOT_FOUND`（不枚举存在性）。
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "delegate",
+            "--descriptor",
+            desc,
+            "--id",
+            "dt-missing",
+            "--key",
+            "k-ghost",
+            "--target",
+            "acme:prod:web",
+            "--principal",
+            CLI_USER,
+            "--expires-at",
+            "2030-01-01T00:00:00Z",
+            "--frequency-secs",
+            "3600",
+            "--budget",
+            "5",
+            "--allowed-action",
+            "observe",
+            "--stop-condition",
+            "客户要求停止",
+        ],
+    );
+    assert_ne!(code, 0, "不存在的跟踪项必须被拒");
+    assert!(stderr.contains("BOD_NOT_FOUND"), "拒绝要给稳定码：{stderr}");
+    assert_eq!(
+        table_count(&path, "observation_delegations"),
+        before,
+        "拒绝不得写出委任"
+    );
+    assert_eq!(
+        audit_count(
+            &path,
+            "decision = 'denied' AND action = 'create-delegation'"
+        ),
+        1,
+        "一次拒绝留一行审计"
+    );
+    assert_eq!(
+        sql_text(
+            &path,
+            "SELECT basis FROM audit_events WHERE action = 'create-delegation'"
+        ),
+        "create-delegation:BOD_NOT_FOUND",
+        "码进 basis 的动作前缀之后，便于按原因聚合"
+    );
+
+    // 撤销同样走这条留痕出口：委任不存在时也留一行。
+    let (code, _, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "delegate-revoke",
+            "--descriptor",
+            desc,
+            "--delegation",
+            "del-missing",
+            "--key",
+            "k-revoke-ghost",
+            "--reason",
+            "客户撤权",
+        ],
+    );
+    assert_ne!(code, 0, "不存在的委任必须被拒");
+    assert!(
+        stderr.contains("DELEGATION_NOT_FOUND") || stderr.contains("BOD_NOT_FOUND"),
+        "{stderr}"
+    );
+    assert_eq!(
+        audit_count(
+            &path,
+            "decision = 'denied' AND action = 'revoke-delegation'"
+        ),
+        1,
+        "撤销被拒也要留痕"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3089,13 +3291,15 @@ fn acceptance_sb05_rollback_blocks_both_points_and_corrects_only_a() {
     // 入队之后要把库改回「证据已失效」：同样得先停宿主。
     host.stop();
     append_rollback(&path);
+    // 造完状态再起一个宿主：写命令不再自己开库，`--db` 已经被拒绝。
+    let host = start_host(&path);
     let (code, _, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "send-check",
-            "--db",
-            &db,
+            "--descriptor",
+            host.descriptor(),
             "--intent",
             intent,
             "--json",
@@ -3112,8 +3316,7 @@ fn acceptance_sb05_rollback_blocks_both_points_and_corrects_only_a() {
         "pending-review"
     );
 
-    // 更正也走宿主：send-check 那条直连命令用完再起回来。
-    let host = start_host(&path);
+    // 更正也走同一个宿主：上面那个宿主仍在服务这个库。
     let correct = vec![
         "tracking",
         "correct",
@@ -3171,7 +3374,6 @@ fn acceptance_sb06_lost_receipt_then_revocation_never_resends() {
     seed(&path);
     seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
-    let db = path.to_string_lossy().to_string();
     let host = start_host(&path);
     let (draft, revision, evidence) = create_draft_via_cli(&host, "sb06-draft", "人工正文");
     let (code, stdout, stderr) = run_as(
@@ -3187,8 +3389,8 @@ fn acceptance_sb06_lost_receipt_then_revocation_never_resends() {
         &[
             "tracking",
             "send-reconcile",
-            "--db",
-            &db,
+            "--descriptor",
+            host.descriptor(),
             "--intent",
             intent,
             "--result",
@@ -3228,8 +3430,8 @@ fn acceptance_sb06_lost_receipt_then_revocation_never_resends() {
         &[
             "tracking",
             "send-check",
-            "--db",
-            &db,
+            "--descriptor",
+            host.descriptor(),
             "--intent",
             intent,
             "--json",
@@ -3395,7 +3597,6 @@ fn a_rollback_after_an_unknown_dispatch_reports_the_appended_correction() {
     seed_project_member(&path, CLI_USER, "project-1");
     seed_release_operator(&path);
     let host = start_host(&path);
-    let db = path.to_string_lossy().to_string();
     let desc = host.descriptor();
     let (draft, revision, evidence) = create_draft_via_cli(&host, "k-send-draft-rb", "原答复正文");
     let (code, stdout, stderr) = run_as(
@@ -3412,8 +3613,8 @@ fn a_rollback_after_an_unknown_dispatch_reports_the_appended_correction() {
         &[
             "tracking",
             "send-reconcile",
-            "--db",
-            &db,
+            "--descriptor",
+            desc,
             "--intent",
             intent,
             "--result",
@@ -3560,12 +3761,12 @@ fn seed_dispatch_ready(path: &Path) {
     .expect("分发受理前置应可写入");
 }
 
-fn dispatch_args(db: &str) -> Vec<&str> {
+fn dispatch_args(desc: &str) -> Vec<&str> {
     vec![
         "tracking",
         "dispatch",
-        "--db",
-        db,
+        "--descriptor",
+        desc,
         "--id",
         "dt-1",
         "--target",
@@ -3592,8 +3793,9 @@ fn dispatch_args(db: &str) -> Vec<&str> {
 fn dispatch_accepts_without_an_outbound_effect() {
     let path = db_path();
     seed_dispatch_ready(&path);
-    let db = path.to_string_lossy().to_string();
-    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    let host = start_host(&path);
+    let desc = host.descriptor();
+    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(desc));
     assert_eq!(code, 0, "stderr: {stderr}");
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
     assert!(
@@ -3609,7 +3811,7 @@ fn dispatch_accepts_without_an_outbound_effect() {
     assert_eq!(table_count(&path, "delivery_dispatches"), 1);
     assert_eq!(table_count(&path, "outbox_deliveries"), 0);
 
-    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(desc));
     assert_eq!(code, 0, "stderr: {stderr}");
     let replay: serde_json::Value = serde_json::from_str(&stdout).expect("重放 JSON");
     assert_eq!(replay["replayed"], serde_json::json!(true));
@@ -3623,8 +3825,9 @@ fn dispatch_rejects_an_unauthorized_destination_with_zero_outbound() {
     let path = db_path();
     seed(&path);
     seed_project_member(&path, CLI_USER, "project-1");
-    let db = path.to_string_lossy().to_string();
-    let (code, _stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    let host = start_host(&path);
+    let desc = host.descriptor();
+    let (code, _stdout, stderr) = run_as(CLI_USER, &dispatch_args(desc));
     assert_ne!(code, 0, "未授权目的地必须拒绝");
     assert!(
         stderr.contains("DISPATCH_POLICY_MISSING")
@@ -3641,12 +3844,13 @@ fn dispatch_rejects_an_unauthorized_destination_with_zero_outbound() {
 fn dispatch_rejects_leave_a_denial_audit_and_no_intent() {
     let path = db_path();
     seed_dispatch_ready(&path);
-    let db = path.to_string_lossy().to_string();
+    let host = start_host(&path);
+    let desc = host.descriptor();
     let args = vec![
         "tracking",
         "dispatch",
-        "--db",
-        db.as_str(),
+        "--descriptor",
+        desc,
         "--id",
         "dt-1",
         "--target",
@@ -3693,7 +3897,7 @@ fn dispatch_rejects_leave_a_denial_audit_and_no_intent() {
         CLI_USER
     );
 
-    let (code, _, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    let (code, _, stderr) = run_as(CLI_USER, &dispatch_args(desc));
     assert_eq!(code, 0, "拒绝留痕之后仍应能正常受理：{stderr}");
     assert_eq!(table_count(&path, "delivery_dispatches"), 1);
     assert_eq!(
@@ -3707,14 +3911,15 @@ fn dispatch_rejects_leave_a_denial_audit_and_no_intent() {
 fn dispatch_rejects_a_missing_required_flag() {
     let path = db_path();
     seed_dispatch_ready(&path);
-    let db = path.to_string_lossy().to_string();
+    let host = start_host(&path);
+    let desc = host.descriptor();
     let (code, _stdout, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "dispatch",
-            "--db",
-            &db,
+            "--descriptor",
+            desc,
             "--id",
             "dt-1",
             "--target",
@@ -3743,8 +3948,9 @@ fn dispatch_rejects_a_missing_required_flag() {
 fn dispatch_check_ready_says_nothing_was_sent() {
     let path = db_path();
     seed_dispatch_ready(&path);
-    let db = path.to_string_lossy().to_string();
-    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    let host = start_host(&path);
+    let desc = host.descriptor();
+    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(desc));
     assert_eq!(code, 0, "stderr: {stderr}");
     let accepted: serde_json::Value = serde_json::from_str(&stdout).expect("受理 JSON");
     let id = accepted["dispatch_id"].as_str().expect("dispatch_id");
@@ -3753,8 +3959,8 @@ fn dispatch_check_ready_says_nothing_was_sent() {
         &[
             "tracking",
             "dispatch-check",
-            "--db",
-            &db,
+            "--descriptor",
+            desc,
             "--dispatch",
             id,
             "--json",
@@ -3777,11 +3983,14 @@ fn dispatch_check_ready_says_nothing_was_sent() {
 fn dispatch_check_blocks_when_the_channel_policy_is_disabled() {
     let path = db_path();
     seed_dispatch_ready(&path);
-    let db = path.to_string_lossy().to_string();
-    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    let host = start_host(&path);
+    let desc = host.descriptor();
+    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(desc));
     assert_eq!(code, 0, "stderr: {stderr}");
     let accepted: serde_json::Value = serde_json::from_str(&stdout).expect("受理 JSON");
     let id = accepted["dispatch_id"].as_str().expect("dispatch_id");
+    // 改库要先停宿主：宿主持着写连接，绕过它改库会让「凭什么是这个状态」说不清。
+    host.stop();
     let conn = rusqlite::Connection::open(&path).expect("打开库");
     conn.execute(
         "UPDATE project_channel_policies SET enabled = 0 WHERE channel = 'deploy'",
@@ -3789,13 +3998,15 @@ fn dispatch_check_blocks_when_the_channel_policy_is_disabled() {
     )
     .expect("关闭通道");
     drop(conn);
+    let host = start_host(&path);
+    let desc = host.descriptor();
     let (code, _stdout, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "dispatch-check",
-            "--db",
-            &db,
+            "--descriptor",
+            desc,
             "--dispatch",
             id,
             "--json",
@@ -3820,8 +4031,8 @@ fn dispatch_check_blocks_when_the_channel_policy_is_disabled() {
         &[
             "tracking",
             "dispatch-check",
-            "--db",
-            &db,
+            "--descriptor",
+            desc,
             "--dispatch",
             id,
             "--json",
@@ -3850,14 +4061,15 @@ fn dispatch_check_blocks_when_the_channel_policy_is_disabled() {
 fn a_refused_dispatch_check_leaves_a_denial_audit_and_no_state_change() {
     let path = db_path();
     seed(&path);
-    let db = path.to_string_lossy().to_string();
+    let host = start_host(&path);
+    let desc = host.descriptor();
     let (code, _, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "dispatch-check",
-            "--db",
-            &db,
+            "--descriptor",
+            desc,
             "--dispatch",
             "disp-missing",
             "--json",
@@ -3916,9 +4128,13 @@ fn tracking_versions_lists_gaps_without_inferring_dispatch() {
 fn tracking_versions_shows_accepted_and_dispatched_revisions() {
     let path = db_path();
     seed_dispatch_ready(&path);
-    let db = path.to_string_lossy().to_string();
-    let (code, _stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+    // 受理走宿主；`versions` 还是只读直连（5.2 才迁），所以先让宿主退场再读。
+    let host = start_host(&path);
+    let desc = host.descriptor();
+    let (code, _stdout, stderr) = run_as(CLI_USER, &dispatch_args(desc));
     assert_eq!(code, 0, "stderr: {stderr}");
+    host.stop();
+    let db = path.to_string_lossy().to_string();
     let (code, stdout, stderr) = run(&[
         "tracking", "versions", "--db", &db, "--id", "dt-1", "--target", "t-1", "--json",
     ]);
@@ -3976,7 +4192,8 @@ fn seed_second_acceptance(path: &Path) {
 }
 
 fn deploy_correct_args<'a>(
-    db: &'a str,
+    desc: &'a str,
+    dispatch_id: &'a str,
     revision: &'a str,
     grant: &'a str,
     approval: Option<&'a str>,
@@ -3985,10 +4202,10 @@ fn deploy_correct_args<'a>(
     let mut args = vec![
         "tracking",
         "deploy-correct",
-        "--db",
-        db,
+        "--descriptor",
+        desc,
         "--dispatch",
-        "disp-placeholder",
+        dispatch_id,
         "--revision",
         revision,
         "--grant",
@@ -4004,9 +4221,11 @@ fn deploy_correct_args<'a>(
 }
 
 /// 受理一次分发并取回它的 ID：纠正要以它为原动作。
-fn accept_one_dispatch(path: &Path) -> String {
-    let db = path.to_string_lossy().to_string();
-    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(&db));
+///
+/// 受理与纠正现在走同一个宿主（切片 1 / 5.1 最后一条也搬完了），所以这里只在
+/// 已经起好的宿主上跑一次分发，宿主由调用方持有。
+fn accept_one_dispatch(desc: &str) -> String {
+    let (code, stdout, stderr) = run_as(CLI_USER, &dispatch_args(desc));
     assert_eq!(code, 0, "stderr: {stderr}");
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
     value["dispatch_id"]
@@ -4020,21 +4239,18 @@ fn deploy_correct_records_the_correction_without_outbound_or_rewriting_the_origi
     let path = db_path();
     seed_dispatch_ready(&path);
     seed_second_acceptance(&path);
-    let dispatch_id = accept_one_dispatch(&path);
-    let db = path.to_string_lossy().to_string();
+    let host = start_host(&path);
+    let desc = host.descriptor();
+    let dispatch_id = accept_one_dispatch(desc);
 
-    let args = deploy_correct_args(&db, "art-rev-2", "dgr-cli-1", Some("dap-cli-1"), "k-1");
-    // 用原动作 ID 替换占位，避免把「占位没替换」也测成通过。
-    let args: Vec<&str> = args
-        .into_iter()
-        .map(|item| {
-            if item == "disp-placeholder" {
-                dispatch_id.as_str()
-            } else {
-                item
-            }
-        })
-        .collect();
+    let args = deploy_correct_args(
+        desc,
+        dispatch_id.as_str(),
+        "art-rev-2",
+        "dgr-cli-1",
+        Some("dap-cli-1"),
+        "k-1",
+    );
     let (code, stdout, stderr) = run_as(CLI_USER, &args);
     assert_eq!(code, 0, "stderr: {stderr}");
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
@@ -4090,11 +4306,45 @@ fn deploy_correct_records_the_correction_without_outbound_or_rewriting_the_origi
 }
 
 #[test]
+fn deploy_correct_reports_a_missing_original_dispatch() {
+    let path = db_path();
+    seed_dispatch_ready(&path);
+    let host = start_host(&path);
+    let args = deploy_correct_args(
+        host.descriptor(),
+        "disp-does-not-exist",
+        "art-rev-2",
+        "dgr-cli-1",
+        Some("dap-cli-1"),
+        "k-1",
+    );
+    let (code, _stdout, stderr) = run_as(CLI_USER, &args);
+    assert_ne!(code, 0, "原动作不存在必须拒绝");
+    assert!(
+        stderr.contains("DEPLOY_CORRECTION_ORIGINAL_NOT_FOUND"),
+        "要带对象前缀码，下一步才知道是抄错了 ID：{stderr}"
+    );
+    assert_eq!(table_count(&path, "delivery_deploy_corrections"), 0);
+    assert_eq!(
+        table_count(
+            &path,
+            "audit_events WHERE action = 'create-deploy-correction' AND decision = 'denied'"
+        ),
+        1,
+        "宿主侧的零写入拒绝也要在事务外留一行 denied"
+    );
+}
+
+#[test]
 fn deploy_correct_refuses_a_dispatch_whose_outcome_is_unknown() {
     let path = db_path();
     seed_dispatch_ready(&path);
     seed_second_acceptance(&path);
-    let dispatch_id = accept_one_dispatch(&path);
+    // 造「结果未知」要直写库，而宿主握着写锁：先起宿主受理，再停它补那行。
+    let dispatch_id = {
+        let host = start_host(&path);
+        accept_one_dispatch(host.descriptor())
+    };
     // 本仓没有分发外发路径，所以「结果未知」只能用一行出站记录来造。
     // 判定本来就查 outbox（design D8），因此这不是绕过实现，而是构造它要看的事实。
     let conn = rusqlite::Connection::open(&path).expect("应能打开库");
@@ -4105,18 +4355,15 @@ fn deploy_correct_refuses_a_dispatch_whose_outcome_is_unknown() {
     ))
     .expect("出站记录");
 
-    let db = path.to_string_lossy().to_string();
-    let args = deploy_correct_args(&db, "art-rev-2", "dgr-cli-1", Some("dap-cli-1"), "k-1");
-    let args: Vec<&str> = args
-        .into_iter()
-        .map(|item| {
-            if item == "disp-placeholder" {
-                dispatch_id.as_str()
-            } else {
-                item
-            }
-        })
-        .collect();
+    let host = start_host(&path);
+    let args = deploy_correct_args(
+        host.descriptor(),
+        dispatch_id.as_str(),
+        "art-rev-2",
+        "dgr-cli-1",
+        Some("dap-cli-1"),
+        "k-1",
+    );
     let (code, _stdout, stderr) = run_as(CLI_USER, &args);
     assert_ne!(code, 0, "原动作结果未知时必须拒绝");
     assert!(
@@ -4143,23 +4390,24 @@ fn deploy_correct_rejects_an_inactive_grant_with_zero_rows() {
     let path = db_path();
     seed_dispatch_ready(&path);
     seed_second_acceptance(&path);
-    let dispatch_id = accept_one_dispatch(&path);
+    let dispatch_id = {
+        let host = start_host(&path);
+        accept_one_dispatch(host.descriptor())
+    };
+    // 停用授予同样要直写库：宿主在跑就握着写锁。
     let conn = rusqlite::Connection::open(&path).expect("应能打开库");
     conn.execute_batch("UPDATE dispatch_target_grants SET active = 0")
         .expect("停用授予");
 
-    let db = path.to_string_lossy().to_string();
-    let args = deploy_correct_args(&db, "art-rev-2", "dgr-cli-1", Some("dap-cli-1"), "k-1");
-    let args: Vec<&str> = args
-        .into_iter()
-        .map(|item| {
-            if item == "disp-placeholder" {
-                dispatch_id.as_str()
-            } else {
-                item
-            }
-        })
-        .collect();
+    let host = start_host(&path);
+    let args = deploy_correct_args(
+        host.descriptor(),
+        dispatch_id.as_str(),
+        "art-rev-2",
+        "dgr-cli-1",
+        Some("dap-cli-1"),
+        "k-1",
+    );
     let (code, _stdout, stderr) = run_as(CLI_USER, &args);
     assert_ne!(code, 0, "停用的授予不得用于纠正");
     assert!(
@@ -4173,16 +4421,17 @@ fn deploy_correct_rejects_an_inactive_grant_with_zero_rows() {
 #[test]
 fn deploy_correct_refuses_to_take_a_target_or_a_destination() {
     let path = db_path();
-    seed_dispatch_ready(&path);
-    let db = path.to_string_lossy().to_string();
-    // 参数解析阶段就拒，不必先把原动作读出来：这两类参数在语义上就不该存在。
+    let descriptor = path.with_extension("host").join("host.endpoint.json");
+    let desc = descriptor.to_string_lossy().to_string();
+    // 参数解析阶段就拒，不必先把原动作读出来，也不必真有宿主：
+    // 这两类参数在语义上就不该存在。
     let (code, _stdout, stderr) = run_as(
         CLI_USER,
         &[
             "tracking",
             "deploy-correct",
-            "--db",
-            db.as_str(),
+            "--descriptor",
+            desc.as_str(),
             "--dispatch",
             "disp-any",
             "--revision",
@@ -4197,12 +4446,11 @@ fn deploy_correct_refuses_to_take_a_target_or_a_destination() {
     );
     assert_ne!(code, 0, "纠正不得另指定目标");
     assert!(
-        stderr.contains("不接受目标或目的地参数"),
+        stderr.contains("不接受目标或目的地参数") || stderr.contains("不接受 --target"),
         "要说明为什么拒：{stderr}"
     );
-    assert_eq!(
-        table_count(&path, "delivery_deploy_corrections"),
-        0,
-        "参数被拒时不该留下任何行"
+    assert!(
+        !path.exists(),
+        "参数被拒时连库都不该打开：这条命令已经没有第二把写连接"
     );
 }

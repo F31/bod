@@ -2,7 +2,8 @@
 //!
 //! 本模块声明产品接口路由与契约，并把五条 POST 接到既有 `delivery_write` /
 //! `send_draft` 入口。3.4 另加 `POST /delivery-send-intents/{id}/dispatch`：
-//! 写宿主按已登记渠道调用 `upload_file`，请求不含文件字节。3.5 另加
+//! 写宿主按已登记渠道调用 `upload_file`，请求不含文件字节（5.1 之后
+//! `bod tracking upload` 打的就是这条，目的地只在渠道登记时绑定）。3.5 另加
 //! `POST /delivery-tracking/{id}/corrections`：经 `delivery_write::create_correction`
 //! 追加独立更正对象，不改写原答复。不复制第二套幂等或审计。3.3 钉住：同键重放
 //! 返回首次跟踪项、同键异载荷 409、`expected_version` 冲突什么都不写，且 CLI
@@ -171,11 +172,58 @@ pub trait TrackingWrite: Send + Sync {
         now_ms: i64,
     ) -> Result<crate::delivery_send::SendDraftOutcome, crate::store::StoreError>;
 
+    /// 出站前重验（P8 6.2，5.1 的入口）。不调用渠道，`ready=true` 不等于已发出。
+    fn check_send_intent(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_send::CheckSendIntentCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_send::SendCheckOutcome, crate::store::StoreError>;
+
+    /// 对账登记（P8 6.3，5.1 的入口）。只接受 `unknown` / `not-dispatched`。
+    fn reconcile_send_intent(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_send::ReconcileSendIntentCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_send::ReconcileOutcome, crate::store::StoreError>;
+
     fn dispatch_send_intent(
         &self,
         request: &crate::file_upload_channel::RegisteredUploadRequest,
         now_ms: i64,
     ) -> Result<crate::file_upload_channel::FileUploadReceipt, crate::store::StoreError>;
+
+    /// 受理一条**制品分发意图**（P10 2.1，5.1 的入口）。只登记六项绑定，不调用渠道。
+    ///
+    /// 与 `dispatch_send_intent` 是两回事：这条登记「哪一版制品发往哪个目的地」，
+    /// 那条按已登记渠道真的写出文件。
+    fn accept_dispatch_intent(
+        &self,
+        command: &crate::delivery_dispatch::AcceptDispatchCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_dispatch::DispatchAcceptOutcome, crate::store::StoreError>;
+
+    /// 出站前按原绑定重验制品分发意图（P10 2.2，5.1 的入口）。不调用渠道。
+    fn recheck_dispatch_intent(
+        &self,
+        command: &crate::delivery_dispatch::RecheckDispatchCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_dispatch::DispatchCheckOutcome, crate::store::StoreError>;
+
+    /// 受理一条部署纠正意图（P11 2.2 / MP-T6，5.1 的入口）。只登记，不调用渠道。
+    ///
+    /// 与 `create_correction`（P8 答复更正）不是一回事：那条改的是发给客户的答复，
+    /// 这条是「已落到环境的部署要回滚或重部署」，绑原分发行、要独立授权。
+    ///
+    /// 不带 `actor`：判定全部读库里已登记的事实（原分发行、验收、通道策略、授予、
+    /// 逐次批准），`requested_by` 由装配方从会话主体填进命令，与 P10 受理同形。
+    /// 加一道成员闸门会造出 CLI 直连时没有的拒绝类——那是行为变更，不随宿主化做。
+    fn accept_deploy_correction(
+        &self,
+        command: &crate::delivery_deploy_correction::AcceptDeployCorrectionCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_deploy_correction::DeployCorrectionOutcome, crate::store::StoreError>;
 
     fn create_correction(
         &self,
@@ -210,6 +258,25 @@ pub trait TrackingWrite: Send + Sync {
         &self,
         command: &crate::release_operator::ReleaseOperatorCommand<'_>,
     ) -> Result<crate::release_operator::ReleaseOperatorOutcome, crate::store::StoreError>;
+
+    /// 登记一条持续观察委任（P8 7.3.2，5.1 的入口）。
+    ///
+    /// 带 `actor` 而不是只读 `command.actor_id`：准入要过 `access_record`，
+    /// 它读的是 `StageFacts` + 主体，不是一个字符串。
+    fn create_delegation(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_delegation::CreateDelegationCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_delegation::CreateDelegationOutcome, crate::store::StoreError>;
+
+    /// 撤销一条持续观察委任（P8 7.3.3）。原委任不改写，撤权是另一条追加事件。
+    fn revoke_delegation(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_delegation::RevokeDelegationCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_delegation::RevokeDelegationOutcome, crate::store::StoreError>;
 
     /// 记录一次零写入的拒绝（P8 3.5「拒绝路径留痕」）。
     ///
@@ -282,6 +349,28 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
         })
     }
 
+    fn check_send_intent(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_send::CheckSendIntentCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_send::SendCheckOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::check_send_intent(store, actor, command, now_ms)
+        })
+    }
+
+    fn reconcile_send_intent(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_send::ReconcileSendIntentCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_send::ReconcileOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::reconcile_send_intent(store, actor, command, now_ms)
+        })
+    }
+
     fn dispatch_send_intent(
         &self,
         request: &crate::file_upload_channel::RegisteredUploadRequest,
@@ -289,6 +378,37 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
     ) -> Result<crate::file_upload_channel::FileUploadReceipt, crate::store::StoreError> {
         self.with_store_mut(|store| {
             crate::file_upload_channel::dispatch_registered_upload(store, request, now_ms)
+        })
+    }
+
+    fn accept_dispatch_intent(
+        &self,
+        command: &crate::delivery_dispatch::AcceptDispatchCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_dispatch::DispatchAcceptOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::accept_dispatch_intent(store, command, now_ms)
+        })
+    }
+
+    fn recheck_dispatch_intent(
+        &self,
+        command: &crate::delivery_dispatch::RecheckDispatchCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_dispatch::DispatchCheckOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::recheck_dispatch_intent(store, command, now_ms)
+        })
+    }
+
+    fn accept_deploy_correction(
+        &self,
+        command: &crate::delivery_deploy_correction::AcceptDeployCorrectionCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_deploy_correction::DeployCorrectionOutcome, crate::store::StoreError>
+    {
+        self.with_store_mut(|store| {
+            crate::delivery_write::accept_deploy_correction(store, command, now_ms)
         })
     }
 
@@ -318,6 +438,28 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
     ) -> Result<crate::git_commit_source::GitCommitImport, crate::store::StoreError> {
         self.with_store_mut(|store| {
             crate::git_commit_source::import_git_commit(store, request, now_ms)
+        })
+    }
+
+    fn create_delegation(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_delegation::CreateDelegationCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_delegation::CreateDelegationOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::create_delegation(store, actor, command, now_ms)
+        })
+    }
+
+    fn revoke_delegation(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_delegation::RevokeDelegationCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_delegation::RevokeDelegationOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::revoke_delegation(store, actor, command, now_ms)
         })
     }
 
@@ -596,6 +738,8 @@ fn submit_workbench_assignment(
                 tracking_id: imported.tracking_id,
                 created: imported.created,
                 version: view.version,
+                // 制品导入不读 Git，没有提交事实可报。
+                git: None,
             })
         }
         AssignmentFormKind::ImportGit => {
@@ -612,6 +756,18 @@ fn submit_workbench_assignment(
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
             let now = now_ms();
+            // 审计语境与「导入的是什么」一样，都是调用方知道的事实：`--correlation` 用于把
+            // 一次导入串进它自己的排障链路，缺省才由宿主取当下。
+            let correlation_id = body.correlation_id.unwrap_or_else(|| format!("http-{now}"));
+            let decided_at = body
+                .decided_at
+                .unwrap_or_else(|| crate::conformance_report::utc_stamp(now));
+            // 需求栏的回落是刻意的：工作台表单只有一个 `acceptance` 输入框，
+            // 而 `import-git` 在库里落的是需求说明。新字段优先，旧字段兜底，
+            // 这样既有的 11 条 HTTP 夹具（只带 `acceptance`）不必跟着改。
+            let requirement = body.requirement.unwrap_or(body.acceptance);
+            // 导入点名了项目，审计范围用已知事实填；不像 link 那样只能知道跟踪项。
+            let project_scope = body.project_id.clone();
             let imported = writer
                 .import_git_commit(
                     &crate::git_commit_source::GitCommitImportRequest {
@@ -621,18 +777,32 @@ fn submit_workbench_assignment(
                         path: std::path::PathBuf::from(path),
                         git_ref,
                         idempotency_key: body.idempotency_key,
-                        title: String::new(),
-                        requirement: body.acceptance,
-                        owner_id: actor.principal.id.as_str().to_string(),
+                        title: body.title.unwrap_or_default(),
+                        requirement,
+                        // 空串交给存储层回落调用主体——「谁导入的」和「谁负责」默认同一个人，
+                        // 但调用方可以明确换成别人。
+                        owner_id: body.owner_id.unwrap_or_default(),
                         actor: actor.principal.clone(),
-                        correlation_id: format!("http-{now}"),
-                        decided_at: crate::conformance_report::utc_stamp(now),
+                        correlation_id: correlation_id.clone(),
+                        decided_at: decided_at.clone(),
                     },
                     now,
                 )
-                .map_err(write_failed)?;
+                .map_err(|err| {
+                    // 拒绝留痕：旧 CLI 在直连路径上写过 `denied`，写搬进宿主后不补就会消失。
+                    reject_after_trace(
+                        writer,
+                        actor,
+                        crate::audit_log::AuditAction::ImportSource,
+                        Some(project_scope.as_str()),
+                        &correlation_id,
+                        &decided_at,
+                        err,
+                    )
+                })?;
             let tracking_id = imported
                 .tracking_id
+                .clone()
                 .ok_or_else(|| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
             let view = evaluate_read(actor, reader, &tracking_id, &write_surface_entries(server))?;
             json_ok(&WorkbenchAssignmentResponse {
@@ -640,6 +810,7 @@ fn submit_workbench_assignment(
                 tracking_id,
                 created: imported.created_tracking && !imported.replayed,
                 version: view.version,
+                git: Some(imported.into()),
             })
         }
         _ => Err(RouteError::new(422, ASSIGNMENT_TYPE_NOT_OPEN)),
@@ -1090,9 +1261,28 @@ fn write_failed(err: crate::store::StoreError) -> RouteError {
             | crate::delivery_correction::CorrectionError::ReplacementNotFound(_),
         ) => deny(RecordRejection::NotFound),
         StoreError::Send(SendError::DraftNotFound(_)) => deny(RecordRejection::NotFound),
+        // 意图不存在与「意图存在但当前主体看不到」同答 NotFound：重验与对账都只
+        // 拿路径上的 ID，用返回码区分二者等于让人枚举存在性。码仍保留对象前缀——
+        // 「哪个东西没找到」是可操作信息，换成通用 BOD_NOT_FOUND 会把下一步提示弄丢。
+        StoreError::Send(SendError::IntentNotFound(_)) => {
+            RouteError::new(404, err.as_code().unwrap_or("BOD_NOT_FOUND"))
+        }
         StoreError::Send(SendError::NotReleaseOperator) => {
             RouteError::new(403, SendError::NotReleaseOperator.code())
         }
+        // 分发意图不存在、跟踪项不存在，都与「存在但当前主体看不到」同答 NotFound。
+        // 码保留对象前缀：`DISPATCH_INTENT_NOT_FOUND` 与 `DISPATCH_TRACKING_NOT_FOUND`
+        // 指向不同的下一步（抄错了 ID，还是跟踪项被删了），合成一个码就丢了这条信息。
+        StoreError::Dispatch(
+            crate::delivery_dispatch::DispatchError::IntentNotFound { .. }
+            | crate::delivery_dispatch::DispatchError::TrackingNotFound { .. },
+        ) => RouteError::new(404, err.as_code().unwrap_or("BOD_NOT_FOUND")),
+        // 原分发行不存在与「存在但当前主体看不到」同答 NotFound；码保留对象前缀：
+        // `DEPLOY_CORRECTION_ORIGINAL_NOT_FOUND` 指向「核对 --dispatch 有没有抄错」，
+        // 与「授予不生效」那类 422 的下一步不同。
+        StoreError::DeployCorrection(
+            crate::delivery_deploy_correction::DeployCorrectionError::OriginalNotFound { .. },
+        ) => RouteError::new(404, err.as_code().unwrap_or("BOD_NOT_FOUND")),
         StoreError::Send(
             SendError::RevisionMismatch { .. }
             | SendError::EvidenceMismatch { .. }
@@ -1106,7 +1296,10 @@ fn write_failed(err: crate::store::StoreError) -> RouteError {
             )
         }
         StoreError::FileUpload(crate::file_upload_channel::FileUploadError::IntentNotFound) => {
-            deny(RecordRejection::NotFound)
+            // 与发送意图的重验/对账同口径：不存在与「存在但看不到」同答 404，
+            // 但码保留对象前缀——`FILE_UPLOAD_INTENT_NOT_FOUND` 指向「核对意图 ID」，
+            // 换成通用 `BOD_NOT_FOUND` 会把下一步提示弄丢。
+            RouteError::new(404, err.as_code().unwrap_or("BOD_NOT_FOUND"))
         }
         StoreError::FileUpload(
             crate::file_upload_channel::FileUploadError::UnknownNoResend
@@ -1636,7 +1829,174 @@ fn send_tracking_draft(
     })
 }
 
+/// `POST /api/v1/delivery-tracking/{id}/dispatches`
+///
+/// 受理**制品分发意图**（P10 2.1）：只登记六项绑定，不调用任何渠道。
+/// 与 `/delivery-send-intents/{id}/dispatch` 不是一回事——那条真的写出文件。
+fn accept_tracking_dispatch(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+
+    let (actor, writer, _reader) = write_ports(server)?;
+    let tracking_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?
+        .to_string();
+    let body: DispatchAcceptRequest = parse_json(&endpoint)?;
+    let now = now_ms();
+    let correlation_id = body.correlation_id.unwrap_or_else(|| format!("http-{now}"));
+    let decided_at = body
+        .decided_at
+        .unwrap_or_else(|| crate::conformance_report::utc_stamp(now));
+    let project_scope = body.project_id.clone();
+    let command = crate::delivery_dispatch::AcceptDispatchCommand {
+        dispatch: crate::delivery_dispatch::NewDispatch {
+            company_id: actor.company_id.clone(),
+            project_id: body.project_id,
+            tracking_id,
+            target_id: body.target_id,
+            artifact_revision: body.artifact_revision,
+            verdict: body.verdict,
+            verdict_evidence_revision: body.verdict_evidence_revision,
+            channel: body.channel,
+            dest_environment: body.dest_environment,
+            dest_identity: body.dest_identity,
+            // 受理由本机主体发起：不接受请求体自报，否则对外动作的归属可改写。
+            actor_id: actor.principal.id.as_str().to_string(),
+        },
+        correlation_id: correlation_id.clone(),
+        decided_at: decided_at.clone(),
+    };
+    let outcome = writer
+        .accept_dispatch_intent(&command, now)
+        .map_err(|err| {
+            // 受理点的拒绝回滚了业务事务，留痕只能在事务之外补。
+            // 项目是请求点名给的，即便它与跟踪项不符，审计记的也是调用方声称的那个。
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::CreateDispatch,
+                Some(project_scope.as_str()),
+                &correlation_id,
+                &decided_at,
+                err,
+            )
+        })?;
+    json_ok(&DispatchAcceptResponse::from(outcome))
+}
+
+/// `POST /api/v1/delivery-dispatches/{id}/check`
+///
+/// 出站前按原绑定重验（P10 2.2），**不执行外发**。通过只表示可以进渠道。
+fn recheck_tracking_dispatch(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+
+    let (actor, writer, _reader) = write_ports(server)?;
+    let dispatch_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?
+        .to_string();
+    let body: DispatchCheckRequest = parse_json(&endpoint)?;
+    let now = now_ms();
+    let correlation_id = body.correlation_id.unwrap_or_else(|| format!("http-{now}"));
+    let decided_at = body
+        .decided_at
+        .unwrap_or_else(|| crate::conformance_report::utc_stamp(now));
+    let command = crate::delivery_dispatch::RecheckDispatchCommand {
+        company_id: actor.company_id.clone(),
+        dispatch_id,
+        actor_id: actor.principal.id.as_str().to_string(),
+        correlation_id: correlation_id.clone(),
+        decided_at: decided_at.clone(),
+    };
+    let outcome = writer
+        .recheck_dispatch_intent(&command, now)
+        .map_err(|err| {
+            // 阻断路径已在同一段**已提交**事务里写过 `block-dispatch`（带真实原因），
+            // 这里再补一条 `denied` 会把一次阻断记成两条。只有零写入的拒绝才要补。
+            if err.as_code() == Some(crate::delivery_dispatch::BLOCKED_CODE) {
+                return write_failed(err);
+            }
+            // 走到这里还没读到跟踪项：项目范围如实留空。
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::BlockDispatch,
+                None,
+                &correlation_id,
+                &decided_at,
+                err,
+            )
+        })?;
+    json_ok(&DispatchCheckResponse::from(outcome))
+}
+
+/// `POST /api/v1/delivery-dispatches/{id}/corrections`
+///
+/// 受理一条**部署纠正意图**（P11 2.2 / MP-T6）：只登记，不外发。这是新动作而
+/// 不是 P8 的答复更正——它关联原分发行、要独立授权，原行只被引用不被改写。
+///
+/// 请求刻意很少：原动作、获准修订、授予（必要时逐次批准）、幂等键。目标与目的地
+/// 由原动作决定，请求体里没有这两个字段——MP-T6 要防的正是「纠正时把东西投到
+/// 另一个地方」。
+fn accept_tracking_deploy_correction(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+
+    let (actor, writer, _reader) = write_ports(server)?;
+    let original_dispatch_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?
+        .to_string();
+    let body: DeployCorrectionRequest = parse_json(&endpoint)?;
+    let now = now_ms();
+    let correlation_id = body.correlation_id.unwrap_or_else(|| format!("http-{now}"));
+    let decided_at = body
+        .decided_at
+        .unwrap_or_else(|| crate::conformance_report::utc_stamp(now));
+    let command = crate::delivery_deploy_correction::AcceptDeployCorrectionCommand {
+        correction: crate::delivery_deploy_correction::NewDeployCorrection {
+            company_id: actor.company_id.clone(),
+            original_dispatch_id,
+            approved_revision: body.approved_revision,
+            grant_id: body.grant_id,
+            approval_id: body.approval_id,
+            idempotency_key: body.idempotency_key,
+            // 受理由本机主体发起：不接受请求体自报，否则这次部署的归属可改写。
+            requested_by: actor.principal.id.as_str().to_string(),
+        },
+        correlation_id: correlation_id.clone(),
+        decided_at: decided_at.clone(),
+    };
+    let outcome = writer
+        .accept_deploy_correction(&command, now)
+        .map_err(|err| {
+            // 受理点的拒绝回滚了业务事务，留痕只能在事务之外补。
+            // 项目范围如实留空：本端点**不接受**调用方自报项目（防止把纠正指到别处），
+            // 而拒绝时连原分发行都可能不存在——填一个「从请求里捡来的项目」比留空更糟。
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::CreateDeployCorrection,
+                None,
+                &correlation_id,
+                &decided_at,
+                err,
+            )
+        })?;
+    json_ok(&DeployCorrectionResponse::from(outcome))
+}
+
 /// `POST /api/v1/delivery-send-intents/{id}/dispatch`
+///
+/// 第二时点的外调：按渠道登记写出草稿正文。`bod tracking upload` 打这条。
 fn dispatch_tracking_send(
     server: &HostServer,
     endpoint: EndpointRequest,
@@ -1645,23 +2005,45 @@ fn dispatch_tracking_send(
     let (actor, writer, _reader) = write_ports(server)?;
     let intent_id = endpoint
         .param("id")
-        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+        .ok_or_else(|| deny(RecordRejection::NotFound))?
+        .to_string();
     let body: DispatchSendRequest = parse_json(&endpoint)?;
     let now = now_ms();
+    let correlation_id = body.correlation_id.unwrap_or_else(|| format!("http-{now}"));
+    let decided_at = body
+        .decided_at
+        .unwrap_or_else(|| crate::conformance_report::utc_stamp(now));
+    let project_scope = body.project_id.clone();
     let receipt = writer
         .dispatch_send_intent(
             &crate::file_upload_channel::RegisteredUploadRequest {
                 company_id: actor.company_id.clone(),
                 project_id: body.project_id,
                 channel_id: body.channel_id,
-                intent_id: intent_id.to_string(),
+                intent_id,
                 actor: actor.principal.clone(),
-                correlation_id: format!("http-{now}"),
-                decided_at: crate::conformance_report::utc_stamp(now),
+                correlation_id: correlation_id.clone(),
+                decided_at: decided_at.clone(),
             },
             now,
         )
-        .map_err(write_failed)?;
+        .map_err(|err| {
+            // 受理点的拒绝（未登记渠道、非发布操作人、结果未知）在存储层零写入，
+            // 留痕只能在事务之外补。`SEND_BLOCKED` 不补：证据失效那一步已经把
+            // 「为什么不能发」写进同一事务并提交，再补一行 denied 会变成两行。
+            if err.as_code() == Some(crate::delivery_send::BLOCKED_CODE) {
+                return write_failed(err);
+            }
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::UploadFile,
+                Some(project_scope.as_str()),
+                &correlation_id,
+                &decided_at,
+                err,
+            )
+        })?;
     if receipt.delivery_status != "confirmed" {
         return Err(RouteError::new(500, "BOD_WRITE_FAILED"));
     }
@@ -1675,6 +2057,104 @@ fn dispatch_tracking_send(
         replayed: receipt.replayed,
         delivery_status: DispatchDeliveryStatus::Confirmed,
     })
+}
+
+/// `POST /api/v1/delivery-send-intents/{id}/check`
+///
+/// 出站工作者的重验点，**不执行外发**。通过只表示可以进入渠道；
+/// 真实文件写出走 `POST /api/v1/delivery-send-intents/{id}/dispatch`。
+fn recheck_tracking_send_intent(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+
+    let (actor, writer, _reader) = write_ports(server)?;
+    let intent_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?
+        .to_string();
+    let body: SendCheckRequest = parse_json(&endpoint)?;
+    let now = now_ms();
+    let correlation_id = body.correlation_id.unwrap_or_else(|| format!("http-{now}"));
+    let decided_at = body
+        .decided_at
+        .unwrap_or_else(|| crate::conformance_report::utc_stamp(now));
+    let command = crate::delivery_send::CheckSendIntentCommand {
+        company_id: actor.company_id.clone(),
+        intent_id,
+        correlation_id: correlation_id.clone(),
+        decided_at: decided_at.clone(),
+    };
+    let outcome = writer
+        .check_send_intent(&actor.principal, &command, now)
+        .map_err(|err| {
+            // 阻断路径已在同一段**已提交**事务里写过 `block-send`（带真实原因），
+            // 这里再补一条 `denied` 会把一次阻断记成两条。只有零写入的拒绝才要补。
+            if err.as_code() == Some(crate::delivery_send::BLOCKED_CODE) {
+                return write_failed(err);
+            }
+            // 走到这里还没读到跟踪项：项目范围如实留空。
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::BlockSend,
+                None,
+                &correlation_id,
+                &decided_at,
+                err,
+            )
+        })?;
+    json_ok(&SendCheckResponse::from(outcome))
+}
+
+/// `POST /api/v1/delivery-send-intents/{id}/reconcile`
+///
+/// 回包丢失后的对账登记。只接受 `unknown` / `not-dispatched`，
+/// 任何一条都不会自动重发，也不会把「没查到」写成失败或送达。
+fn reconcile_tracking_send_intent(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+
+    let (actor, writer, _reader) = write_ports(server)?;
+    let intent_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?
+        .to_string();
+    let body: SendReconcileRequest = parse_json(&endpoint)?;
+    // 词法错误不归属任何业务对象：答 422 + 稳定码，不写审计（没有可回滚的事务，
+    // 也没有「本来要做什么」可填）。理由由码本身说清：只接受 unknown / not-dispatched。
+    let result = crate::delivery_send::ReconcileResult::parse(&body.result)
+        .map_err(|err| RouteError::new(422, err.code()))?;
+    let now = now_ms();
+    let correlation_id = body.correlation_id.unwrap_or_else(|| format!("http-{now}"));
+    let decided_at = body
+        .decided_at
+        .unwrap_or_else(|| crate::conformance_report::utc_stamp(now));
+    let command = crate::delivery_send::ReconcileSendIntentCommand {
+        company_id: actor.company_id.clone(),
+        intent_id,
+        result,
+        correlation_id: correlation_id.clone(),
+        decided_at: decided_at.clone(),
+    };
+    let outcome = writer
+        .reconcile_send_intent(&actor.principal, &command, now)
+        .map_err(|err| {
+            // 对账被拒时一行都没写：业务事务已回滚，留痕只能在事务之外补。
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::ReconcileSend,
+                None,
+                &correlation_id,
+                &decided_at,
+                err,
+            )
+        })?;
+    json_ok(&SendReconcileResponse::from(outcome))
 }
 
 /// `POST /api/v1/delivery-tracking/{id}/corrections`
@@ -1747,6 +2227,103 @@ fn create_tracking_correction(
         replayed: outcome.replayed,
         created_at: outcome.created_at,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 持续观察委任（P8 7.3.2 / 7.3.3）
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/delivery-tracking/{id}/delegations`
+fn create_tracking_delegation(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+
+    let (actor, writer, _reader) = write_ports(server)?;
+    let tracking_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?
+        .to_string();
+    let body: DelegationCreateRequest = parse_json(&endpoint)?;
+    let now = now_ms();
+    let correlation_id = body.correlation_id.unwrap_or_else(|| format!("http-{now}"));
+    let decided_at = body
+        .decided_at
+        .unwrap_or_else(|| crate::conformance_report::utc_stamp(now));
+    let command = crate::delivery_delegation::CreateDelegationCommand {
+        idempotency_key: body.idempotency_key,
+        company_id: actor.company_id.clone(),
+        tracking_id,
+        target: body.target,
+        principal_id: body.principal_id,
+        expires_at: body.expires_at,
+        frequency_secs: body.frequency_secs,
+        budget: body.budget,
+        allowed_actions: body.allowed_actions,
+        stop_conditions: body.stop_conditions,
+        actor_id: actor.principal.id.as_str().to_string(),
+        correlation_id: correlation_id.clone(),
+        decided_at: decided_at.clone(),
+    };
+    let outcome = writer
+        .create_delegation(&actor.principal, &command, now)
+        .map_err(|err| {
+            // 委任只知道跟踪项、不知道项目：范围列如实留空。
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::CreateDelegation,
+                None,
+                &correlation_id,
+                &decided_at,
+                err,
+            )
+        })?;
+    json_ok(&DelegationCreateResponse::from(outcome))
+}
+
+/// `POST /api/v1/delivery-delegations/{id}/revoke`
+fn revoke_tracking_delegation(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+
+    let (actor, writer, _reader) = write_ports(server)?;
+    let delegation_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?
+        .to_string();
+    let body: DelegationRevokeRequest = parse_json(&endpoint)?;
+    let now = now_ms();
+    let correlation_id = body.correlation_id.unwrap_or_else(|| format!("http-{now}"));
+    let decided_at = body
+        .decided_at
+        .unwrap_or_else(|| crate::conformance_report::utc_stamp(now));
+    let command = crate::delivery_delegation::RevokeDelegationCommand {
+        idempotency_key: body.idempotency_key,
+        company_id: actor.company_id.clone(),
+        delegation_id,
+        reason: body.reason,
+        actor_id: actor.principal.id.as_str().to_string(),
+        correlation_id: correlation_id.clone(),
+        decided_at: decided_at.clone(),
+    };
+    let outcome = writer
+        .revoke_delegation(&actor.principal, &command, now)
+        .map_err(|err| {
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::RevokeDelegation,
+                None,
+                &correlation_id,
+                &decided_at,
+                err,
+            )
+        })?;
+    json_ok(&DelegationRevokeResponse::from(outcome))
 }
 
 // ---------------------------------------------------------------------------
@@ -2254,6 +2831,58 @@ static ROUTES: &[Route<HostServer>] = &[
     },
     Route {
         method: Method::Post,
+        pattern: "/api/v1/delivery-send-intents/{id}/check",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；经 delivery_write 做发布操作人判定。出站前重验，**不调用渠道**：\
+               请求只带意图 ID，草稿/修订/证据/通道全由宿主读。证据变化或撤权时意图与草稿转待重审\
+               并写 block-send（提交，不回滚）；零写入的拒绝补一条 denied。未装配写端口回 BOD_API_DENIED",
+        contract: Contract {
+            summary: "出站前重验发送意图（不外发）",
+            request: Some(ContractBody::json(
+                "SendCheckRequest",
+                crate::openapi::schema_of::<SendCheckRequest>,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "重验结论：`ready=true` 只表示可以进渠道，`note` 明确本次未外发",
+                Some(ContractBody::json(
+                    "SendCheckResponse",
+                    crate::openapi::schema_of::<SendCheckResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: recheck_tracking_send_intent,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/delivery-send-intents/{id}/reconcile",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体。回包丢失后的对账登记：只接受 unknown / not-dispatched，\
+               不推断送达、不自动补发。被拒时零写入并补一条 denied（reconcile-send）。\
+               未装配写端口回 BOD_API_DENIED",
+        contract: Contract {
+            summary: "登记发送意图的对账结论",
+            request: Some(ContractBody::json(
+                "SendReconcileRequest",
+                crate::openapi::schema_of::<SendReconcileRequest>,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "对账结果：意图状态与 `delivery_status` 恒为 unknown；`note` 说明为何不重发",
+                Some(ContractBody::json(
+                    "SendReconcileResponse",
+                    crate::openapi::schema_of::<SendReconcileResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: reconcile_tracking_send_intent,
+    },
+    Route {
+        method: Method::Post,
         pattern: "/api/v1/delivery-tracking/{id}/corrections",
         auth: Auth::Bearer(DENIED_CODE),
         note: "会话密钥 + 会话主体；经 delivery_write 判成员。追加独立更正对象，不改写原答复、\
@@ -2277,6 +2906,145 @@ static ROUTES: &[Route<HostServer>] = &[
             status: crate::http_router::Implementation::Served,
         },
         handler: create_tracking_correction,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/delivery-tracking/{id}/delegations",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；经 delivery_write 判成员。目标必须已挂在跟踪项上，\
+               委任不凭空建客户记录。未装配写端口回 BOD_API_DENIED",
+        contract: Contract {
+            summary: "登记一条持续观察委任（限时、限频、限条数、限允许动作）",
+            request: Some(ContractBody::json(
+                "DelegationCreateRequest",
+                crate::openapi::schema_of::<DelegationCreateRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "已登记（或幂等重放）的委任：稳定 ID、当前状态与规范化后的期限",
+                    Some(ContractBody::json(
+                        "DelegationCreateResponse",
+                        crate::openapi::schema_of::<DelegationCreateResponse>,
+                    )),
+                ),
+                ContractResponse::new(422, "载荷不成立：缺期限、预算非正、目标不存在", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: create_tracking_delegation,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/delivery-delegations/{id}/revoke",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；经 delivery_write 判成员。撤销是追加一条撤权事件，\
+               原委任不改写；已撤销再撤回 already-revoked。未装配写端口回 BOD_API_DENIED",
+        contract: Contract {
+            summary: "撤销一条持续观察委任（不改写原委任）",
+            request: Some(ContractBody::json(
+                "DelegationRevokeRequest",
+                crate::openapi::schema_of::<DelegationRevokeRequest>,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "撤销结果：`revoked=false` 表示此前已撤销（幂等重放）",
+                Some(ContractBody::json(
+                    "DelegationRevokeResponse",
+                    crate::openapi::schema_of::<DelegationRevokeResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: revoke_tracking_delegation,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/delivery-tracking/{id}/dispatches",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；受理**制品分发意图**（P10 2.1）：只登记六项绑定，\
+               不调用渠道、不写送达状态。同一组绑定重放不二写。拒绝回滚业务事务并在事务外\
+               补一条 denied（create-dispatch）。未装配写端口回 BOD_API_DENIED",
+        contract: Contract {
+            summary: "受理一条制品分发意图（不外发）",
+            request: Some(ContractBody::json(
+                "DispatchAcceptRequest",
+                crate::openapi::schema_of::<DispatchAcceptRequest>,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "受理结果：稳定分发 ID 与六项绑定回显；`delivery_status` 恒 unknown",
+                Some(ContractBody::json(
+                    "DispatchAcceptResponse",
+                    crate::openapi::schema_of::<DispatchAcceptResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: accept_tracking_dispatch,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/delivery-dispatches/{id}/check",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体。出站前按原绑定重验，**不调用渠道**：请求只带意图 ID，\
+               绑定、通道策略与当前判定全由宿主读。策略失效时意图转待复核并写 block-dispatch\
+               （提交，不回滚）；零写入的拒绝补一条 denied。未装配写端口回 BOD_API_DENIED",
+        contract: Contract {
+            summary: "出站前重验制品分发意图（不外发）",
+            request: Some(ContractBody::json(
+                "DispatchCheckRequest",
+                crate::openapi::schema_of::<DispatchCheckRequest>,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "重验结论：`ready=true` 只表示可以进渠道，`note` 明确本次未外发",
+                Some(ContractBody::json(
+                    "DispatchCheckResponse",
+                    crate::openapi::schema_of::<DispatchCheckResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: recheck_tracking_dispatch,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/delivery-dispatches/{id}/corrections",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；受理**部署纠正意图**（P11 2.2 / MP-T6）：关联原分发行、\
+               独立授权（授予 + 策略要求的逐次批准），原行只被引用不被改写，不外发。\
+               原动作结果未知则拒并要求先对账（422），原动作不存在回 404。\
+               零写入的拒绝在事务外补一条 denied（create-deploy-correction）",
+        contract: Contract {
+            summary: "登记一条部署纠正意图（不外发）",
+            request: Some(ContractBody::json(
+                "DeployCorrectionRequest",
+                crate::openapi::schema_of::<DeployCorrectionRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "受理结果：稳定纠正 ID 与原动作继承来的目标/目的地；`outbound` 恒 none",
+                    Some(ContractBody::json(
+                        "DeployCorrectionResponse",
+                        crate::openapi::schema_of::<DeployCorrectionResponse>,
+                    )),
+                ),
+                ContractResponse::new(
+                    422,
+                    "获准修订未通过验收、原动作结果未知、授予不生效、逐次批准缺失或不属该授予、幂等键复用",
+                    None,
+                ),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: accept_tracking_deploy_correction,
     },
     Route {
         method: Method::Post,
@@ -3097,6 +3865,12 @@ pub struct DispatchSendRequest {
     pub project_id: String,
     /// 已登记的本地文件渠道实例，不是令牌，也不是目录路径。
     pub channel_id: String,
+    /// 审计语境：这次外发属于哪条链。缺省由宿主生成 `http-<ts>`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// 审计语境：这次外调的判定时刻。缺省取宿主当前时刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
 }
 
 /// 外调成功后的渠道状态。与受理点的 `DeliveryStatus::Unknown` 分开：
@@ -3301,6 +4075,25 @@ pub struct WorkbenchAssignmentRequest {
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_ref: Option<String>,
+    /// 交办标题；仅 `import-git`。缺省由宿主按提交对象派生（`git-commit <对象 ID>`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// 需求说明；仅 `import-git`。**未给时回落到 `acceptance`**——工作台表单把需求写在
+    /// 验收栏里，这条回落保证既有表单不因新字段分裂成两种行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement: Option<String>,
+    /// 负责人；仅 `import-git`。空或未给时由存储层回落本次调用主体。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+    /// 审计语境；仅 `import-git`，缺省由宿主取当下。
+    ///
+    /// 这两项在这里是可选、在成员路径上是「请求里根本没有」：成员登记说的是「谁有资格写」，
+    /// 让调用方给判定时刻等于允许把授权时间点回拨到失效之前；导入说的是「导入了什么」，
+    /// 调用方本来就知道自己何时按下了回车。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
 }
 
 /// 交办写入结果。
@@ -3311,6 +4104,396 @@ pub struct WorkbenchAssignmentResponse {
     pub tracking_id: String,
     pub created: bool,
     pub version: u64,
+    /// `import-git` 的导入回执；其他交办形式不返回。
+    ///
+    /// 不并进顶层：`object_id` / `content_sha256` 只在「宿主真的读了一次提交」时才有意义，
+    /// 放进通用交办回执会让 `import-artifact` 长出四个永远为空的字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitCommitImportView>,
+}
+
+/// `import-git` 读出的提交事实。镜像 `GitCommitImport`，但只保留**回执需要**的字段：
+/// 调用方要能据此说出「导入了哪个提交、内容摘要是什么、有没有外发」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitCommitImportView {
+    pub source_id: Option<String>,
+    pub source_revision_id: String,
+    pub created_tracking: bool,
+    pub created_source: bool,
+    pub replayed: bool,
+    pub object_id: String,
+    pub object_format: String,
+    pub content_sha256: String,
+    pub outbound: i64,
+}
+
+impl From<crate::git_commit_source::GitCommitImport> for GitCommitImportView {
+    fn from(imported: crate::git_commit_source::GitCommitImport) -> Self {
+        Self {
+            source_id: imported.source_id,
+            source_revision_id: imported.source_revision_id,
+            created_tracking: imported.created_tracking,
+            created_source: imported.created_source,
+            replayed: imported.replayed,
+            object_id: imported.object_id,
+            object_format: imported.object_format,
+            content_sha256: imported.content_sha256,
+            outbound: imported.outbound,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 持续观察委任（P8 7.3.2 / 7.3.3，5.1 的宿主入口）
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/delivery-tracking/{id}/delegations` 的请求。
+///
+/// `tracking_id` 走路径而不是请求体：委任挂在一条具体跟踪项上，路径里写清楚，
+/// 请求体就不用再重复一遍、也不会出现「路径一个 ID、体里另一个」的歧义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationCreateRequest {
+    pub idempotency_key: String,
+    /// 目标必须已经挂在跟踪项上：委任不能凭一次笔误建出客户记录。
+    pub target: TargetRef,
+    /// 被委任的主体。不是「记录人」：记录人由宿主的本机账户解析。
+    pub principal_id: String,
+    /// RFC 3339 期限。没有期限的持续观察不会自己停，所以必填。
+    pub expires_at: String,
+    /// 相邻两次观察之间允许的最大间隔（秒）。
+    pub frequency_secs: i64,
+    /// 这条委任最多允许的观察条数。
+    pub budget: i64,
+    #[serde(default)]
+    pub allowed_actions: Vec<String>,
+    #[serde(default)]
+    pub stop_conditions: Vec<String>,
+    /// 审计语境。缺省由宿主取当下——导入与委任都属「调用方知道自己何时按下的回车」，
+    /// 与成员登记那种「不能让调用方回拨授权时间」的路径不同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+}
+
+/// 一条委任登记之后的回执。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationCreateResponse {
+    pub delegation_id: String,
+    pub tracking_id: String,
+    pub target_id: String,
+    pub principal_id: String,
+    pub expires_at: String,
+    pub state: String,
+    pub recorded: bool,
+    pub replayed: bool,
+    pub created_at: String,
+}
+
+impl From<crate::delivery_delegation::CreateDelegationOutcome> for DelegationCreateResponse {
+    fn from(outcome: crate::delivery_delegation::CreateDelegationOutcome) -> Self {
+        Self {
+            delegation_id: outcome.delegation_id,
+            tracking_id: outcome.tracking_id,
+            target_id: outcome.target_id,
+            principal_id: outcome.principal_id,
+            expires_at: outcome.expires_at,
+            state: outcome.state,
+            recorded: outcome.recorded,
+            replayed: outcome.replayed,
+            created_at: outcome.created_at,
+        }
+    }
+}
+
+/// `POST /api/v1/delivery-delegations/{id}/revoke` 的请求。
+///
+/// 撤销是**追加一条撤权事件**，不是改写原委任：库里没有 `UPDATE ... SET revoked`，
+/// 历史与「当时为什么撤」都要留着。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationRevokeRequest {
+    pub idempotency_key: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationRevokeResponse {
+    pub delegation_id: String,
+    pub revoked: bool,
+    pub replayed: bool,
+    pub revoked_at: String,
+}
+
+impl From<crate::delivery_delegation::RevokeDelegationOutcome> for DelegationRevokeResponse {
+    fn from(outcome: crate::delivery_delegation::RevokeDelegationOutcome) -> Self {
+        Self {
+            delegation_id: outcome.delegation_id,
+            revoked: outcome.revoked,
+            replayed: outcome.replayed,
+            revoked_at: outcome.revoked_at,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 出站前重验与对账（P8 6.2 / 6.3，5.1 的宿主入口）
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/delivery-send-intents/{id}/check` 的请求。
+///
+/// 只有审计语境可选：草稿、修订、证据、通道全由宿主从库里读。
+/// 让调用方传「我认为发的是第几版」正是双点重验要挡的事。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendCheckRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+}
+
+/// 重验结论。`ready=true` **不等于已经发出**。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendCheckResponse {
+    pub send_intent_id: String,
+    pub status: String,
+    pub ready: bool,
+    pub draft_id: String,
+    pub text_revision: u64,
+    pub evidence_revision: String,
+    /// 重验通过时的诚实说明：本端点不外发。
+    pub note: String,
+}
+
+impl From<crate::delivery_send::SendCheckOutcome> for SendCheckResponse {
+    fn from(outcome: crate::delivery_send::SendCheckOutcome) -> Self {
+        Self {
+            send_intent_id: outcome.send_intent_id,
+            status: outcome.status,
+            ready: outcome.ready,
+            draft_id: outcome.draft_id,
+            text_revision: outcome.text_revision,
+            evidence_revision: outcome.evidence_revision,
+            note: outcome.note,
+        }
+    }
+}
+
+/// `POST /api/v1/delivery-send-intents/{id}/reconcile` 的请求。
+///
+/// `result` 保持字符串而不是枚举：非法取值要答 `SEND_RECONCILE_RESULT_INVALID`
+/// （与 CLI 同一个码），serde 在解析阶段就把它变成 `BOD_INVALID_ARGUMENT` 会丢掉
+/// 「你写错了哪个词」这条可用信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendReconcileRequest {
+    /// `unknown` 或 `not-dispatched`。不接受 `delivered`：对账不推断送达。
+    pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+}
+
+/// 对账登记结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendReconcileResponse {
+    pub send_intent_id: String,
+    /// 回显本次登记的口径（`unknown` / `not-dispatched`）。
+    pub result: String,
+    pub intent_status: String,
+    /// 恒 `unknown`：本端点不写送达结论。
+    pub delivery_status: DeliveryStatus,
+    pub note: String,
+}
+
+impl From<crate::delivery_send::ReconcileOutcome> for SendReconcileResponse {
+    fn from(outcome: crate::delivery_send::ReconcileOutcome) -> Self {
+        Self {
+            send_intent_id: outcome.send_intent_id,
+            result: outcome.result,
+            intent_status: outcome.intent_status,
+            delivery_status: outcome.delivery_status,
+            note: outcome.note,
+        }
+    }
+}
+
+/// `POST /api/v1/delivery-tracking/{id}/dispatches` 的请求。
+///
+/// 跟踪项走路径而不是请求体：分发意图挂在一条具体跟踪项上，路径里写清楚，
+/// 体里就不用再重复一遍、也不会出现「路径一个 ID、体里另一个」的歧义。
+///
+/// 其余八项是 P10 2.1 的绑定，缺任何一项都不落行。`actor_id` 不在体里：
+/// 受理由本机主体发起，自报会让对外动作的归属可改写。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchAcceptRequest {
+    pub project_id: String,
+    pub target_id: String,
+    /// 已接受制品的版本；必须与 `acceptances` 里那条未作废的记录一致。
+    pub artifact_revision: String,
+    /// 当前判定。与目标上的判定不一致时拒绝，不替调用方「取最新」。
+    pub verdict: String,
+    pub verdict_evidence_revision: String,
+    pub channel: String,
+    pub dest_environment: String,
+    pub dest_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+}
+
+/// 分发意图的受理结果。`delivery_status` 恒 `unknown`：本端点只登记意图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchAcceptResponse {
+    pub dispatch_id: String,
+    pub project_id: String,
+    pub tracking_id: String,
+    pub target_id: String,
+    pub artifact_revision: String,
+    pub verdict: String,
+    pub verdict_evidence_revision: String,
+    pub channel: String,
+    pub dest_environment: String,
+    pub dest_identity: String,
+    /// 同一组绑定再次提交：没有第二行、没有出站。
+    pub replayed: bool,
+    pub delivery_status: DeliveryStatus,
+}
+
+impl From<crate::delivery_dispatch::DispatchAcceptOutcome> for DispatchAcceptResponse {
+    fn from(outcome: crate::delivery_dispatch::DispatchAcceptOutcome) -> Self {
+        Self {
+            dispatch_id: outcome.dispatch_id,
+            project_id: outcome.project_id,
+            tracking_id: outcome.tracking_id,
+            target_id: outcome.target_id,
+            artifact_revision: outcome.artifact_revision,
+            verdict: outcome.verdict,
+            verdict_evidence_revision: outcome.verdict_evidence_revision,
+            channel: outcome.channel,
+            dest_environment: outcome.dest_environment,
+            dest_identity: outcome.dest_identity,
+            replayed: outcome.replayed,
+            delivery_status: DeliveryStatus::Unknown,
+        }
+    }
+}
+
+/// `POST /api/v1/delivery-dispatches/{id}/check` 的请求。
+///
+/// 只有审计语境可选：绑定、通道策略、当前判定全由宿主从库里读。
+/// 让调用方传「我认为绑的是哪个目的地」正是重验要挡的事。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchCheckRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+}
+
+/// 分发意图的重验结论。`ready=true` **不等于已经发出**。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchCheckResponse {
+    pub dispatch_id: String,
+    /// 意图当前状态（`prepared` 表示可进渠道）。
+    pub status: String,
+    pub ready: bool,
+    /// 重验通过时的诚实说明：本端点不外发。
+    pub note: String,
+}
+
+impl From<crate::delivery_dispatch::DispatchCheckOutcome> for DispatchCheckResponse {
+    fn from(outcome: crate::delivery_dispatch::DispatchCheckOutcome) -> Self {
+        Self {
+            dispatch_id: outcome.dispatch_id,
+            status: outcome.status,
+            ready: outcome.ready,
+            note: outcome.note,
+        }
+    }
+}
+
+/// `POST /api/v1/delivery-dispatches/{id}/corrections` 的请求。
+///
+/// 只有四项必填 + 两项审计语境。**没有** `project_id` / `target_id` /
+/// `dest_environment` / `dest_identity`：那四项由原动作决定，由 store 从
+/// `delivery_dispatches` 读出来写进行里。给调用方一个填的机会，就多一类
+/// 「纠正把东西投到另一个地方」的失败。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeployCorrectionRequest {
+    /// 本次要落到环境的修订。可与原版本相同（重部署），但空串不算沿用。
+    pub approved_revision: String,
+    /// 独立授权：调用的那条部署授予。
+    pub grant_id: String,
+    /// 策略要求逐次批准时必填；填了就必须属于 `grant_id`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    /// 同公司内唯一的幂等键：同键重放返回原行，改内容要换键。
+    pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+}
+
+/// 部署纠正的受理结果。字段与写进行里的值一致，便于调用方逐个核对。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeployCorrectionResponse {
+    pub correction_id: String,
+    pub company_id: String,
+    /// 由原动作继承；本端点不接受调用方填写。
+    pub project_id: String,
+    pub tracking_id: String,
+    pub target_id: String,
+    pub original_dispatch_id: String,
+    pub approved_revision: String,
+    pub grant_id: String,
+    pub approval_id: Option<String>,
+    pub dest_environment: String,
+    pub dest_identity: String,
+    /// 同一幂等键的第二次提交：返回已有那条，不新增行、不再写审计。
+    pub replayed: bool,
+    /// 恒为 `none`：本端点只登记，不调用渠道。
+    pub outbound: String,
+}
+
+impl From<crate::delivery_deploy_correction::DeployCorrectionOutcome> for DeployCorrectionResponse {
+    fn from(outcome: crate::delivery_deploy_correction::DeployCorrectionOutcome) -> Self {
+        Self {
+            correction_id: outcome.correction_id,
+            company_id: outcome.company_id,
+            project_id: outcome.project_id,
+            tracking_id: outcome.tracking_id,
+            target_id: outcome.target_id,
+            original_dispatch_id: outcome.original_dispatch_id,
+            approved_revision: outcome.approved_revision,
+            grant_id: outcome.grant_id,
+            approval_id: outcome.approval_id,
+            dest_environment: outcome.dest_environment,
+            dest_identity: outcome.dest_identity,
+            replayed: outcome.replayed,
+            outbound: "none".to_string(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3336,7 +4519,12 @@ mod tests {
                 "/api/v1/feedback-receipts/{id}/drafts/{draft_id}/send",
             ),
             (Method::Post, "/api/v1/delivery-send-intents/{id}/dispatch"),
+            (Method::Post, "/api/v1/delivery-send-intents/{id}/check"),
+            (Method::Post, "/api/v1/delivery-send-intents/{id}/reconcile"),
             (Method::Post, "/api/v1/delivery-tracking/{id}/corrections"),
+            (Method::Post, "/api/v1/delivery-tracking/{id}/dispatches"),
+            (Method::Post, "/api/v1/delivery-dispatches/{id}/check"),
+            (Method::Post, "/api/v1/delivery-dispatches/{id}/corrections"),
         ] {
             assert!(
                 routes()
@@ -4668,6 +5856,67 @@ mod tests {
             })
             .expect("意图应仍可查"),
             "prepared"
+        );
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// 零写入的拒绝要在宿主里留一行 denied，并沿用命令自己的关联 ID。
+    ///
+    /// 撤权后的外调不是「参数写错了」：它是「这件事现在不许做」。拒绝只回一个 403
+    /// 而不留痕，事后就答不出「谁在什么时候被挡在门外」。
+    #[test]
+    fn a_rejected_upload_leaves_a_denial_audit_in_the_host() {
+        let dest = dest_dir();
+        let (server, port) = writable_dispatch_mount(&dest);
+        let intent = draft_then_send(&server);
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "UPDATE release_operators SET active = 0 WHERE company_id = 'company-1'",
+            )
+        })
+        .expect("撤权应可写入");
+
+        let err = match dispatch_json(
+            &server,
+            &intent,
+            serde_json::json!({
+                "project_id": "project-1",
+                "channel_id": CHANNEL,
+                "correlation_id": "corr-upload-rejected",
+                "decided_at": "2026-11-30T09:00:00Z"
+            }),
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("撤权后不得外调：{value}"),
+        };
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "FILE_UPLOAD_UNAUTHORIZED");
+        assert!(
+            dest_names(&dest).is_empty(),
+            "被拒时不得写出：{:?}",
+            dest_names(&dest)
+        );
+
+        let rows: Vec<String> = port
+            .with_store_mut(|store| {
+                let mut statement = store
+                    .read_connection()
+                    .prepare(
+                        "SELECT decision || '|' || basis || '|' || correlation_id
+                         FROM audit_events WHERE action = 'upload-file'",
+                    )
+                    .map_err(crate::store::StoreError::Sql)?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(crate::store::StoreError::Sql)?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("审计应可读");
+        assert_eq!(
+            rows,
+            vec!["denied|upload-file:FILE_UPLOAD_UNAUTHORIZED|corr-upload-rejected".to_string()],
+            "零写入的拒绝要留一行审计，并沿用调用方给的关联 ID"
         );
         let _ = std::fs::remove_dir_all(&dest);
     }

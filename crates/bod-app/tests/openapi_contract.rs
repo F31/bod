@@ -623,6 +623,24 @@ fn product_schemas_match_what_the_types_serialize() {
             tracking_id: "trk-1".to_string(),
             created: true,
             version: 1,
+            git: None,
+        }),
+        &doc,
+    );
+    // `import-git` 的回执多一段提交事实。单独钉一次：`git` 是全可选字段里唯一
+    // 嵌套结构，漏进 schema 的话，桌面端生成的 DTO 会缺这一整块而编译不报错。
+    assert_shape_matches(
+        "GitCommitImportView",
+        &to_value(&bod_app::delivery_api::GitCommitImportView {
+            source_id: Some("src-1".to_string()),
+            source_revision_id: "rev-1".to_string(),
+            created_tracking: true,
+            created_source: true,
+            replayed: false,
+            object_id: "0123456789abcdef".to_string(),
+            object_format: "sha1".to_string(),
+            content_sha256: "f".repeat(64),
+            outbound: 0,
         }),
         &doc,
     );

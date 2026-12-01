@@ -7,16 +7,17 @@ use bod_app::delivery_tracking::{
 use bod_app::domain::DomainId;
 use bod_app::domain::artifact::{VerificationRecord, VerificationState};
 use bod_app::store::SqliteStore;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CLI_USER: &str = "cli-actor";
 
-/// 测试里的写宿主：`tracking draft` / `tracking send` 的写路径只有宿主。
+/// 测试里的写宿主：`tracking` 的写路径只有宿主。
 ///
-/// `channel register` 与 `tracking upload` 还直连库（切片 1 / 5.1 未覆盖），
-/// 而宿主在跑就握着写锁——所以这两步必须落在宿主起来之前、或宿主停掉之后。
+/// `channel register` 仍是直连库（5.1 只覆盖 `bod tracking` 这一族），而宿主在跑就
+/// 握着写锁——所以登记必须落在宿主起来之前。
 struct Host {
     child: std::process::Child,
     descriptor: PathBuf,
@@ -60,13 +61,6 @@ impl Host {
     fn descriptor(&self) -> &str {
         self.descriptor.to_str().expect("描述文件路径是 UTF-8")
     }
-
-    /// 停宿主并把写锁交回去（随后直连库的命令才能写）。
-    fn stop(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 impl Drop for Host {
@@ -81,6 +75,8 @@ struct Fixture {
     root: PathBuf,
     db: PathBuf,
     dest: PathBuf,
+    /// 宿主只在第一次需要时起，之后一直活着：`tracking` 写命令全走它。
+    host: RefCell<Option<Host>>,
 }
 
 impl Fixture {
@@ -96,6 +92,7 @@ impl Fixture {
             db: root.join("host.sqlite"),
             dest: root.join("dest"),
             root,
+            host: RefCell::new(None),
         };
         std::fs::create_dir(&f.dest).unwrap();
         seed(&f.db);
@@ -117,6 +114,24 @@ impl Fixture {
         )
     }
 
+    /// 起宿主（只起一次）并交回描述文件路径。
+    ///
+    /// 返回 `String` 而不是 `&str`：宿主在 `RefCell` 里活着，借出去的引用活不过这个调用。
+    fn descriptor(&self) -> String {
+        let mut slot = self.host.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(Host::start(&self.db));
+        }
+        slot.as_ref().expect("刚起过宿主").descriptor().to_string()
+    }
+
+    /// 停宿主（写锁交回去），下一次 `descriptor()` 会重新起一个。
+    fn stop_host(&self) {
+        let taken = self.host.borrow_mut().take();
+        drop(taken);
+    }
+
+    /// 登记渠道（直连库）→ 起宿主 → 装配草稿 → 提交发送意图，交回意图 ID。
     fn prepare_send(&self) -> String {
         let db = self.db.to_str().unwrap();
         let dest = self.dest.to_str().unwrap();
@@ -137,14 +152,13 @@ impl Fixture {
         ]);
         assert_eq!(code, 0, "stderr: {stderr} stdout: {stdout}");
 
-        // 渠道登记是直连库的，已在上一步落库；现在起宿主，把两条写命令交给它。
-        let host = Host::start(&self.db);
-        let desc = host.descriptor();
+        // 渠道登记已落库；现在起宿主，把后面的写命令全交给它。
+        let desc = self.descriptor();
         let (code, stdout, stderr) = self.run(&[
             "tracking",
             "draft",
             "--descriptor",
-            desc,
+            desc.as_str(),
             "--id",
             "dt-1",
             "--key",
@@ -168,7 +182,7 @@ impl Fixture {
             "tracking",
             "send",
             "--descriptor",
-            desc,
+            desc.as_str(),
             "--id",
             "dt-1",
             "--draft",
@@ -185,8 +199,6 @@ impl Fixture {
         ]);
         assert_eq!(code, 0, "stderr: {stderr}");
         let sent: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        // `tracking upload` 还没宿主化：这里把写锁交回去，调用方就能直接写库。
-        host.stop();
         sent["send_intent_id"].as_str().unwrap().to_string()
     }
 }
@@ -293,21 +305,18 @@ fn table_count(path: &Path, table: &str) -> i64 {
 #[test]
 fn upload_writes_the_draft_and_records_a_receipt() {
     let fx = Fixture::new();
-    let db = fx.db.to_str().unwrap();
-    let dest = fx.dest.to_str().unwrap();
     let intent = fx.prepare_send();
+    let desc = fx.descriptor();
 
     let (code, stdout, stderr) = fx.run(&[
         "tracking",
         "upload",
-        "--db",
-        db,
+        "--descriptor",
+        desc.as_str(),
         "--project",
         "project-1",
         "--connection",
         "channel-acme",
-        "--path",
-        dest,
         "--intent",
         &intent,
         "--json",
@@ -327,17 +336,16 @@ fn upload_writes_the_draft_and_records_a_receipt() {
 #[test]
 fn upload_refuses_claimed_digest() {
     let fx = Fixture::new();
+    let desc = fx.descriptor();
     let (code, _, stderr) = fx.run(&[
         "tracking",
         "upload",
-        "--db",
-        fx.db.to_str().unwrap(),
+        "--descriptor",
+        desc.as_str(),
         "--project",
         "project-1",
         "--connection",
         "channel-acme",
-        "--path",
-        fx.dest.to_str().unwrap(),
         "--intent",
         "send-x",
         "--digest",
@@ -345,6 +353,52 @@ fn upload_refuses_claimed_digest() {
     ]);
     assert_ne!(code, 0);
     assert!(stderr.contains("摘要"), "{stderr}");
+}
+
+/// 目的地只在 `channel register` 时绑定：`--path` 是语义上不该存在的参数。
+///
+/// 判据不是「退出码非 0」：真正的失败是「参数被悄悄忽略、文件写到别处」。
+/// 所以这里同时断言目的地零文件、回执零行。
+#[test]
+fn upload_refuses_a_path_argument() {
+    let fx = Fixture::new();
+    let intent = fx.prepare_send();
+    let desc = fx.descriptor();
+    let (code, _, stderr) = fx.run(&[
+        "tracking",
+        "upload",
+        "--descriptor",
+        desc.as_str(),
+        "--project",
+        "project-1",
+        "--connection",
+        "channel-acme",
+        "--path",
+        fx.dest.to_str().unwrap(),
+        "--intent",
+        &intent,
+    ]);
+    assert_ne!(code, 0, "带 --path 必须拒绝，不能悄悄忽略");
+    assert!(
+        stderr.contains("不接受 --path"),
+        "要说明为什么拒，而不是只说参数不认识：{stderr}"
+    );
+    assert!(
+        stderr.contains("channel register"),
+        "要指出目的地由哪一步决定：{stderr}"
+    );
+    // 「先撤销、按新目录重登记」必须是**两条能跑的命令**，不能只写「撤销登记」四个字：
+    // 上一版这里指的是 `bod channel list --json`——那条命令根本不存在（`channel` 只有
+    // register / revoke），照做的人只会拿到另一条「仅支持 channel register/revoke」。
+    assert!(
+        stderr.contains("channel revoke"),
+        "换目录的下一步要给出可执行的撤销命令：{stderr}"
+    );
+    assert_eq!(table_count(&fx.db, "file_upload_receipts"), 0);
+    assert!(
+        std::fs::read_dir(&fx.dest).unwrap().next().is_none(),
+        "被拒时目的地不得出现文件"
+    );
 }
 
 #[test]
@@ -372,17 +426,16 @@ fn unauthorized_member_cannot_upload() {
         "--json",
     ]);
     assert_eq!(code, 0, "stderr: {stderr} stdout: {stdout}");
+    let desc = fx.descriptor();
     let (code, _, stderr) = fx.run(&[
         "tracking",
         "upload",
-        "--db",
-        db,
+        "--descriptor",
+        desc.as_str(),
         "--project",
         "project-1",
         "--connection",
         "channel-acme",
-        "--path",
-        dest,
         "--intent",
         "send-missing",
     ]);
@@ -396,25 +449,25 @@ fn unauthorized_member_cannot_upload() {
 #[test]
 fn upload_recovers_after_host_reopen_when_file_already_written() {
     let fx = Fixture::new();
-    let db = fx.db.to_str().unwrap();
-    let dest = fx.dest.to_str().unwrap();
     let intent = fx.prepare_send();
     let path = fx.dest.join(format!("{intent}.txt"));
     std::fs::write(&path, "已修复").unwrap();
     let before = std::fs::read(&path).unwrap();
     assert_eq!(table_count(&fx.db, "file_upload_receipts"), 0);
 
+    // 写出后、回执前宿主退出：这是「关开补记」要覆盖的那一段。
+    fx.stop_host();
+    let desc = fx.descriptor();
+
     let (code, stdout, stderr) = fx.run(&[
         "tracking",
         "upload",
-        "--db",
-        db,
+        "--descriptor",
+        desc.as_str(),
         "--project",
         "project-1",
         "--connection",
         "channel-acme",
-        "--path",
-        dest,
         "--intent",
         &intent,
         "--json",

@@ -265,6 +265,29 @@ impl SendDraftOutcome {
     }
 }
 
+/// 出站前重验的输入。只有意图 ID：其余事实（草稿、修订、证据、通道）
+/// 都由宿主从库里读，调用方无从声称。
+///
+/// `actor_id` 不在命令里：主体由写层从会话主体取，不接受自报。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckSendIntentCommand {
+    pub company_id: String,
+    pub intent_id: String,
+    pub correlation_id: String,
+    pub decided_at: String,
+}
+
+/// 对账登记的输入。`result` 的取值域由 `ReconcileResult` 守住，
+/// 不在本结构里放宽成任意字符串。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileSendIntentCommand {
+    pub company_id: String,
+    pub intent_id: String,
+    pub result: ReconcileResult,
+    pub correlation_id: String,
+    pub decided_at: String,
+}
+
 /// 出站工作者的重验结论。`ready=true` **不等于已经发出**。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SendCheckOutcome {

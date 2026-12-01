@@ -233,6 +233,175 @@
         "title": "DecisionList",
         "type": "object"
       },
+      "DelegationCreateRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/delivery-tracking/{id}/delegations` 的请求。\n\n`tracking_id` 走路径而不是请求体：委任挂在一条具体跟踪项上，路径里写清楚，\n请求体就不用再重复一遍、也不会出现「路径一个 ID、体里另一个」的歧义。",
+        "properties": {
+          "allowed_actions": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "budget": {
+            "description": "这条委任最多允许的观察条数。",
+            "format": "int64",
+            "type": "integer"
+          },
+          "correlation_id": {
+            "description": "审计语境。缺省由宿主取当下——导入与委任都属「调用方知道自己何时按下的回车」，\n与成员登记那种「不能让调用方回拨授权时间」的路径不同。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "RFC 3339 期限。没有期限的持续观察不会自己停，所以必填。",
+            "type": "string"
+          },
+          "frequency_secs": {
+            "description": "相邻两次观察之间允许的最大间隔（秒）。",
+            "format": "int64",
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "principal_id": {
+            "description": "被委任的主体。不是「记录人」：记录人由宿主的本机账户解析。",
+            "type": "string"
+          },
+          "stop_conditions": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetRef",
+            "description": "目标必须已经挂在跟踪项上：委任不能凭一次笔误建出客户记录。"
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "target",
+          "principal_id",
+          "expires_at",
+          "frequency_secs",
+          "budget"
+        ],
+        "title": "DelegationCreateRequest",
+        "type": "object"
+      },
+      "DelegationCreateResponse": {
+        "additionalProperties": false,
+        "description": "一条委任登记之后的回执。",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "delegation_id": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "recorded": {
+            "type": "boolean"
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "tracking_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "delegation_id",
+          "tracking_id",
+          "target_id",
+          "principal_id",
+          "expires_at",
+          "state",
+          "recorded",
+          "replayed",
+          "created_at"
+        ],
+        "title": "DelegationCreateResponse",
+        "type": "object"
+      },
+      "DelegationRevokeRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/delivery-delegations/{id}/revoke` 的请求。\n\n撤销是**追加一条撤权事件**，不是改写原委任：库里没有 `UPDATE ... SET revoked`，\n历史与「当时为什么撤」都要留着。",
+        "properties": {
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "reason"
+        ],
+        "title": "DelegationRevokeRequest",
+        "type": "object"
+      },
+      "DelegationRevokeResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "delegation_id": {
+            "type": "string"
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "revoked_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "delegation_id",
+          "revoked",
+          "replayed",
+          "revoked_at"
+        ],
+        "title": "DelegationRevokeResponse",
+        "type": "object"
+      },
       "DeliverableItem": {
         "additionalProperties": false,
         "description": "交付物条目：一个可见目标一行。",
@@ -918,6 +1087,280 @@
         "title": "DeliveryTrackingView",
         "type": "object"
       },
+      "DeployCorrectionRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/delivery-dispatches/{id}/corrections` 的请求。\n\n只有四项必填 + 两项审计语境。**没有** `project_id` / `target_id` /\n`dest_environment` / `dest_identity`：那四项由原动作决定，由 store 从\n`delivery_dispatches` 读出来写进行里。给调用方一个填的机会，就多一类\n「纠正把东西投到另一个地方」的失败。",
+        "properties": {
+          "approval_id": {
+            "description": "策略要求逐次批准时必填；填了就必须属于 `grant_id`。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "approved_revision": {
+            "description": "本次要落到环境的修订。可与原版本相同（重部署），但空串不算沿用。",
+            "type": "string"
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grant_id": {
+            "description": "独立授权：调用的那条部署授予。",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "description": "同公司内唯一的幂等键：同键重放返回原行，改内容要换键。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "approved_revision",
+          "grant_id",
+          "idempotency_key"
+        ],
+        "title": "DeployCorrectionRequest",
+        "type": "object"
+      },
+      "DeployCorrectionResponse": {
+        "additionalProperties": false,
+        "description": "部署纠正的受理结果。字段与写进行里的值一致，便于调用方逐个核对。",
+        "properties": {
+          "approval_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "approved_revision": {
+            "type": "string"
+          },
+          "company_id": {
+            "type": "string"
+          },
+          "correction_id": {
+            "type": "string"
+          },
+          "dest_environment": {
+            "type": "string"
+          },
+          "dest_identity": {
+            "type": "string"
+          },
+          "grant_id": {
+            "type": "string"
+          },
+          "original_dispatch_id": {
+            "type": "string"
+          },
+          "outbound": {
+            "description": "恒为 `none`：本端点只登记，不调用渠道。",
+            "type": "string"
+          },
+          "project_id": {
+            "description": "由原动作继承；本端点不接受调用方填写。",
+            "type": "string"
+          },
+          "replayed": {
+            "description": "同一幂等键的第二次提交：返回已有那条，不新增行、不再写审计。",
+            "type": "boolean"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "tracking_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "correction_id",
+          "company_id",
+          "project_id",
+          "tracking_id",
+          "target_id",
+          "original_dispatch_id",
+          "approved_revision",
+          "grant_id",
+          "dest_environment",
+          "dest_identity",
+          "replayed",
+          "outbound"
+        ],
+        "title": "DeployCorrectionResponse",
+        "type": "object"
+      },
+      "DispatchAcceptRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/delivery-tracking/{id}/dispatches` 的请求。\n\n跟踪项走路径而不是请求体：分发意图挂在一条具体跟踪项上，路径里写清楚，\n体里就不用再重复一遍、也不会出现「路径一个 ID、体里另一个」的歧义。\n\n其余八项是 P10 2.1 的绑定，缺任何一项都不落行。`actor_id` 不在体里：\n受理由本机主体发起，自报会让对外动作的归属可改写。",
+        "properties": {
+          "artifact_revision": {
+            "description": "已接受制品的版本；必须与 `acceptances` 里那条未作废的记录一致。",
+            "type": "string"
+          },
+          "channel": {
+            "type": "string"
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dest_environment": {
+            "type": "string"
+          },
+          "dest_identity": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "verdict": {
+            "description": "当前判定。与目标上的判定不一致时拒绝，不替调用方「取最新」。",
+            "type": "string"
+          },
+          "verdict_evidence_revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "target_id",
+          "artifact_revision",
+          "verdict",
+          "verdict_evidence_revision",
+          "channel",
+          "dest_environment",
+          "dest_identity"
+        ],
+        "title": "DispatchAcceptRequest",
+        "type": "object"
+      },
+      "DispatchAcceptResponse": {
+        "additionalProperties": false,
+        "description": "分发意图的受理结果。`delivery_status` 恒 `unknown`：本端点只登记意图。",
+        "properties": {
+          "artifact_revision": {
+            "type": "string"
+          },
+          "channel": {
+            "type": "string"
+          },
+          "delivery_status": {
+            "$ref": "#/components/schemas/DeliveryStatus"
+          },
+          "dest_environment": {
+            "type": "string"
+          },
+          "dest_identity": {
+            "type": "string"
+          },
+          "dispatch_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "replayed": {
+            "description": "同一组绑定再次提交：没有第二行、没有出站。",
+            "type": "boolean"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "tracking_id": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string"
+          },
+          "verdict_evidence_revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "dispatch_id",
+          "project_id",
+          "tracking_id",
+          "target_id",
+          "artifact_revision",
+          "verdict",
+          "verdict_evidence_revision",
+          "channel",
+          "dest_environment",
+          "dest_identity",
+          "replayed",
+          "delivery_status"
+        ],
+        "title": "DispatchAcceptResponse",
+        "type": "object"
+      },
+      "DispatchCheckRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/delivery-dispatches/{id}/check` 的请求。\n\n只有审计语境可选：绑定、通道策略、当前判定全由宿主从库里读。\n让调用方传「我认为绑的是哪个目的地」正是重验要挡的事。",
+        "properties": {
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "DispatchCheckRequest",
+        "type": "object"
+      },
+      "DispatchCheckResponse": {
+        "additionalProperties": false,
+        "description": "分发意图的重验结论。`ready=true` **不等于已经发出**。",
+        "properties": {
+          "dispatch_id": {
+            "type": "string"
+          },
+          "note": {
+            "description": "重验通过时的诚实说明：本端点不外发。",
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "status": {
+            "description": "意图当前状态（`prepared` 表示可进渠道）。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "dispatch_id",
+          "status",
+          "ready",
+          "note"
+        ],
+        "title": "DispatchCheckResponse",
+        "type": "object"
+      },
       "DispatchDeliveryStatus": {
         "description": "外调成功后的渠道状态。与受理点的 `DeliveryStatus::Unknown` 分开：\n走到这份响应说明文件已经按回执写出（或重放已有回执）。",
         "enum": [
@@ -932,6 +1375,20 @@
           "channel_id": {
             "description": "已登记的本地文件渠道实例，不是令牌，也不是目录路径。",
             "type": "string"
+          },
+          "correlation_id": {
+            "description": "审计语境：这次外发属于哪条链。缺省由宿主生成 `http-<ts>`。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "description": "审计语境：这次外调的判定时刻。缺省取宿主当前时刻。",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "project_id": {
             "type": "string"
@@ -1310,6 +1767,54 @@
         ],
         "type": "object"
       },
+      "GitCommitImportView": {
+        "additionalProperties": false,
+        "description": "`import-git` 读出的提交事实。镜像 `GitCommitImport`，但只保留**回执需要**的字段：\n调用方要能据此说出「导入了哪个提交、内容摘要是什么、有没有外发」。",
+        "properties": {
+          "content_sha256": {
+            "type": "string"
+          },
+          "created_source": {
+            "type": "boolean"
+          },
+          "created_tracking": {
+            "type": "boolean"
+          },
+          "object_format": {
+            "type": "string"
+          },
+          "object_id": {
+            "type": "string"
+          },
+          "outbound": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "source_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_revision_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_revision_id",
+          "created_tracking",
+          "created_source",
+          "replayed",
+          "object_id",
+          "object_format",
+          "content_sha256",
+          "outbound"
+        ],
+        "type": "object"
+      },
       "HandshakeRequest": {
         "description": "`POST /_bod/handshake` 的请求体。\n\n令牌在**请求体**而不是 `Authorization` 头：调用这一刻客户端还没有会话密钥，\n头部放不进去。缺字段、类型不对、JSON 畸形一律落到同一个 401——不区分原因，\n免得把「令牌错」与「请求畸形」的差别变成探测手段。\n\n不设 `deny_unknown_fields`：旧客户端可能带多余字段，加严会是破坏性变更。",
         "properties": {
@@ -1597,6 +2102,126 @@
         ],
         "type": "object"
       },
+      "SendCheckRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/delivery-send-intents/{id}/check` 的请求。\n\n只有审计语境可选：草稿、修订、证据、通道全由宿主从库里读。\n让调用方传「我认为发的是第几版」正是双点重验要挡的事。",
+        "properties": {
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "SendCheckRequest",
+        "type": "object"
+      },
+      "SendCheckResponse": {
+        "additionalProperties": false,
+        "description": "重验结论。`ready=true` **不等于已经发出**。",
+        "properties": {
+          "draft_id": {
+            "type": "string"
+          },
+          "evidence_revision": {
+            "type": "string"
+          },
+          "note": {
+            "description": "重验通过时的诚实说明：本端点不外发。",
+            "type": "string"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "send_intent_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "text_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "send_intent_id",
+          "status",
+          "ready",
+          "draft_id",
+          "text_revision",
+          "evidence_revision",
+          "note"
+        ],
+        "title": "SendCheckResponse",
+        "type": "object"
+      },
+      "SendReconcileRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/delivery-send-intents/{id}/reconcile` 的请求。\n\n`result` 保持字符串而不是枚举：非法取值要答 `SEND_RECONCILE_RESULT_INVALID`\n（与 CLI 同一个码），serde 在解析阶段就把它变成 `BOD_INVALID_ARGUMENT` 会丢掉\n「你写错了哪个词」这条可用信息。",
+        "properties": {
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "description": "`unknown` 或 `not-dispatched`。不接受 `delivered`：对账不推断送达。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "title": "SendReconcileRequest",
+        "type": "object"
+      },
+      "SendReconcileResponse": {
+        "additionalProperties": false,
+        "description": "对账登记结果。",
+        "properties": {
+          "delivery_status": {
+            "$ref": "#/components/schemas/DeliveryStatus",
+            "description": "恒 `unknown`：本端点不写送达结论。"
+          },
+          "intent_status": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "result": {
+            "description": "回显本次登记的口径（`unknown` / `not-dispatched`）。",
+            "type": "string"
+          },
+          "send_intent_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "send_intent_id",
+          "result",
+          "intent_status",
+          "delivery_status",
+          "note"
+        ],
+        "title": "SendReconcileResponse",
+        "type": "object"
+      },
       "ShutdownResponse": {
         "description": "`POST /_bod/shutdown` 的响应。\n\n`stopping: true` 只表示「授权停止已置位」，不表示进程已经退出——\n退出发生在 `run` 的下一轮循环。客户端要确认退出，应看描述文件是否消失。",
         "properties": {
@@ -1733,6 +2358,19 @@
               "null"
             ]
           },
+          "correlation_id": {
+            "description": "审计语境；仅 `import-git`，缺省由宿主取当下。\n\n这两项在这里是可选、在成员路径上是「请求里根本没有」：成员登记说的是「谁有资格写」，\n让调用方给判定时刻等于允许把授权时间点回拨到失效之前；导入说的是「导入了什么」，\n调用方本来就知道自己何时按下了回车。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "git_ref": {
             "type": [
               "string",
@@ -1745,6 +2383,13 @@
           "kind": {
             "$ref": "#/components/schemas/AssignmentFormKind"
           },
+          "owner_id": {
+            "description": "负责人；仅 `import-git`。空或未给时由存储层回落本次调用主体。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "path": {
             "description": "宿主本地仓库路径；仅 `import-git`。",
             "type": [
@@ -1754,6 +2399,13 @@
           },
           "project_id": {
             "type": "string"
+          },
+          "requirement": {
+            "description": "需求说明；仅 `import-git`。**未给时回落到 `acceptance`**——工作台表单把需求写在\n验收栏里，这条回落保证既有表单不因新字段分裂成两种行为。",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "source": {
             "anyOf": [
@@ -1771,6 +2423,13 @@
               "$ref": "#/components/schemas/TargetRef"
             },
             "type": "array"
+          },
+          "title": {
+            "description": "交办标题；仅 `import-git`。缺省由宿主按提交对象派生（`git-commit <对象 ID>`）。",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1787,6 +2446,17 @@
         "properties": {
           "created": {
             "type": "boolean"
+          },
+          "git": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GitCommitImportView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`import-git` 的导入回执；其他交办形式不返回。\n\n不并进顶层：`object_id` / `content_sha256` 只在「宿主真的读了一次提交」时才有意义，\n放进通用交办回执会让 `import-artifact` 长出四个永远为空的字段。"
           },
           "kind": {
             "$ref": "#/components/schemas/AssignmentFormKind"
@@ -2131,6 +2801,228 @@
         "x-bod-status": "served"
       }
     },
+    "/api/v1/delivery-delegations/{id}/revoke": {
+      "post": {
+        "description": "会话密钥 + 会话主体；经 delivery_write 判成员。撤销是追加一条撤权事件，原委任不改写；已撤销再撤回 already-revoked。未装配写端口回 BOD_API_DENIED",
+        "operationId": "post_api_v1_delivery_delegations_id_revoke",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DelegationRevokeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DelegationRevokeResponse"
+                }
+              }
+            },
+            "description": "撤销结果：`revoked=false` 表示此前已撤销（幂等重放）"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "撤销一条持续观察委任（不改写原委任）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/delivery-dispatches/{id}/check": {
+      "post": {
+        "description": "会话密钥 + 会话主体。出站前按原绑定重验，**不调用渠道**：请求只带意图 ID，绑定、通道策略与当前判定全由宿主读。策略失效时意图转待复核并写 block-dispatch（提交，不回滚）；零写入的拒绝补一条 denied。未装配写端口回 BOD_API_DENIED",
+        "operationId": "post_api_v1_delivery_dispatches_id_check",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DispatchCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchCheckResponse"
+                }
+              }
+            },
+            "description": "重验结论：`ready=true` 只表示可以进渠道，`note` 明确本次未外发"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "出站前重验制品分发意图（不外发）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/delivery-dispatches/{id}/corrections": {
+      "post": {
+        "description": "会话密钥 + 会话主体；受理**部署纠正意图**（P11 2.2 / MP-T6）：关联原分发行、独立授权（授予 + 策略要求的逐次批准），原行只被引用不被改写，不外发。原动作结果未知则拒并要求先对账（422），原动作不存在回 404。零写入的拒绝在事务外补一条 denied（create-deploy-correction）",
+        "operationId": "post_api_v1_delivery_dispatches_id_corrections",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeployCorrectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeployCorrectionResponse"
+                }
+              }
+            },
+            "description": "受理结果：稳定纠正 ID 与原动作继承来的目标/目的地；`outbound` 恒 none"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "422": {
+            "description": "获准修订未通过验收、原动作结果未知、授予不生效、逐次批准缺失或不属该授予、幂等键复用"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "登记一条部署纠正意图（不外发）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
     "/api/v1/delivery-observations": {
       "post": {
         "description": "会话密钥 + 会话主体；经 delivery_write 判成员。与 §34.10 的同一路径合并为一处契约：按来源身份反查跟踪项，重复事件只确认一次。未装配写端口回 BOD_API_DENIED",
@@ -2189,6 +3081,79 @@
           }
         ],
         "summary": "接收部署、回滚或人工补证观察",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/delivery-send-intents/{id}/check": {
+      "post": {
+        "description": "会话密钥 + 会话主体；经 delivery_write 做发布操作人判定。出站前重验，**不调用渠道**：请求只带意图 ID，草稿/修订/证据/通道全由宿主读。证据变化或撤权时意图与草稿转待重审并写 block-send（提交，不回滚）；零写入的拒绝补一条 denied。未装配写端口回 BOD_API_DENIED",
+        "operationId": "post_api_v1_delivery_send_intents_id_check",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendCheckResponse"
+                }
+              }
+            },
+            "description": "重验结论：`ready=true` 只表示可以进渠道，`note` 明确本次未外发"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "出站前重验发送意图（不外发）",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }
@@ -2262,6 +3227,79 @@
           }
         ],
         "summary": "按已登记渠道外发已入队的发送意图",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/delivery-send-intents/{id}/reconcile": {
+      "post": {
+        "description": "会话密钥 + 会话主体。回包丢失后的对账登记：只接受 unknown / not-dispatched，不推断送达、不自动补发。被拒时零写入并补一条 denied（reconcile-send）。未装配写端口回 BOD_API_DENIED",
+        "operationId": "post_api_v1_delivery_send_intents_id_reconcile",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendReconcileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendReconcileResponse"
+                }
+              }
+            },
+            "description": "对账结果：意图状态与 `delivery_status` 恒为 unknown；`note` 说明为何不重发"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "登记发送意图的对账结论",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }
@@ -2460,6 +3498,155 @@
           }
         ],
         "summary": "为跟踪项追加更正对象（不改写原答复）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/delivery-tracking/{id}/delegations": {
+      "post": {
+        "description": "会话密钥 + 会话主体；经 delivery_write 判成员。目标必须已挂在跟踪项上，委任不凭空建客户记录。未装配写端口回 BOD_API_DENIED",
+        "operationId": "post_api_v1_delivery_tracking_id_delegations",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DelegationCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DelegationCreateResponse"
+                }
+              }
+            },
+            "description": "已登记（或幂等重放）的委任：稳定 ID、当前状态与规范化后的期限"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "422": {
+            "description": "载荷不成立：缺期限、预算非正、目标不存在"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "登记一条持续观察委任（限时、限频、限条数、限允许动作）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/delivery-tracking/{id}/dispatches": {
+      "post": {
+        "description": "会话密钥 + 会话主体；受理**制品分发意图**（P10 2.1）：只登记六项绑定，不调用渠道、不写送达状态。同一组绑定重放不二写。拒绝回滚业务事务并在事务外补一条 denied（create-dispatch）。未装配写端口回 BOD_API_DENIED",
+        "operationId": "post_api_v1_delivery_tracking_id_dispatches",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DispatchAcceptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchAcceptResponse"
+                }
+              }
+            },
+            "description": "受理结果：稳定分发 ID 与六项绑定回显；`delivery_status` 恒 unknown"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "受理一条制品分发意图（不外发）",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }

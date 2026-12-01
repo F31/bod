@@ -828,6 +828,19 @@ fn verify_delegation_for_observation(
 }
 
 impl SqliteStore {
+    /// 一条委任的当前事实快照（写层与读侧共用）。
+    ///
+    /// 写层要它做准入：撤销命令只带委任 ID，得先知道它属于哪条跟踪项、哪个目标，
+    /// 才能走与登记时同一道 `access_record` 门。不把它做成「写层自己查表」——
+    /// 那样快照口径会有第二份。
+    pub fn delegation_snapshot(
+        &self,
+        company_id: &str,
+        delegation_id: &str,
+    ) -> Result<Option<crate::delivery_delegation::DelegationSnapshot>, StoreError> {
+        delegation_snapshot_by_id(&self.conn, company_id, delegation_id)
+    }
+
     /// 读一个客户目标的三证投影（v1.3.3 §一之一；阶段 3）：验收、送达、部署各一组。
     ///
     /// **只读**：不写库、不产生审计。三组证据并列输出，互不作为对方的依据；
