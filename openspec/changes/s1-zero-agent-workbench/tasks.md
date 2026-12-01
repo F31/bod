@@ -50,7 +50,7 @@
 - [x] 3.3 HTTP 幂等与 CLI 同源。验证：同键重放返回首次跟踪项；同键异载荷 409；`expected_version` 冲突什么都不写。
       handler 仍走 3.1 的 `delivery_write` / `import_delivery_source`，不另写去重。HTTP 同键重放 `created=false` 且跟踪项仍 1 行；同键换 `object_id` 回 409 `IDEMPOTENCY_KEY_REUSED_WITH_OTHER_PAYLOAD`；关联过期 `expected_version` 回 409 `LINK_VERSION_CONFLICT`，工作包/版本/回执保持拒绝前状态。CLI 的 `UnitOfWork::import_delivery_source`（及写宿主退出后的 `bod tracking import`）命中 HTTP 回执，`replayed=true`、同一跟踪项。本机 `delivery_api` 26 / `delivery_read_e2e` 6 全过。
 - [x] 3.4 `POST /api/v1/delivery-send-intents/{id}/dispatch` 在宿主内调用既有文件上传（D5），请求不含文件字节。验证：T04 第二时点——入队后撤权或证据变化则目的地文件零写入；已有回执重放不二写。
-      写宿主按 `file_upload_channels.dest_dir` 调用 `upload_file`，请求体只有 `project_id` + `channel_id`（`deny_unknown_fields`，带 `path`/`bytes` 回 422）。入队后停用发布操作人 → 403 `FILE_UPLOAD_UNAUTHORIZED` 且目的地零文件、意图仍 `prepared`；入队后追加回滚观察 → 409 `SEND_BLOCKED`、草稿/意图 `pending-review`、零文件；已有回执重放 `replayed=true`、`outbound_calls` 不增加。未知/对账拒绝重发。`send` 仍不进 `ACTIONS`（3.6）。CLI `bod tracking upload` 仍走 `--path`（5.1）。本机 `delivery_api` 33 / `file_upload` 17 / `host_handshake` 13 / `openapi_contract` 11 全过；入库文档含 dispatch、`served`、无 501。
+      写宿主按 `file_upload_channels.dest_dir` 调用 `upload_file`，请求体只有 `project_id` + `channel_id`（`deny_unknown_fields`，带 `path`/`bytes` 回 422；5.1 又加了 `correlation_id` / `decided_at` 两项可选审计语境）。入队后停用发布操作人 → 403 `FILE_UPLOAD_UNAUTHORIZED` 且目的地零文件、意图仍 `prepared`；入队后追加回滚观察 → 409 `SEND_BLOCKED`、草稿/意图 `pending-review`、零文件；已有回执重放 `replayed=true`、`outbound_calls` 不增加。未知/对账拒绝重发。`send` 仍不进 `ACTIONS`（3.6）。（5.1 之后 CLI `bod tracking upload` 打的就是这条，且不再接受 `--path`。）本机 `delivery_api` 33 / `file_upload` 17 / `host_handshake` 13 / `openapi_contract` 11 全过；入库文档含 dispatch、`served`、无 501。
 - [x] 3.5 `POST /api/v1/delivery-tracking/{id}/corrections` 追加更正对象。验证：原答复逐字保留；甲更正不改乙结论（T05 / V01）。
       handler 走 `delivery_write::create_correction` → `UnitOfWork::create_delivery_correction`，与 CLI 同源追加，不改写原草稿/意图。请求无 `coverage`、无文件字节（`deny_unknown_fields`）。两客户均已发送后只撤回甲：甲原文逐字保留、意图仍 `prepared`，乙 GET 结论与更正前逐字段相同；覆盖恒 `partial`、状态恒 `open`；同键重放不二写；自报 coverage 422；未装配 401。`send` 仍不进 `ACTIONS`（3.6）。CLI `bod tracking correct` 仍直开 SQLite（5.x）。本机 `delivery_api` 36 / `delivery_write` 9 / `host_handshake` 13 / `openapi_contract` 11 全过；入库文档含 corrections、`served`、无 501。
 - [x] 3.6 `allowed_actions` HTTP 面列出已接线动作。验证：成员可见 `link-source`/`draft`；无草稿时不列 `send`；只读副本为空。
@@ -71,7 +71,7 @@
 
 ## 5. CLI 改宿主客户端
 
-- [ ] 5.1 交付写子命令经描述文件 `probe` 打本机宿主。验证：无宿主时 `BOD_HOST_UNAVAILABLE` 且 SQLite 不被可写打开（可用只读查询对照）。
+- [x] 5.1 交付写子命令经描述文件 `probe` 打本机宿主。验证：无宿主时 `BOD_HOST_UNAVAILABLE` 且 SQLite 不被可写打开（可用只读查询对照）。
       进展（2026-11-30，**部分完成，仍不勾**）：`bod tracking observe` 已整条改走宿主 —— 读描述文件（默认 `$BOD_HOME/host.endpoint.json`，`--descriptor` 可指定）→ 换会话密钥 → `POST /api/v1/delivery-observations`，本命令**不再有一行** `SqliteStore::open`。`--db` 与 `--company` 被明确拒绝并说明替代动作（库由宿主决定、公司由宿主的本机主体解析）。
       验收判据已有用例：`observe_without_a_host_refuses_and_creates_nothing` —— 无宿主时退出码非 0、stderr 带 `BOD_HOST_UNAVAILABLE` 与「起宿主」的下一步、且库文件**没有被创建**（只断言退出码挡不住「先建库再抱怨没有宿主」）。
       顺带补的缺口：拒绝留痕（P8 3.5）原先只在 CLI 直连路径（`main.rs::trace_write_rejection`），宿主化会让它凭空消失。现在写端口多一个 `record_rejection`，观察端点拒绝时在事务之外落 `denied` 审计，语境沿用命令自己的 `correlation_id` / `decided_at`；`a_rejected_observation_leaves_a_denial_audit_in_the_host` 钉住「业务行 0 行 + 审计一行 + 沿用关联 ID」。留痕失败不改状态码，改为在错误体 `reason` 里说明（`RouteError::with_reason`）。
@@ -89,7 +89,73 @@
       实跑读数：旧 v1 基线喂给新 `--check` → rc=2、报「基线是 v1 格式…用 `reach --write-baseline` 重生成」（不会被当成两列硬解）；重写后 116 条；`--check` rc=0、五项全 0；连跑两次 `--write-baseline` 第二次 diff 为空（幂等）；`cargo test -p xtask` 65 passed（新增 `baseline_is_two_columns_sorted_by_name`、`unrecorded_live_module_breaks_the_gate`、`stale_orphan_entry_breaks_the_gate`）；fmt 0、`clippy -p xtask -D warnings` 0。基线语义 diff：补录 13 个模块（`host_client` 上一轮已录，故不是 14）、3 个状态更新（`merge_queue` / `openspec_integration` orphan→live、`delivery_verification` test_only→live）、0 个消失。
       **未做且有意不做**：CI 自动重写基线并要求 diff 为空（会把任何行数变动变成必改项，违背「只读数、不判好坏」的定位）；v1 三列格式兼容（留兼容分支才是新增死代码）。`docs/reports/` 下两份历史报告仍写着旧口径（「新增不可达或退化退 1」），那是当时的事实，不回改。
       发现的**产品前置**（不是实现细节）：宿主写路径要过 `delivery_write::admit_existing_tracking`（§34.12 `Submit` 准入），所以 CLI 写命令现在要求主体有 `project_members` 行；而成员的生产写入者（2.1 `membership::apply`）还没接到 HTTP/CLI（那是 3.x / 5.3）。用例里用 `seed_project_member` 造事实；真机上「第一个成员怎么来」仍是 SQL，这条必须在 5.3 之前解决，否则宿主化之后没人能写。**（2026-11-30 回落：5.3 已落地 `bod member add` / `bod operator add`，成员缺口关闭；「第一个管理者怎么来」已由 2.0 `bod serve --bootstrap-admin` 接上，管理权不再只能靠 `grants` 直写。）
-- [ ] 5.2 只读子命令保持 `open_existing_readonly`。验证：缺库报错不建库；帮助文本与行为一致。
+      进展（2026-11-30 第六批，`import-git` 迁完，仍不勾）：`tracking import-git` 迁进 `tracking_writes::import_git`，走 `POST /api/v1/workbench/assignments`（`kind=import-git`）—— 与桌面工作台「导入已有成果 → Git」是**同一条写路由、同一份判定**，不是另开端点。本命令没有一行 `SqliteStore::open`，`--db` / `--company` / `--as` 三条照旧拒绝并给替代动作。
+      契约要为命令行开口子（`verification/openapi.json` 已重生成）：`WorkbenchAssignmentRequest` 增 `title` / `requirement` / `owner_id` / `correlation_id` / `decided_at`；`requirement` **未给时回落 `acceptance`**，这样表单只有一个输入框的既有 11 条 HTTP 夹具不必跟着改。响应 `WorkbenchAssignmentResponse` 增 `git: Option<GitCommitImportView>` —— 不并进顶层：`object_id` / `content_sha256` 只在「宿主真的读了一次提交」时才有意义，塞进通用交办回执会让 `import-artifact` 长出四个永远为空的字段。
+      `--json` 把提交事实**摊到顶层**（`git` 段被去掉）：既有消费者按 `object_id` / `content_sha256` 取名，套一层会让它们全部静默读空值，而这种破坏不会报错。用例里补了 `body.get("git").is_none()` 钉住这一点。
+      连带债（第二次遇到同一笔，这次先补）：`POST /workbench/assignments` 原先**没有拒绝留痕**，`import-git` 搬过来就会像五条写命令那样把 `denied` 丢掉。ImportGit 分支接上 `reject_after_trace`（`Some(project_id)`，项目是点名给的），**反证做过**：摘掉那处 → `import_git_refuses_when_the_operator_is_not_a_member` 的审计断言立刻红（`一次拒绝留一行审计 left: 0 right: 1`），恢复后转绿。ImportArtifact 分支不用补：`import_artifact` 内部早已接。
+      夹具的真根因值得记：宿主**没有** `--company`（ADR-0011），它按本机账户解析出的公司固定是 `company-default`。夹具原先把成员种在 `c` 下（因为旧 CLI 传 `--company c`），宿主化后一律判成「不是成员」并答 `GIT_SOURCE_UNAUTHORIZED`。改种子到 `company-default` 才通——**这不是 bug，是用例在描述一个已经不存在的入口**。
+      另一个语义坑：重放时 `created_source` / `created_tracking` 返回的是**存档值**（「那条命令当时做了什么」），只有 `replayed` 是此刻的事实。第一版用例断言 `created_source == false` 是错的，已改并写清原因——否则以后有人照它去「修」实现。
+      新增 3 条用例：`import_git_replays_under_the_same_key`（同键重放不增来源行）、`import_git_refuses_the_legacy_db_flag`（`--db` 的拒绝必须给 `bod serve` 下一步）、审计留痕断言并入「非成员」那条。无宿主判据扩到六条：`write_commands_without_a_host_refuse_and_create_nothing` 逐条跑 import/link/draft/send/correct/**import-git**。
+      读数：`git_commit_source_cli` **5**（原 3 + 新 2）、`write_commands_without_a_host_refuse_and_create_nothing` **6 条全过**、`openapi_contract` 11。仍有八条直开可写库：`send-check` / `send-reconcile` / `dispatch` / `dispatch-check` / `deploy-correct` / `delegate` / `delegate-revoke` 七条照模子迁，`upload` 卡在无 HTTP 端点、放最后。**5.1 仍不勾。**
+      进展（2026-11-30 第七批，`delegate` / `delegate-revoke` 成对迁完，仍不勾）：这两条**没有**现成 HTTP 端点，所以先补宿主侧：`POST /api/v1/delivery-tracking/{id}/delegations` 与 `POST /api/v1/delivery-delegations/{id}/revoke`，两条 `served` 路由 + 四份契约 DTO。写端口 `TrackingWrite::create_delegation` / `revoke_delegation`，实现落 `delivery_write`，准入仍是 `admit_existing_tracking`（`StageAction::Submit`）——**与观察、关联同一道门**，不是委任自己的一套。
+      撤销命令只带委任 ID，得先知道它属于哪条跟踪项与哪个目标才能过准入，所以 `SqliteStore` 新增 `delegation_snapshot`（复用既有 `delegation_snapshot_by_id`，不写第二份快照口径）。「委任不存在」与「存在但看不到」最后同答 `NotFound`，先读快照不会用返回码枚举存在性。
+      契约踩到一个已有规则：`rejection_codes_come_from_the_route_itself` 明确「404 由框架自动生成，不得在 responses 里重复声明」。第一版给 revoke 写了 404，十条契约用例一起红——是规则生效，不是规则缺失。
+      留痕两条路由都接 `reject_after_trace`（`project_id=None`：命令只知道跟踪项）。**反证做过**：摘掉 `create_delegation` 那处 → 新用例 `a_refused_delegation_leaves_a_denial_audit` 立刻红（`一次拒绝留一行审计 left: 0 right: 1`），恢复后转绿。
+      用例：三条既有委任用例（含 `--delegation` 的观察门、过期、撤销后 unknown）从 `--db` 改 `--descriptor`；新增一条同时钉住「委任被拒」与「撤销被拒」各留一行 `denied`，并断言 `basis = create-delegation:BOD_NOT_FOUND`；无宿主判据扩到**八条**（加 delegate / delegate-revoke）。
+      读数：`delivery_tracking_cli` **79**（原 78 + 新增 1）、`openapi_contract` 11。剩六条直开可写库：`send-check` / `send-reconcile` / `dispatch` / `dispatch-check` / `deploy-correct` 五条，加 `upload`（需先补端点）。**5.1 仍不勾。**
+      进展（2026-11-30 第八批，`send-check` / `send-reconcile` 成对迁完，仍不勾）：宿主侧原本也没有这两条端点，先补 `POST /api/v1/delivery-send-intents/{id}/check` 与 `.../reconcile`（均 `served`）+ 四份契约 DTO；写端口 `TrackingWrite::check_send_intent` / `reconcile_send_intent`，实现落 `delivery_write`。`main.rs` 删旧实现 251 行，新实现在 `tracking_writes::send_check` / `send_reconcile`。
+      命令结构只带意图 ID，**不带** `actor_id`：主体由写层从会话主体取，不接受自报。草稿、修订、证据、通道全由库读——让命令行声明「我认为发的是第几版」正是双点重验要挡的事。
+      两处事务语义**相反**，不能合并：重验的阻断路径在同一段事务里已把意图与草稿转待重审、并写了 `block-send`，所以**必须提交**（回滚会让「为什么不能发」这条事实消失）；对账被拒时一行都没写，必须**回滚**，留痕只能在事务之外补。
+      `IntentNotFound` 的映射刻意不走 `deny(NotFound)`：那会答通用 `BOD_NOT_FOUND`，把「哪个东西没找到」这条可操作信息丢掉，CLI 的下一步提示也就落空。现在答 **404 + `SEND_INTENT_NOT_FOUND`**——状态码是「不存在」，码保留对象前缀。「不存在」与「存在但当前主体看不到」仍同答一个码，不枚举存在性。
+      `SendReconcileRequest.result` 保持**字符串**而不是枚举：非法取值要答 `SEND_RECONCILE_RESULT_INVALID`（与 CLI 同一个码），serde 在解析阶段就把它变成 `BOD_INVALID_ARGUMENT`，会丢掉「你写错了哪个词」。CLI 侧同一取值域**先本地挡一次**（`--result delivered` 不连宿主）：这条拒绝不归属任何业务对象，没有事务可回滚，拿它写 `denied` 只能填猜测——与 `a_refused_reconcile_leaves_a_denial_audit` 头注里的分界一致。
+      留痕不重复计：重验的 `SEND_BLOCKED` 已在事务内写过 `block-send`，handler 直接返回、不再补 `denied`（否则一次阻断记成两条）；只有零写入的拒绝才走 `reject_after_trace`。对账被拒一律补一条（`reconcile-send`）。**两条都做了反证**：分别摘掉 → `a_refused_reconcile_leaves_a_denial_audit` 与 `a_refused_send_check_leaves_a_denial_audit_and_no_state_change` 各自红在 `一次零写入的拒绝留一行审计 left: 0 right: 1`，恢复后转绿。
+      用例改造（都是宿主化的真代价）：五条既有 `send-check`/`send-reconcile` 用例从 `--db` 改 `--descriptor`；`acceptance_sb05` 在「停宿主 → 直接改库造失效证据」之后**再起一个宿主**（写命令不再自己开库），`acceptance_sb06` 与 `a_rollback_after_an_unknown_dispatch_...` 同批转换；无宿主判据扩到**十条**（加 send-check / send-reconcile）。
+      读数：`delivery_tracking_cli` **79**、`openapi_contract` 11。剩四条直开可写库：`dispatch` / `dispatch-check` / `deploy-correct` 三条照模子迁，`upload` 需先补端点、放最后。**5.1 仍不勾。**
+      进展（2026-11-30 第九批，`dispatch` / `dispatch-check` 成对迁完，仍不勾）：先纠正一处易混：宿主已有的 `POST /api/v1/delivery-send-intents/{id}/dispatch` 走的是 `file_upload_channel::dispatch_registered_upload`（**真的写出文件**），与这里要迁的 P10「制品分发意图」不是一回事，不能复用。新增 `POST /api/v1/delivery-tracking/{id}/dispatches` 与 `POST /api/v1/delivery-dispatches/{id}/check`（均 `served`）+ 四份契约 DTO（`DispatchAccept/Check Request`+`Response`）；写端口 `TrackingWrite::accept_dispatch_intent` / `recheck_dispatch_intent`，实现落 `delivery_write`，底层仍是 `accept_delivery_dispatch` / `recheck_delivery_dispatch`。`main.rs` 删旧实现 336 行。
+      命名刻意避开 `dispatch` 前缀单用：写层叫 `accept_dispatch_intent` / `recheck_dispatch_intent`，与外发那条 `dispatch_send_intent` 并列时不至于读错。`actor_id` 由装配方从会话主体填（`--as` 照旧拒绝：对外动作的归属不接受自报）。
+      事务语义又是相反的（与 send 一对同形）：`accept` 被拒时一行都没写，业务事务**必须回滚**，留痕在事务外补（`create-dispatch`，`Some(project_id)`，项目是请求点名给的，即便与跟踪项不符，审计记的也是调用方声称的那个）；`recheck` 的阻断路径已在事务里把意图转待复核并写了 `block-dispatch`，**必须提交**，且 `DISPATCH_BLOCKED` 不再补 `denied`（否则一次阻断记成两条）。
+      `write_failed` 给 Dispatch 补了显式映射：`IntentNotFound` 与 `TrackingNotFound` → **404 + 原码**（`DISPATCH_INTENT_NOT_FOUND` / `DISPATCH_TRACKING_NOT_FOUND` 指向不同的下一步：抄错 ID 还是跟踪项已删），其余仍落兜底 422。与「不存在/不可见同答一码」不冲突——两者都不枚举存在性。
+      **两次反证都做过**：分别摘掉两处 `reject_after_trace` → `dispatch_rejects_leave_a_denial_audit_and_no_intent`（`一次拒绝留一行审计 left: 0 right: 1`）与 `a_refused_dispatch_check_leaves_a_denial_audit_and_no_state_change`（`left: 0 right: 1`）各自红，恢复后转绿。
+      用例改造里有两处必须让宿主**先退场**再直连：`tracking_versions_shows_accepted_and_dispatched_revisions` 读的是 `tracking versions`（只读直连，5.2 才迁），`accept_one_dispatch` 辅助的调用方是 `deploy-correct`（直连写，5.1 最后一条）——写路径不共用同一个写连接。（第十批更正：纠正也走宿主之后这条理由消失，该辅助已改为在调用方已起好的宿主上跑。）无宿主判据扩到**十二条**（加 dispatch / dispatch-check）。
+      读数：`delivery_tracking_cli` **79**、`openapi_contract` 11。剩两条直开可写库：`deploy-correct`，加 `upload`（需先补端点）。**5.1 仍不勾。**
+      进展（2026-11-30 第十批，`deploy-correct` 迁完，**5.1 仍不勾，只剩 `upload`**）：宿主侧原本没有纠正端点，先补 `POST /api/v1/delivery-dispatches/{id}/corrections`（`served`）+ 两份契约 DTO（`DeployCorrectionRequest` / `DeployCorrectionResponse`）；写端口 `TrackingWrite::accept_deploy_correction`，实现落 `delivery_write::accept_deploy_correction`（受理点被拒时一行未写 → **回滚**，留痕在事务外补）。`main.rs` 删旧实现 215 行（1680–1894），新实现在 `tracking_writes::deploy_correct`。
+      请求刻意只有四项 + 两项审计语境：**没有** `project_id` / `target_id` / `dest_environment` / `dest_identity`。这四项由原动作继承（store 从 `delivery_dispatches` 读出来写进行里）——MP-T6 要防的正是「纠正时把东西投到另一个地方」，给调用方一个填写的机会就多一类这种失败。CLI 侧 `--target` / `--dest-environment` / `--dest-identity` 三个开关**明确拒绝并说明为什么**（不是「不支持」，是语义上不该存在）。
+      `write_failed` 给 `DeployCorrectionError::OriginalNotFound` 补 404 + 原码 `DEPLOY_CORRECTION_ORIGINAL_NOT_FOUND`（与 P10 两条 404 同形：不枚举存在性，但保留「哪个东西没找到」这条可操作信息）；其余纠正错误仍落兜底 422（验收未过、授予不生效、逐次批准缺失或不属该授予、幂等键复用、原动作结果未知）。
+      留痕用 `reject_after_trace(..., None)`：本端点不接受调用方自报项目，拒绝时连原分发行都可能不存在，填一个「从请求里捡来的项目」比留空更糟。**反证做过**：摘掉这处 → `deploy_correct_reports_a_missing_original_dispatch` 红在 `宿主侧的零写入拒绝也要在事务外留一行 denied left: 0 right: 1`，恢复后转绿。（过程中用整行批删清反证残留，误伤了同文件的 `accept_tracking_dispatch`——两处注释首句相同；`cargo check` 的 `unclosed delimiter` 暴露后已按原文复原并重跑门禁。）
+      准入刻意**不加**成员闸门，与 P10 受理同形：命令只带原动作 ID，判定全部读库里已登记的事实（验收、通道策略、授予、逐次批准），`requested_by` 由装配方从会话主体填。加一道 `admit_existing_tracking` 会造出 CLI 直连时没有的拒绝类（「非成员纠正被拒」），那是行为变更而不是宿主化的必然结果，故未擅动——与 `reconcile_send_intent` 缺少 `StageRequirement::Release` 那条一并上报待定。
+      用例：四条既有 `deploy-correct` 用例从 `--db` 改 `--descriptor`；`accept_one_dispatch` 改成「在调用方已起好的宿主上跑一次分发」（写路径现在共用同一个写连接，第九批「先停宿主」的理由消失）。「结果未知」与「停用授予」两条仍需停宿主直写库造事实，随后**再起一个宿主**。新增 `deploy_correct_reports_a_missing_original_dispatch`（404 码 + 拒绝留痕 + 业务零行）；「不得另指定目标」那条不再造库，改成断言**库文件根本没被创建**。无宿主判据扩到**十三条**（加 deploy-correct）。
+      读数：`delivery_tracking_cli` **80**（79 + 新增 1）、`openapi_contract` 11；`cargo test --workspace` **2226 passed / 0 failed（65 套件）**；fmt / clippy `-D warnings` / migration-check（56 脚本 112 表）/ reach --check（五项全 0、结论「基线与代码一致」）/ openspec validate --all --strict（26）/ `bod verify-index`（G-50 PASS）全过。**5.1 只剩 `upload`**（卡在无 HTTP 端点，放最后）。
+      进展（2026-11-30 第十一批，`upload` 迁完，**5.1 勾选**）：先定性再动手——`POST /api/v1/delivery-send-intents/{id}/dispatch` 早就存在且就是把 `dispatch_registered_upload` 接到 `upload_file`（真写文件），所以 `upload` 不是「没有端点」，是「CLI 还在自己开库」。迁移因此只改客户端：`tracking_writes::upload` 走这条路由，`main.rs` 删旧实现 155 行 + `RejectionTrace` / `trace_write_rejection` 71 行（留痕责任整体搬到宿主，不再留两套）。
+      **`--path` 从「必填」改为「明确拒绝」**：设计（`design.md` 第 96 行）写的是「目的地目录仍只在渠道登记时绑定」，而 `admit_channel` 本来就用登记身份校验调用方给的路径——命令行再写一次目录，收益为零，风险是把「投到另一个地方」降级成一次参数手误。所以拒绝文案说清「不是不支持，是语义上不该存在」并给出替代动作（`--digest` / `--commit` 的拒绝保留原样）。**（更正，5.2 发现）原文这里指的是 `bod channel list --json`——那条命令不存在，`channel` 只有 register / revoke。文案已改成 `bod channel revoke` → 按新目录 `bod channel register --path` 重登记，用例 `upload_refuses_a_path_argument` 现在断言这条撤销命令必须在提示里。**
+      契约加两项可选审计语境：`DispatchSendRequest` 增 `correlation_id` / `decided_at`（缺省仍由宿主取当下）。不加这两个字段，CLI 的 `--correlation` / `--decided-at` 就会变成「收下了但不生效」——那比拒绝更糟。
+      **留痕缺口补上并反证**：`admit_file_upload` 的拒绝（未登记、非发布操作人、结果未知、意图不存在）在存储层零写入，旧 CLI 靠 `trace_write_rejection` 补一行 `denied`，宿主化后它会凭空消失。现在 `dispatch_tracking_send` 接 `reject_after_trace(..., Some(project_id))`，唯独 `SEND_BLOCKED` 不补——证据失效那一步已在同一事务提交了「为什么不能发」，再补就是两行。**反证做过**：摘掉这处 → `a_rejected_upload_leaves_a_denial_audit_in_the_host` 红在 `left: [] right: ["denied|upload-file:FILE_UPLOAD_UNAUTHORIZED|corr-upload-rejected"]`，恢复后转绿。
+      `write_failed` 顺手把 `FileUploadError::IntentNotFound` 从 `deny(NotFound)`（通用 `BOD_NOT_FOUND`）改成 404 + 原码 `FILE_UPLOAD_INTENT_NOT_FOUND`，与 `Send` / `Dispatch` / `DeployCorrection` 三处同形：不枚举存在性，但不丢「哪个东西没找到」。
+      用例：`file_upload_cli` 四条从 `--db` 改 `--descriptor`，夹具改成「登记渠道（直连）→ 起宿主 → 之后全程宿主」，`stop_host()` + 再取描述文件用来测「写出后宿主退出、重开按相同摘要补记回执」；新增 `upload_refuses_a_path_argument`（断言拒绝理由 + 目的地零文件 + 回执零行，防止「悄悄忽略参数」）。无宿主判据扩到**十四条**（加 upload），表已覆盖全部写子命令。
+      读数：`delivery_tracking_cli` **80**、`file_upload_cli` **5**（4 + 新增 1）、`bod-app` lib `delivery_api` **61**（60 + 新增 1）、`openapi_contract` 11；`cargo test --workspace` **2228 passed / 0 failed（65 套件）**；fmt / clippy `-D warnings` / migration-check（56 脚本 112 表）/ reach --check（五项全 0、结论「基线与代码一致」）/ openspec validate --all --strict（26）/ `bod verify-index`（G-50 PASS）全过。
+- [x] 5.2 只读子命令保持 `open_existing_readonly`。验证：缺库报错不建库；帮助文本与行为一致。
+      读命令族共七条：`observe` / `tracking` / `tracking evidence` / `tracking versions` / `sources` /
+      `coordination gaps` / `coordination resume`，全部已走 `open_readonly_for` → `open_existing_readonly`，
+      所以本轮**没有实现改动**——要补的是「这句话还成不成立」的判据。原先只有
+      `delivery_tracking_cli` 里跑 `tracking` 与 `sources` 两条，另外五条一条都没验过。
+      新 `crates/bod/tests/read_only_cli.rs`（5 条）把七条命令放进一张表，验四件事：
+      ① 缺库：非 0 退出、stdout 空、报错带路径、文件没被创建；② **0 字节文件（从未初始化）**：
+      失败且文件仍是 0 字节——迁移一旦跑过它立刻变几十 KB，所以「文件大小不变」是「不跑迁移」的硬证据，
+      不是推断；③ help 里写「只读」的命令集合 **恰好等于** 七条读命令 + `serve`；④ 缺库不顺手
+      `create_dir_all` 出父目录，`--db` 指到目录时也按缺库拒并带上路径。
+      第 ③ 条当场抓到一个真缺口：**`observe` 实现是只读的，help 却没写「只读」**（原句只有「读现有表算 §9
+      观测读数」）。已补，并把这个「一张表就是名单」的关系写进 `open_readonly_for` 的文档注释。
+      `serve` 是**显式例外**：`--readonly` 说的是挂载方式（不取写锁、不改 epoch），写宿主照样写库，
+      所以它进期望集合而不是被 `if key != "serve"` 过滤掉——例外要写在代码里，不能靠过滤藏起来。
+      三次反证都做过：① 把 `open_readonly_for` 临时换回 `SqliteStore::open` → 三条红
+      （`observe 缺库必须失败 left: 0`／空 schema 库被迁移后照常返回读数／父目录被建出来）；
+      ② 摘掉 `observe` help 里的「只读」→ help 断言红在「`bod observe` 读的是既有库…help 就该写明「只读」」；
+      ③ 给写命令 `tier decide` 挂上「只读」→ 集合比对红在 `left` 多出 `"tier decide"`。三次都复原后转绿。
+      旧的两命令用例从 `delivery_tracking_cli` 撤掉（80 → 79）并留一行指路注释：一个判据两份用例，
+      迟早只改一份。
+      读数：`read_only_cli` **5**、`delivery_tracking_cli` **79**、`cargo test --workspace`
+      **2232 passed / 0 failed（66 套件）**；fmt / clippy `-D warnings` / migration-check（56 脚本 112 表）/
+      reach --check（五项全 0、结论「基线与代码一致」）/ openspec validate --all --strict（26）/
+      `bod verify-index`（G-50 PASS）全过。
 - [x] 5.3 成员/发布操作人 CLI 同样走宿主。验证：与 2.1/2.2 同一拒绝码。
       `bod member add|remove`、`bod operator add|remove` 经 `host_client` 打宿主：本命令组没有一行 `SqliteStore::open`，`--db` / `--company` / `--as` 明确拒绝并给替代动作。宿主侧新增四条 `served` 路由：`POST|DELETE /api/v1/projects/{id}/members[/{principal}]`、`POST|DELETE /api/v1/release-operators[/{principal}]`；写端口新增 `apply_project_membership` / `apply_release_operator`，准入仍是 2.1/2.2 的 `membership::apply` / `release_operator::apply`——**同一份判定，不是第二套**。
       拒绝码同源：管理权不足 `BOD_SCOPE_DENIED`（403）。这一档刻意不进 `write_failed` 的兜底（那里是 422）：这份权限说的是「你是谁」，改请求改不出来；落成 422 会让人以为参数写错了。
