@@ -164,7 +164,24 @@
 
 ## 6. 桌面 Vue 工作台
 
-- [ ] 6.1 在 3.x/4.x `served` 之后引入 Vue 3.5 + Vite 6，锁定 `package-lock.json`，回填 `docs/compat/toolchain.md`（版本、许可证 MIT、peer、Node 实测）。验证：`apps/workbench` 构建与类型检查通过；Rust crate 不出现 vue/vite。
+- [x] 6.1 在 3.x/4.x `served` 之后引入 Vue 3.5 + Vite 6，锁定 `package-lock.json`，回填 `docs/compat/toolchain.md`（版本、许可证 MIT、peer、Node 实测）。验证：`apps/workbench` 构建与类型检查通过；Rust crate 不出现 vue/vite。
+  - 落地（2026-12-01）：`vue@3.5.46`、`vite@6.4.6`、`@vitejs/plugin-vue@6.0.11`、`vue-tsc@3.3.14`
+    全部**精确版本**（无 `^`、无 `latest`），`package-lock.json` 入库；许可证均 MIT（`typescript` 为 Apache-2.0，
+    版本 5.9.3 沿用声明 `^5.9.2`）。本机 Node `v22.22.2` / npm `10.9.7` 实测，`vite@6` 与 `plugin-vue@6`
+    的 engines 在 22 上满足（后者要求 `>=22.12.0`）。
+  - 构建链改为 `typecheck`（`vue-tsc --noEmit`，覆盖 `src` 与 `vite.config.ts`）→ `test`
+    （`tsc -p tsconfig.test.json` 只编 `connection.ts` 与其用例，再 `node --test`）→ `build`
+    （`vue-tsc` + `vite build` → `dist/`）。原生 DOM 版 `main.ts` 按 ADR-0012 §5 改为 Vue 组件
+    （`App.vue`），判读逻辑仍全部来自 `connection.ts`，不双轨；`tsconfig.build.json` 与
+    `scripts/copy-static.mjs` 随之删除。
+  - 「Rust crate 不出现 vue/vite」做成守卫而非一次 grep：`xtask verify --stage P0` 新增
+    `[G-1b]`，扫 `crates/*`、`xtask`、根清单与 Tauri 壳。**第一版只认内联 `vue = "3"`，
+    反证时 `[dependencies.vue]` 仍报 PASS**——已改为同时识别表形式与 `[target.'cfg(..)'.dependencies.x]`，
+    并补 `frontend_dependency_in_table_form_is_a_violation` 用例。反证：注入表形式后
+    `[G-1b] FAIL ... dependencies.vue`、`verify` 退出码 1，复原后 PASS。
+  - 读数（实跑）：`npm ci` rc=0；`npm run typecheck` rc=0；`npm test` **8 tests / 8 pass / 0 fail**；
+    `npm run build` rc=0，产物 `dist/index.html` + `assets/index-*.css|js`（67.15 kB，gzip 26.96）；
+    `cargo test -p xtask` **68 passed / 0 failed**（含 3 条前端依赖守卫用例）；`--self-test` PASS。
 - [ ] 6.2 从 `verification/openapi.json` 生成 DTO，页面禁止手抄业务字段。验证：改契约字段名后生成类型编译失败或漂移检查失败。
 - [ ] 6.3 屏幕 3.1 交办：导入已有制品、草稿未提交、成功回执含宿主引用与修订。验证：保存草稿后 outbox 为 0；提交走 HTTP 幂等键。
 - [ ] 6.4 屏幕 3.2 待决：列表行含项目/目标/阻塞/责任人；提交前展示决定与影响；冲突后刷新。验证：与 4.2/4.3 同一夹具。

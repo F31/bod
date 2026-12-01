@@ -1576,3 +1576,60 @@ hunk 手术；而这类中间态我**不会去跑门禁**——那等于交六�
 已推 `34154f2..fea4258` 到 `origin/main`（`ssh://git@140.82.113.36:443`，`HostKeyAlias=github.com`），
 `api.github.com/repos/F31/bod/commits/main` 核到远端 sha 与本地一致，`refs/remotes/origin/main`
 已随手动更新（推到 URL 不会自动更新跟踪引用）。
+### 2026-12-01 第三十一件：6.1 落地 Vue 3.5 + Vite 6，并把「Rust 侧无前端依赖」做成守卫
+
+**一、先更正上一张卡，这次错在我。** 卡上连写两轮「进 6.x 之前必须**先修 CR-004 / CR-005**」。
+核过之后：CR-004 在 ADR-0004 `accepted` 时已完成（契约从 `ROUTES` 投影、`verification/openapi.json`
+入库、漂移检查在 CI）；CR-005 的 `store.rs` 拆分 2026-11-22 已提交（现 908 行主文件 + 32 个子模块）。
+两条都不是 6.x 的前置。6.1 真正的排序前提写在它自己那行——「在 3.x/4.x `served` 之后」，
+而 3.1–3.7、4.1–4.4 **全部已勾**。把早已完成的事当成阻碍，等于用一句过期结论拖住整条线。
+
+**二、版本与锁定。** `vue@3.5.46`、`vite@6.4.6`、`@vitejs/plugin-vue@6.0.11`、`vue-tsc@3.3.14`，
+**全部精确版本**（不写 `^`、不写 `latest`，ADR-0012 的「禁止浮动 latest」）；`package-lock.json` 入库，
+CI 走 `npm ci`（本次按这条路径重装复跑）。许可证均 MIT；`typescript` 为 Apache-2.0，沿用 `^5.9.2`（实测 5.9.3）。
+本机 Node `v22.22.2` / npm `10.9.7`；`plugin-vue@6` 要求 Node `>=22.12.0`，22.22.2 满足，
+与目标 26.13.1 的差距仍是一次未做的决策，不顺手升级。
+
+**三、构建链换成 Vite，删掉第二套。** `typecheck` 改 `vue-tsc --noEmit`（覆盖 `src` 与 `vite.config.ts`）
+→ `test`（`tsc -p tsconfig.test.json` 只编 `connection.ts` 与其用例，再 `node --test`，**8/8**）→
+`build`（`vue-tsc` + `vite build` → `dist/`）。`tsconfig.build.json` 与 `scripts/copy-static.mjs` 删除：
+Vite 接管入口与资源后，留着「tsc 编 main.ts + 复制 html」就是两套构建各说各话。
+
+**四、原生 DOM 页按 ADR-0012 §5 收掉。** `main.ts` 从「查 DOM 节点写文本」改为 `createApp(App)`；
+新 `App.vue` 只负责把结论画出来，判读仍然全在 `connection.ts`（`describe` / `closeOutcome` /
+`redact` / `parseCloseAction`），所以 8 条纯逻辑用例一行没改就继续有效。保留 `#state` / `#action`
+两个 id，headless 夹具与人工核对脚本不受影响。
+
+**五、「Rust crate 不出现 vue/vite」做成守卫，而不是我这次 grep 一下。** `xtask verify --stage P0`
+新增 `[G-1b]`，扫 `crates/*`、`xtask`、根清单与 Tauri 壳，识别内联 `vue = "3"` 与表形式
+`[dependencies.vue]`（含 `[target.'cfg(..)'.dev-dependencies.vite]`）。
+**第一版只认内联写法**，反证时把 `[dependencies.vue]` 塞进 `xtask/Cargo.toml`，`[G-1b]` 照样 PASS——
+这不是「守卫通过」，是**守卫有洞**。改成按段解析后重新反证：`[G-1b] FAIL … dependencies.vue`、
+`verify` 退出码 1，复原后 PASS。补了 3 条用例（内联 / 表形式 / 前缀同名不误报）。
+
+**六、一条策略事实，必须写在明面上。** `docs/` 是**整目录** gitignore（`.gitignore:54`，
+注释写「文档与规格手册只保留在本机，不进入版本库」），`git ls-files docs` 为 0。所以 6.1 要求的
+「回填 `docs/compat/toolchain.md`」我只能落在本机：§6 记了版本、许可证、peer、engines、Node 实测与
+构建链；`docs/spec-notes/p0-desktop.md` 里过时的 `copy-static.mjs` 表述就地标注「6.1 已取代」。
+入库的等价证据是 `tasks.md` 6.1 的读数、`AGENTS.md` 第 32 条的边界说明与 `[G-1b]` 本身。
+不把这条说清楚，后人会以为文档在库里、或者以为我没做。
+
+**七、读数**（全部实跑）：`npm ci` rc=0 · `npm run typecheck` rc=0 · `npm test` **8 tests / 8 pass / 0 fail**
+· `npm run build` rc=0（`dist/index.html` + `assets/index-*.css|js`，67.15 kB / gzip 26.96）·
+`cargo test --workspace` **2235 passed / 0 failed（66 套件）** · `cargo test -p xtask` **68** ·
+`--self-test` PASS · `migration-check` **56 脚本 / 112 表** · `reach --check` **五项全 0，结论「基线与代码一致」**
+· `openspec validate --all --strict` **26 passed** · `verify-index` **G-50 PASS** · fmt / clippy `-D warnings` RC=0。
+
+📦 下次工程卡
+- 本次已交付：6.1（**勾选**），Vue 3.5 + Vite 6 入库锁定，`[G-1b]` 守卫上线，一次反证抓到并修掉守卫的洞。
+- 下次回来做什么：**6.2**——从 `verification/openapi.json` 生成 DTO，页面禁止手抄业务字段。
+  验证是反向的：改契约里一个字段名，生成类型必须编译失败或漂移检查失败。
+- 需带来的材料：本档案 + `tasks.md` 6.2 + ADR-0004 + `apps/workbench/src/connection.ts` 里手写的
+  `interface`（CR-004 的遗留物，正是 6.2 要消灭的对象）+ `verification/openapi.json` 的 `components.schemas`。
+- 两个已知坑：① 本机 npm 元数据请求曾慢到 22 秒/次，生成器优先复用 devDependency 里已有的工具
+  或直接由 xtask 生成，不要为「标准做法」再拉一串包；② `docs/` 不入库，凡是要留证据的说明，
+  写进 `tasks.md` / 档案 / 代码注释，别只写进 docs。
+- 仍待用户定夺（两处，别自行改判）：`reconcile_send_intent` 存储层缺 `StageRequirement::Release`；
+  `accept_deploy_correction` 与 P10 受理一样缺成员闸门。补任一处都是行为变更。
+- 回访触发条件：6.2 做完（那时可顺带看 6.3 的屏幕是否已经可以直接落）或用户要提交时回来。
+

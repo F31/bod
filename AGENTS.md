@@ -71,7 +71,8 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
   `verification/gates.yaml` + `bod verify-index` + `xtask verify` 的 G-50 覆盖检查、
   P0 支持矩阵与已知限制、
   宿主控制面 `bod serve`（受保护握手/健康检查/授权停止，6 项单测 + 2 项真实子进程 e2e）、
-  `apps/workbench` 前端工作台（TS + `node --test`，ci/typecheck/test/build 四项实测通过）。
+  `apps/workbench` 前端工作台（Vue 3.5 + Vite 6，`vue-tsc` 类型检查、`node --test` 8 例、
+  `vite build` 产出 `dist/`；ci/typecheck/test/build 四项实测通过）。
 - **已知限制**（P0 归档时如实保留，未作为 Supported 承诺）：桌面壳 `bundle.active=false` 未打安装包、
   图标为占位、未断言页面渲染内容；Tauri 窗口只覆盖关窗与进程退出，未覆盖系统关机/崩溃路径；
   前端证据仅 headless 与窗口启动，不含页面 DOM 断言。详见 `docs/spec-notes/p0-desktop.md` §2.4 与
@@ -787,7 +788,8 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
 
 32. **禁止在 ADR-0013 撤销条件成立前引入 Tokio/Axum**：生产 `Cargo.toml` 不得出现
     `tokio` / `axum`；业务 handler 不得写成 `async fn`。Vue 3 由 ADR-0012 允许，仅进入
-    `apps/workbench`，且排在写路由 `served` 之后；Rust crate 不得出现 vue/vite。
+    `apps/workbench`，且排在写路由 `served` 之后；Rust crate 不得出现 vue/vite
+    （`xtask verify --stage P0` 的 `[G-1b]` 守卫；内联与 `[dependencies.vue]` 表形式都拦）。
 
 ## 验证与完成规则
 
