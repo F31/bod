@@ -126,6 +126,88 @@ fn collect_violations(root: &Path) -> Vec<Violation> {
     all
 }
 
+/// 前端依赖只允许出现在 `apps/workbench`（ADR-0012、config §9）。
+///
+/// 这条守卫查的不是「仓库里有没有 npm 包」，而是「Rust 侧有没有把界面依赖当成 crate 依赖」。
+/// 两者混起来的后果很具体：用 Rust 打包前端、或某个 crate 反向依赖界面层，
+/// 都会让「Rust 侧零前端依赖」这句话失效，而这句话正是「业务写入只经宿主」的前提之一。
+///
+/// 两种写法都要认：内联 `vue = "3"` 与表形式 `[dependencies.vue]`。只认前者时，
+/// 一次反证就会暴露——把 `[dependencies.vue]` 写进清单，守卫仍报 PASS。
+fn frontend_dep_hits(manifest: &str) -> Vec<String> {
+    const FRONTEND: &[&str] = &["vue", "vite", "vue-router", "vue-tsc", "@vitejs/plugin-vue"];
+    const DEP_TABLES: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+
+    // 段的最后一段是依赖表名 → 本段是依赖表，键就是 crate 名；
+    // 依赖表名后面还有一段 → 表形式，那一段就是 crate 名。
+    // 只按 '.' 切分，带点号的引号键（`target.'cfg(windows)'.dependencies`）会被切碎，
+    // 但它只会让键名多出几段，不会漏报——判据是「最后一段是否命中」。
+    fn dependency_scope(section: &str) -> Option<(bool, Option<String>)> {
+        let parts: Vec<&str> = section.split('.').collect();
+        for (index, part) in parts.iter().enumerate() {
+            if DEP_TABLES.contains(part) {
+                let tail = parts.get(index + 1);
+                return Some((tail.is_none(), tail.map(|name| (*name).to_string())));
+            }
+        }
+        None
+    }
+
+    let mut hits = Vec::new();
+    let mut section = String::new();
+    for raw in manifest.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line.trim_matches(['[', ']'].as_slice()).to_string();
+            if let Some((false, Some(name))) = dependency_scope(&section)
+                && FRONTEND.contains(&name.as_str())
+            {
+                hits.push(section.clone());
+            }
+            continue;
+        }
+        let Some((true, _)) = dependency_scope(&section) else {
+            continue;
+        };
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, _)) = line.split_once('=') {
+            let name = key.trim().trim_matches('"');
+            if FRONTEND.contains(&name) {
+                hits.push(format!("{section}:{name}"));
+            }
+        }
+    }
+    hits
+}
+
+/// 收集仓库里全部 Rust 清单：crates/*、xtask、根清单与桌面 Tauri 壳。
+fn rust_manifests(root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for fixed in [
+        "Cargo.toml",
+        "xtask/Cargo.toml",
+        "apps/desktop/src-tauri/Cargo.toml",
+        "apps/desktop/Cargo.toml",
+    ] {
+        let path = root.join(fixed);
+        if path.is_file() {
+            paths.push(path);
+        }
+    }
+    let mut crate_dirs: Vec<PathBuf> = fs::read_dir(root.join("crates"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("Cargo.toml"))
+        .filter(|path| path.is_file())
+        .collect();
+    crate_dirs.sort();
+    paths.extend(crate_dirs);
+    paths
+}
+
 fn verify_stage_p0(root: &Path) -> bool {
     let mut ok = true;
 
@@ -138,6 +220,26 @@ fn verify_stage_p0(root: &Path) -> bool {
         println!("[G-1] FAIL 发现禁止依赖：");
         for v in &violations {
             println!("  - {} -> {}", v.crate_name, v.forbidden);
+        }
+    }
+
+    // G-1b：Rust 清单里不得出现前端依赖（ADR-0012）。
+    let mut frontend_hits = Vec::new();
+    for path in rust_manifests(root) {
+        let Ok(manifest) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for hit in frontend_dep_hits(&manifest) {
+            frontend_hits.push(format!("{} {hit}", path.display()));
+        }
+    }
+    if frontend_hits.is_empty() {
+        println!("[G-1b] PASS Rust 清单无 vue/vite，前端依赖只在 apps/workbench");
+    } else {
+        ok = false;
+        println!("[G-1b] FAIL Rust 清单出现前端依赖：");
+        for hit in &frontend_hits {
+            println!("  - {hit}");
         }
     }
 
@@ -664,7 +766,25 @@ serde = "1"
 "#;
     let v_clean = check_manifest("bod-core", clean_core, core_forbidden);
 
-    if detected && v_clean.is_empty() {
+    // G-1b 的自测：前端依赖写进 Rust 清单必须被看见；只在 apps/workbench
+    // 的 npm 依赖不归它管，所以「Rust 清单干净」的样例要为真干净。
+    let fake_with_vue = r#"
+[dependencies]
+serde = "1"
+
+[build-dependencies]
+vite = "6"
+"#;
+    let fake_clean = r#"
+[dependencies]
+serde = "1"
+"#;
+    let frontend_detected = frontend_dep_hits(fake_with_vue)
+        .iter()
+        .any(|hit| hit.ends_with("vite"));
+    let frontend_clean = frontend_dep_hits(fake_clean).is_empty();
+
+    if detected && v_clean.is_empty() && frontend_detected && frontend_clean {
         println!("[self-test] PASS 违例被阻断且合规样例通过");
         true
     } else {
@@ -1713,6 +1833,34 @@ proptest = "1"
     #[test]
     fn self_test_passes() {
         assert!(self_test());
+    }
+
+    #[test]
+    fn frontend_dependency_in_a_rust_manifest_is_a_violation() {
+        let m = "[dependencies]\nserde = \"1\"\n\n[build-dependencies]\nvue = \"3\"\n";
+        let hits = frontend_dep_hits(m);
+        assert_eq!(hits, vec!["build-dependencies:vue".to_string()]);
+    }
+
+    #[test]
+    fn frontend_dependency_is_not_confused_with_a_similarly_named_crate() {
+        // `vues` / `vite-plugin` 这类名字不是前端依赖；判据必须是键名精确相等，
+        // 否则守卫会因为别人的 crate 名里带个前缀就误报，最后被当成噪音关掉。
+        let m = "[dependencies]\nvues = \"1\"\nvite-plugin = \"0.1\"\n";
+        assert!(frontend_dep_hits(m).is_empty());
+    }
+
+    #[test]
+    fn frontend_dependency_in_table_form_is_a_violation() {
+        // 第一版守卫只认 `vue = "3"`，`[dependencies.vue]` 悄悄通过——反证时才发现。
+        let m = "[dependencies.vue]\nversion = \"3\"\n";
+        assert_eq!(frontend_dep_hits(m), vec!["dependencies.vue".to_string()]);
+
+        let nested = "[target.'cfg(unix)'.dev-dependencies.vite]\nversion = \"6\"\n";
+        assert_eq!(
+            frontend_dep_hits(nested),
+            vec!["target.'cfg(unix)'.dev-dependencies.vite".to_string()]
+        );
     }
 
     #[test]

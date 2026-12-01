@@ -1,0 +1,41 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+body {
+  margin: 0;
+  padding: 2.5rem;
+  line-height: 1.6;
+}
+
+h1 {
+  font-size: 1.35rem;
+  margin: 0 0 1.25rem;
+}
+
+.card {
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 10px;
+  padding: 1rem 1.25rem;
+  max-width: 46rem;
+}
+
+.label {
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  opacity: 0.65;
+}
+
+p {
+  margin: 0.35rem 0;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+#action {
+  opacity: 0.8;
+}
