@@ -871,6 +871,135 @@ fn accept_rejects_when_the_current_verdict_is_not_covered() {
     assert_eq!(count(&store, "outbox_deliveries"), 0);
 }
 
+/// P10 主路径反证：**不直写目标事实**，受理必须先被挡住，
+/// 经现场核对入口补上两项事实后，才用读路径给出的判定与证据版本去受理。
+/// 这里不硬编码 "covered" / "o-1"——那会让夹具替产品回答「判定到底是什么」。
+#[test]
+fn accept_succeeds_after_the_site_check_without_direct_writes_to_target_facts() {
+    use crate::coverage_receipt::{CoverageVerdict, SwitchState};
+    use crate::delivery_api::TargetRef;
+    use crate::delivery_target_facts::RecordTargetFactsCommand;
+
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库");
+    with_uow(&mut store, |uow| {
+        uow.insert_delivery_tracking(&delivery_tracking(COMPANY, "dt-1"))
+            .expect("跟踪项应可写入");
+        let mut blocked = delivery_target("dt-1", "t-1", "acme", "web");
+        blocked.switch_state = SwitchState::Unknown;
+        blocked.population_known = false;
+        uow.insert_delivery_target(&blocked).expect("目标应可写入");
+        uow.append_delivery_observation(&delivery_observation(
+            "o-1",
+            "t-1",
+            ObservationKind::Deployment,
+            100,
+            "rev-1",
+            "sha256:abc",
+            "部署到客户生产环境",
+        ))
+        .expect("部署观察");
+    });
+    insert_verification(&store, "vr-1", "rev-1", "verified", 101);
+    seed_owner(&mut store, "alice");
+    with_uow(&mut store, |uow| {
+        uow.put_channel_policy(&deploy_policy("project-1", true, true), "alice", 6_000)
+            .expect("策略");
+        uow.insert_dispatch_target_grant(&target_grant(), 7_000)
+            .expect("授予");
+        let grant_id = crate::delivery_dispatch::target_grant_id(&target_grant());
+        uow.insert_dispatch_approval(COMPANY, "project-1", &grant_id, "alice", "允许", 8_000)
+            .expect("批准");
+    });
+    store
+        .execute_batch_for_test(
+            "INSERT INTO artifacts (uid, company_id, project_id, kind, title, owner_id, created_at_ms)
+             VALUES ('art-1', 'company-default', 'project-1', 'report', '修复包', 'alice', 1);
+             INSERT INTO acceptances (acceptance_id, company_id, artifact_id, work_package_revision,
+                input_baseline, artifact_revision, verification_rules, target_environment,
+                decision, actor_id, accepted_at_ms)
+             VALUES ('acc-1', 'company-default', 'art-1', 'wp-1', 'base-1',
+                'art-rev-1', 'smoke', 'prod', 'accepted', 'alice', 1_200)",
+        )
+        .expect("制品与接受");
+
+    // 六项绑定都齐了，唯独两项现场事实没核对：不得留下任何外调意图。
+    let blocked = with_uow(&mut store, |uow| {
+        uow.accept_delivery_dispatch(&accept_command(), 9_000)
+            .expect_err("现场事实未核对，不得受理")
+    });
+    assert!(
+        matches!(
+            blocked,
+            StoreError::Dispatch(DispatchError::VerdictMissing { .. })
+        ),
+        "应停在判定闸门而不是别的绑定：{blocked:?}"
+    );
+    assert_eq!(count(&store, "delivery_dispatches"), 0);
+    assert_eq!(count(&store, "outbox_deliveries"), 0);
+
+    // 唯一的写入路径：现场核对入口。
+    with_uow(&mut store, |uow| {
+        uow.record_target_facts(
+            &RecordTargetFactsCommand {
+                company_id: COMPANY.to_string(),
+                tracking_id: "dt-1".to_string(),
+                target: TargetRef {
+                    customer_id: "acme".to_string(),
+                    environment: "prod".to_string(),
+                    deployment_unit: Some("web".to_string()),
+                },
+                switch_state: SwitchState::Synced,
+                population_known: true,
+                recorded_by: "alice".to_string(),
+                note: None,
+                idempotency_key: "k-p10-main-path".to_string(),
+                correlation_id: "req-p10-main-path".to_string(),
+                decided_at: "2026-12-03T05:00:00Z".to_string(),
+            },
+            8_500,
+        )
+        .expect("现场核对应成功");
+    });
+
+    // 判定与证据版本都从生产读路径取，不靠夹具猜。
+    let (verdict, evidence) = {
+        let view = crate::store::delivery::tracking_view(store.read_connection(), COMPANY, "dt-1")
+            .expect("读视图应成功")
+            .expect("跟踪项应存在");
+        let target = view
+            .targets
+            .iter()
+            .find(|item| item.target.target_id == "t-1")
+            .expect("目标应在视图里");
+        assert!(
+            matches!(target.verdict, CoverageVerdict::Covered { .. }),
+            "核对后应判为 covered：{:?}",
+            target.verdict
+        );
+        (
+            target.verdict.as_str().to_string(),
+            target.evidence_revision.clone().unwrap_or_default(),
+        )
+    };
+    assert_eq!(
+        evidence, "o-1",
+        "证据版本必须仍来自部署观察，现场核对不改写它"
+    );
+
+    let mut command = accept_command();
+    command.dispatch.verdict = verdict;
+    command.dispatch.verdict_evidence_revision = evidence;
+    let outcome = with_uow(&mut store, |uow| {
+        uow.accept_delivery_dispatch(&command, 9_100)
+            .expect("六项齐全应受理")
+    });
+    assert!(!outcome.replayed);
+    assert_eq!(outcome.verdict, "covered");
+    assert_eq!(outcome.artifact_revision, "art-rev-1");
+    assert_eq!(count(&store, "delivery_dispatches"), 1);
+    assert_eq!(count(&store, "outbox_deliveries"), 0);
+}
+
 #[test]
 fn accept_rejects_a_project_mismatch_and_an_unauthorized_destination() {
     let mut store = SqliteStore::in_memory(&config()).expect("内存库");
