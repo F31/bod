@@ -60,6 +60,14 @@ pub enum DeliveryError {
     EmptyManualEvidenceNote,
     /// 跟踪项不存在（关联来源、追加观察前的显式校验）。
     TrackingNotFound(String),
+    /// 目标不存在：现场核对按派生 ID 定位失败，或目标不属于该跟踪项。
+    ///
+    /// 两种情形合成一档是刻意的：分开答会让人从「属于别的跟踪项」反推出那个目标存在，
+    /// 而它对当前调用者本来就不可见。
+    TargetNotFound {
+        tracking_id: String,
+        target_id: String,
+    },
     /// 资源版本无法表示为无符号版本号。
     InvalidVersion(i64),
     /// 更正行里的 `affected_json` 不是 ID 数组。
@@ -80,6 +88,7 @@ impl DeliveryError {
             Self::TargetNotInTracking { .. } => "DELIVERY_TARGET_NOT_IN_TRACKING",
             Self::EmptyManualEvidenceNote => "DELIVERY_MANUAL_EVIDENCE_WITHOUT_NOTE",
             Self::TrackingNotFound(_) => "DELIVERY_TRACKING_NOT_FOUND",
+            Self::TargetNotFound { .. } => "DELIVERY_TARGET_NOT_FOUND",
             Self::InvalidVersion(_) => "DELIVERY_INVALID_VERSION",
             Self::UnreadableCorrection(_) => "DELIVERY_UNREADABLE_CORRECTION",
         }
@@ -110,6 +119,10 @@ impl DeliveryError {
                 "人工补证必须写清洗授权范围与复验依据（note 不能为空）".to_string()
             }
             Self::TrackingNotFound(id) => format!("跟踪项 {id} 不存在"),
+            Self::TargetNotFound {
+                tracking_id,
+                target_id,
+            } => format!("跟踪项 {tracking_id} 下没有目标 {target_id}"),
             Self::InvalidVersion(value) => format!("资源版本 {value} 不是正数"),
             Self::UnreadableCorrection(detail) => {
                 format!("更正行的 affected 不是 ID 数组：{detail}")

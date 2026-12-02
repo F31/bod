@@ -48,6 +48,7 @@ pub mod delivery_link;
 pub mod delivery_observation;
 pub mod delivery_send;
 pub mod delivery_source;
+pub mod delivery_target_facts;
 pub mod delivery_tracking;
 pub mod delivery_verification;
 pub mod delivery_write;

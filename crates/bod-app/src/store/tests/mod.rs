@@ -23,6 +23,7 @@ mod observation;
 mod send;
 mod source;
 mod store_core;
+mod target_facts;
 
 use super::*;
 

@@ -42,6 +42,7 @@ delivery_link	live
 delivery_observation	live
 delivery_send	live
 delivery_source	live
+delivery_target_facts	live
 delivery_tracking	live
 delivery_verification	live
 delivery_write	live

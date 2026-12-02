@@ -2314,6 +2314,175 @@ impl<'a> UnitOfWork<'a> {
         }
     }
 
+    /// 登记目标的当前事实（`switch_state` / `population_known`，P8 4.1 的缺口补口）。
+    ///
+    /// 与紧邻的 `record_delivery_observation` 的区别全是语义决定的：
+    ///
+    /// 1. **改写而不是追加**。这两列问的是「现在是什么」，不是「发生过什么」（见 `016`
+    ///    迁移的列注释）。覆盖判定（`coverage_input`）直接读它们。写成一条观察会让回滚
+    ///    时间线里凭空多出一条看着像部署事件的行，也让「已同步」退化成历史而不是现状。
+    /// 2. **按身份四段定位**，与观察一致：库里可能已有手工 ID 的目标（用例夹具里就有），
+    ///    身份才是「同一个客户目标」的判据。
+    /// 3. **不推进跟踪项版本**。版本表达「这次决定基于哪个状态」，而核对现状不是决定；
+    ///    照 `append_delivery_link` 的样子 +1 会让并发核对互相把对方判过期。
+    /// 4. **同值也是核对**：`updated_at_ms` 前进到本次时刻（它记的是「最近一次核对」，
+    ///    不是「最近一次变更」），但 `changed=false`，审计不记一条改动。
+    ///
+    /// 顺序：校验 → 读回执 → 定位目标 → 比较并写 → 只在真变化时记审计 → 写回执，
+    /// 整段在一个 `SAVEPOINT` 里。
+    pub fn record_target_facts(
+        &self,
+        command: &crate::delivery_target_facts::RecordTargetFactsCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_target_facts::RecordTargetFactsOutcome, StoreError> {
+        use crate::delivery_target_facts::{COMMAND_RECORD_TARGET_FACTS, RecordTargetFactsOutcome};
+
+        let key = crate::delivery_idempotency::validate_key(&command.idempotency_key)?;
+        let owned = command.payload_fields();
+        let borrowed: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let fingerprint = crate::delivery_idempotency::payload_fingerprint(&borrowed)?;
+
+        if let Replay::Replayed(receipt) = classify(
+            find_receipt(self.conn, &command.company_id, key)?,
+            COMMAND_RECORD_TARGET_FACTS,
+            &fingerprint,
+        )? {
+            return RecordTargetFactsOutcome::replayed_from(&receipt.result_detail).map_err(
+                |detail| {
+                    IdempotencyError::UnreadableReceipt {
+                        key: key.to_string(),
+                        detail,
+                    }
+                    .into()
+                },
+            );
+        }
+
+        self.conn.execute_batch("SAVEPOINT record_target_facts")?;
+        let outcome = (|| -> Result<RecordTargetFactsOutcome, StoreError> {
+            let (_current, _state, project_id) =
+                self.delivery_tracking_gate(&command.company_id, &command.tracking_id)?;
+            let unit = command.target.deployment_unit.as_deref().unwrap_or("");
+            let before: Option<TargetRow> = self
+                .conn
+                .query_row(
+                    &format!(
+                        "{TARGET_SELECT}
+                         WHERE company_id = ?1 AND tracking_id = ?2 AND customer_id = ?3
+                           AND environment = ?4 AND deployment_unit = ?5"
+                    ),
+                    params![
+                        command.company_id,
+                        command.tracking_id,
+                        command.target.customer_id,
+                        command.target.environment,
+                        unit
+                    ],
+                    map_target_row,
+                )
+                .optional()?;
+            let Some(before) = before else {
+                return Err(DeliveryError::TargetNotFound {
+                    tracking_id: command.tracking_id.clone(),
+                    // 库里没有这一行，但派生 ID 能让操作者看出「你说的是哪个目标」。
+                    target_id: crate::delivery_link::target_id(
+                        &command.company_id,
+                        &command.tracking_id,
+                        &command.target,
+                    ),
+                }
+                .into());
+            };
+            let changed = before.switch_state != command.switch_state
+                || before.population_known != command.population_known;
+            let target_id = before.target_id.clone();
+            self.conn.execute(
+                "UPDATE delivery_targets
+                    SET switch_state = ?1, population_known = ?2, updated_at_ms = ?3
+                  WHERE target_id = ?4",
+                params![
+                    command.switch_state.as_str(),
+                    command.population_known as i64,
+                    now_ms,
+                    target_id,
+                ],
+            )?;
+            // 只在真变化时记审计：同值核对是幂等的空操作，记一条「改了开关」会让审计
+            // 回答「谁改了什么」时凭空多出一次改动。
+            if changed {
+                let evidence = format!(
+                    "{}/{}",
+                    command.switch_state.as_str(),
+                    if command.population_known {
+                        "population-known"
+                    } else {
+                        "population-unknown"
+                    }
+                );
+                let event = crate::audit_log::AuditEvent::for_write(
+                    command.company_id.as_str(),
+                    command.correlation_id.as_str(),
+                    crate::domain::DomainId::new(command.recorded_by.as_str()),
+                    AuditAction::RecordTargetFacts,
+                    crate::domain::Scope {
+                        company_id: crate::domain::DomainId::new(command.company_id.as_str()),
+                        project_id: Some(crate::domain::DomainId::new(project_id.as_str())),
+                        issue_id: None,
+                    },
+                    evidence.as_str(),
+                    command.decided_at.as_str(),
+                )
+                .map_err(StoreError::Audit)?;
+                self.append_audit_event(&event, now_ms)?;
+            }
+            let outcome = RecordTargetFactsOutcome {
+                target_id: before.target_id.clone(),
+                switch_state: command.switch_state.as_str().to_string(),
+                population_known: command.population_known,
+                updated_at_ms: now_ms,
+                changed,
+                replayed: false,
+            };
+            let detail = serde_json::to_string(&outcome).map_err(|err| {
+                IdempotencyError::ResultNotRecordable(format!("结果体无法编码为 JSON：{err}"))
+            })?;
+            // 结果种类记 `tracking`：这两列是跟踪项下某个目标的属性，回执要回答的是
+            // 「哪条跟踪项被改了」。换命令与换载荷由 `command` 列与指纹分清。
+            self.conn.execute(
+                "INSERT INTO delivery_command_receipts (
+                    company_id, idempotency_key, command, payload_fingerprint,
+                    result_kind, result_id, result_detail, recorded_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    command.company_id,
+                    key,
+                    COMMAND_RECORD_TARGET_FACTS,
+                    fingerprint,
+                    ResultKind::Tracking.as_str(),
+                    command.tracking_id,
+                    detail,
+                    now_ms,
+                ],
+            )?;
+            Ok(outcome)
+        })();
+        match outcome {
+            Ok(value) => {
+                self.conn.execute_batch("RELEASE record_target_facts")?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO record_target_facts; RELEASE record_target_facts");
+                Err(err)
+            }
+        }
+    }
+
     /// 登记一条观察（P8 7.5.3.3）：部署、回滚、人工补证。
     ///
     /// 与 `append_delivery_link` 的三处不同，都是语义决定的，不是风格：

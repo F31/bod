@@ -1165,6 +1165,96 @@
         ],
         "type": "string"
       },
+      "DeliveryTargetFactsRequest": {
+        "additionalProperties": false,
+        "description": "现场核对请求：把目标的两项**当前事实**写成给定值。\n\n两项都没有缺省值，缺一项就 422。这不是「严格」：只给一项时另一项会被写进默认值\n（`unknown` / `0`），而覆盖判定读的正是这两列——那等于调用方顺手把「不知道」\n写成了事实。\n\n这条命令**核对现状，不建目标**：目标不存在就 404。要通过核对顺手建一个客户目标，\n会把一次笔误变成一条对外承诺（与「观察不建目标」同一条理由）。",
+        "properties": {
+          "correlation_id": {
+            "description": "调用方的关联 ID；缺省由宿主生成。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "description": "判定时刻（审计用）；缺省取宿主当前时刻。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "note": {
+            "description": "核对依据（可空）。为空不拒绝：这两项本身就是可观察的现场状态，\n不像人工补证那样需要一段叙述才构成证据；但给了就留档。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "population_known": {
+            "description": "受影响人群是否已知。`false` 是「还不知道」，不是「没有人受影响」。",
+            "type": "boolean"
+          },
+          "switch_state": {
+            "description": "功能开关状态：`synced` / `not-synced` / `unknown`。",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetRef",
+            "description": "目标定位（客户 × 环境 × 部署单元）。必须指向已存在的目标。"
+          }
+        },
+        "required": [
+          "target",
+          "switch_state",
+          "population_known",
+          "idempotency_key"
+        ],
+        "title": "DeliveryTargetFactsRequest",
+        "type": "object"
+      },
+      "DeliveryTargetFactsResponse": {
+        "additionalProperties": false,
+        "description": "核对结果。",
+        "properties": {
+          "changed": {
+            "description": "值是否真的变了。`false` 表示这次核对与现状一致，业务行未被改动。",
+            "type": "boolean"
+          },
+          "population_known": {
+            "description": "核对之后目标行上的人群已知标记。",
+            "type": "boolean"
+          },
+          "replayed": {
+            "default": false,
+            "description": "`true` 表示同一条命令的重放（幂等键命中），本次没有第二次写入。",
+            "type": "boolean"
+          },
+          "switch_state": {
+            "description": "核对之后目标行上的开关状态。",
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "updated_at_ms": {
+            "description": "本次核对时刻（毫秒）。它记「最近一次核对」，不是「最近一次变更」。",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "target_id",
+          "switch_state",
+          "population_known",
+          "updated_at_ms",
+          "changed"
+        ],
+        "title": "DeliveryTargetFactsResponse",
+        "type": "object"
+      },
       "DeliveryTrackingView": {
         "additionalProperties": false,
         "description": "跟踪项读取视图。",
@@ -4067,6 +4157,82 @@
           }
         ],
         "summary": "给跟踪项追加来源或内部工作包关联",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/delivery-tracking/{id}/target-facts": {
+      "post": {
+        "description": "会话密钥 + 会话主体；经 delivery_write 判成员。核对目标的**当前事实**（功能开关状态、受影响人群是否已知），改写目标行而不追加观察。覆盖判定直接读这两列，所以这是「这个目标能不能分发」在切片 1 里唯一的写入来源。目标必须已存在（不存在 404，不顺手建目标）；两项都必填，缺一项 422。同值核对推进 updated_at_ms 但 changed=false",
+        "operationId": "post_api_v1_delivery_tracking_id_target_facts",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryTargetFactsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryTargetFactsResponse"
+                }
+              }
+            },
+            "description": "核对结果：写入后的两项值、核对时刻、是否真的变了"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "422": {
+            "description": "开关状态不在词表内，或两项未同时给出"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "核对交付目标的开关状态与受影响人群",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }

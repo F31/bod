@@ -579,12 +579,25 @@
   - 反证（实跑，均 rc=101，复原后转绿）：① 投影把 `rolled-back` 并进 `observed` →
     `left: "observed" / right: "rolled-back"`；② 给 `TargetField` 加一个恒 `false` 的 `customer_used`
     → 「不得凭空输出验收/使用回执字段 `customer_used`」红（含该字段的整份 JSON 被打印出来）。
-  - 边界（本次实测新增，未修）：`links` 建出来的目标是 `acceptance=''` / `switch_state='unknown'` /
-    `population_known=0`（`store/delivery.rs` 的插入语句写死），判定因此永远停在第 0 道闸门；实测补上
-    acceptance 之后又停在「受影响人群未知」。推论：**切片 1 的 HTTP 路径造不出 `covered` 目标**，而 P10
-    受理分发要求 `covered`——分发受理在切片 1 里不可达，「外部执行完成」只能靠 `delivery_dispatches`
-    直写呈现。是否让 links 接受验收条款/人群/开关是产品口径，不自行拍板。
-- [ ] 7.4 `reach --check verification/reach-baseline.tsv`：本 Change 新增模块有生产调用者，且基线同一次提交里补齐。验证：`reach --check` 五项全 0、结论「基线与代码一致」。口径已改——旧口径只在「未录且不可达」时报警，新增的可达模块不录入也静默通过，于是基线漂到 `modules=102` 而实际 116 个模块仍一路绿。现在漏录、状态变了没更新、模块被删都算不同步，必须重写基线后才能继续当门禁（2026-11-30 基线升 v2：只存 `name` + `reach`，不再存行数）。
+  - 边界（本次实测新增，**已收口**）：`links` 建出来的目标是 `acceptance=''` / `switch_state='unknown'` /
+    `population_known=0`（`store/delivery.rs` 的插入语句写死），判定因此停在第 3 道闸门；实测补上
+    acceptance 之后又停在「受影响人群未知」。**已修**：新增 `POST /api/v1/delivery-tracking/{id}/target-facts`
+    （`record_target_facts`）核对这两项。走改写而不是追加观察，依据是 `016` 迁移的列注释
+    「功能开关与人群是当前事实，不是观察」；两项都必填（缺一项 422，不静默清成默认值），
+    目标必须已存在（404，不顺手建目标），同值核对推进 `updated_at_ms` 但 `changed=false` 且不记审计。
+    读数（实跑）：`store::tests::target_facts` **4 / 0**、`openapi_contract` **11 / 0**、
+    `verification/openapi.json` +166 行、`api.ts` +20/−1；动作码 `target-facts` 进 HTTP 面
+    （`available_on(Http)`），**CLI 面未登记**——没有对应子命令就不进 `CLI_ENTRIES`，
+    视图如实不列，而不是先宣布再做。
+- [x] 7.4 `reach --check verification/reach-baseline.tsv`：本 Change 新增模块有生产调用者，且基线同一次提交里补齐。验证：`reach --check` 五项全 0、结论「基线与代码一致」。口径已改——旧口径只在「未录且不可达」时报警，新增的可达模块不录入也静默通过，于是基线漂到 `modules=102` 而实际 116 个模块仍一路绿。现在漏录、状态变了没更新、模块被删都算不同步，必须重写基线后才能继续当门禁（2026-11-30 基线升 v2：只存 `name` + `reach`，不再存行数）。
+  - 落地：`reach --check verification/reach-baseline.tsv` **rc=0**，`118 模块（100 可达 / 7 仅测试 / 11 孤岛）`，
+    五项全 0（新增不可达 0 / 未录 0 / 退化 0 / 状态待更新 0 / 消失 0），结论「基线与代码一致」。
+    「新增不可达 0」即本 Change 新增模块都有生产调用者；11 个孤岛全部是既有模块（`staff_continuation`、
+    `catalog_upgrade`、`history_continuity` 等），未因本 Change 新增任何一个。「未录 0 / 消失 0」说明基线
+    与工作区实际模块集合逐一对应，新增模块已随同一次提交补进基线，没有漂移。
+  - 读数再核对（7.3 新增 `delivery_target_facts` 之后）：基线原 117 行（99 可达）不含该模块，
+    `--check` 因此报「未录 1」；补进基线后为 118 行（100 可达），仍是新增不可达 0 / 退化 0 / 消失 0，
+    不是回归而是基线滞后——所以这次也把读数从 117/99 改成 118/100。
 - [x] 7.5 支持矩阵补切片 1 行：相关能力 Unverified，0 Supported；写明写入经宿主、防双开在 1.2/1.3 通过后仍须独立评审才能升格。验证：报告与矩阵一致。
   - 落地：`docs/spec-notes/p0-support-matrix.md` 新增 §17（六行：写宿主唯一 / 僵死接管 / 交付写入经宿主 /
     空名单 fail-closed / 三屏只调宿主 API / 详情三态分列），全部 `Unverified`，状态词不用 §7 的 `Target`。

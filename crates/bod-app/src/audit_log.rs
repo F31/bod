@@ -74,6 +74,11 @@ pub enum AuditAction {
     /// 而证据类别已经写在业务行的 `kind` 上——词表里再分三种，
     /// 只是把同一件事说三遍，且新增类别时又要改一次词表。
     RecordObservation,
+    /// 核对某个客户目标的当前事实（功能开关状态、受影响人群是否已知）。
+    ///
+    /// 与 `RecordObservation` 分开记：观察回答「发生过什么」，这条回答「现在是什么」。
+    /// 合成一个动作词，审计就读不出「这次是加了一条证据，还是改了一个现状」。
+    RecordTargetFacts,
     /// 装配一份草稿（不外发）。审计记的是「谁起草了哪一版」，不是「谁发了」。
     CreateDraft,
     /// 受理发送意图（只登记，不外发）。
@@ -182,6 +187,7 @@ impl AuditAction {
             Self::ImportSource => "import-source",
             Self::AppendLink => "append-link",
             Self::RecordObservation => "record-observation",
+            Self::RecordTargetFacts => "record-target-facts",
             Self::CreateDraft => "create-draft",
             Self::SendDraft => "send-draft",
             Self::BlockSend => "block-send",

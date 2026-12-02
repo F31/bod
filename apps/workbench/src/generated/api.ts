@@ -3,7 +3,7 @@
 // 漂移检查：`cargo xtask workbench-dto --check`（`xtask verify --stage P0` 的 [G-1c] 跑同一条）。
 // 字段名保持契约的 snake_case：前端不做驼峰转换，少一层映射就少一处漂移点。
 // 整数统一映射为 number：超过 2^53 的 uint64 会丢精度，不得在界面侧依赖精确相等。
-// 组件数：83。
+// 组件数：85。
 
 export type Applicability =
   | "current"
@@ -280,6 +280,25 @@ export interface DeliveryObservationResponse {
 
 export type DeliveryStatus =
   | "unknown";
+
+export interface DeliveryTargetFactsRequest {
+  correlation_id?: string | null;
+  decided_at?: string | null;
+  idempotency_key: string;
+  note?: string | null;
+  population_known: boolean;
+  switch_state: string;
+  target: TargetRef;
+}
+
+export interface DeliveryTargetFactsResponse {
+  changed: boolean;
+  population_known: boolean;
+  replayed?: boolean;
+  switch_state: string;
+  target_id: string;
+  updated_at_ms: number;
+}
 
 export interface DeliveryTrackingView {
   allowed_actions: Array<string>;

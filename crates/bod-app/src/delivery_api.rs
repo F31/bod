@@ -168,6 +168,17 @@ pub trait TrackingWrite: Send + Sync {
         now_ms: i64,
     ) -> Result<crate::delivery_observation::RecordObservationOutcome, crate::store::StoreError>;
 
+    /// 核对目标的当前事实（功能开关状态、受影响人群是否已知）。
+    ///
+    /// 与 `record_observation` 并列而不是它的一个观察类别：观察追加历史行，
+    /// 这里改写目标行的两列现状，判定读的正是后者。
+    fn record_target_facts(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_target_facts::RecordTargetFactsCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_target_facts::RecordTargetFactsOutcome, crate::store::StoreError>;
+
     fn create_draft(
         &self,
         actor: &crate::authorization::Principal,
@@ -345,6 +356,18 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
     {
         self.with_store_mut(|store| {
             crate::delivery_write::record_observation(store, actor, command, now_ms)
+        })
+    }
+
+    fn record_target_facts(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_target_facts::RecordTargetFactsCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_target_facts::RecordTargetFactsOutcome, crate::store::StoreError>
+    {
+        self.with_store_mut(|store| {
+            crate::delivery_write::record_target_facts(store, actor, command, now_ms)
         })
     }
 
@@ -1603,6 +1626,65 @@ fn append_tracking_link(
     json_ok(&outcome.to_dto())
 }
 
+/// `POST /api/v1/delivery-tracking/{id}/target-facts`
+///
+/// 先读一次跟踪项视图，为的是把「不可见」与「不存在」答成同一个 404——目标定位
+/// 是客户侧的三个字符串，直接拿它去写库会让越权调用者从回执差别里试出别的客户
+/// 在这条跟踪项下有没有目标。
+fn record_target_facts(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    use crate::coverage_receipt::SwitchState;
+    let (actor, writer, reader) = write_ports(server)?;
+    let tracking_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let body: DeliveryTargetFactsRequest = parse_json(&endpoint)?;
+    reader
+        .tracking_view(&actor.company_id, tracking_id)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let switch_state = match body.switch_state.trim() {
+        "synced" => SwitchState::Synced,
+        "not-synced" => SwitchState::NotSynced,
+        "unknown" => SwitchState::Unknown,
+        // 词表外的值不猜：落成 `unknown` 会让一次笔误看起来像一次核对。
+        _ => return Err(RouteError::new(422, "BOD_INVALID_ARGUMENT")),
+    };
+    let now = now_ms();
+    let command = crate::delivery_target_facts::RecordTargetFactsCommand {
+        company_id: actor.company_id.clone(),
+        tracking_id: tracking_id.to_string(),
+        target: body.target,
+        switch_state,
+        population_known: body.population_known,
+        recorded_by: actor.principal.id.as_str().to_string(),
+        note: nonempty_opt(body.note.as_deref().unwrap_or("")),
+        idempotency_key: body.idempotency_key,
+        correlation_id: nonempty_opt(body.correlation_id.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| format!("http-{now}")),
+        decided_at: nonempty_opt(body.decided_at.as_deref().unwrap_or(""))
+            .unwrap_or_else(|| crate::conformance_report::utc_stamp(now)),
+    };
+    let outcome = writer
+        .record_target_facts(&actor.principal, &command, now)
+        .map_err(|err| {
+            // 命令只知道跟踪项、不知道项目：范围列如实留空（`scope_project` 可空）。
+            reject_after_trace(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::RecordTargetFacts,
+                None,
+                &command.correlation_id,
+                &command.decided_at,
+                err,
+            )
+        })?;
+    json_ok(&outcome.to_dto())
+}
+
 /// `POST /api/v1/delivery-observations`
 fn record_observation(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
@@ -2840,6 +2922,36 @@ static ROUTES: &[Route<HostServer>] = &[
         handler: append_tracking_link,
     },
     Route {
+        method: Method::Post,
+        pattern: "/api/v1/delivery-tracking/{id}/target-facts",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；经 delivery_write 判成员。核对目标的**当前事实**（功能开关状态、\
+               受影响人群是否已知），改写目标行而不追加观察。覆盖判定直接读这两列，所以这是\
+               「这个目标能不能分发」在切片 1 里唯一的写入来源。目标必须已存在（不存在 404，\
+               不顺手建目标）；两项都必填，缺一项 422。同值核对推进 updated_at_ms 但 changed=false",
+        contract: Contract {
+            summary: "核对交付目标的开关状态与受影响人群",
+            request: Some(ContractBody::json(
+                "DeliveryTargetFactsRequest",
+                crate::openapi::schema_of::<DeliveryTargetFactsRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "核对结果：写入后的两项值、核对时刻、是否真的变了",
+                    Some(ContractBody::json(
+                        "DeliveryTargetFactsResponse",
+                        crate::openapi::schema_of::<DeliveryTargetFactsResponse>,
+                    )),
+                ),
+                ContractResponse::new(422, "开关状态不在词表内，或两项未同时给出", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: record_target_facts,
+    },
+    Route {
         method: Method::Get,
         pattern: "/api/v1/delivery-tracking/{id}",
         auth: Auth::Bearer(DENIED_CODE),
@@ -3311,6 +3423,11 @@ pub const ACTION_DRAFT: &str = "draft";
 /// 发送有对外后果，需要发布操作人授权；读模型看见可发草稿之后才进入候选。
 pub const ACTION_SEND: &str = "send";
 pub const ACTION_OBSERVE: &str = "observe";
+/// 核对目标的当前事实（开关状态 / 受影响人群）。
+///
+/// 与 `link-source`、`draft` 同级：它不改对外承诺，只是把现场已经成立的事实
+/// 记进库里；因此要会员身份，不要批准权或发布权。
+pub const ACTION_TARGET_FACTS: &str = "target-facts";
 pub const ACTION_CORRECT: &str = "correct";
 
 /// 调用面。同一个动作码在两个面上能不能做是不同的：HTTP 看路由是否 `served`，
@@ -3367,7 +3484,9 @@ pub fn action_requirement(code: &str) -> Option<crate::authorization::StageRequi
         // 关联来源与起草都是项目成员的日常职责：都不产生对外后果（起草不外发），
         // 因此不需要批准权或发布权。`send` 有对外后果，已单独给 Release，
         // 绝不沿用这一条。
-        ACTION_LINK_SOURCE | ACTION_DRAFT => Some(StageRequirement::Membership),
+        ACTION_LINK_SOURCE | ACTION_DRAFT | ACTION_TARGET_FACTS => {
+            Some(StageRequirement::Membership)
+        }
         // 有对外后果：发布操作人名单，跨段不派生，也不接受项目成员身份顶替。
         ACTION_SEND => Some(StageRequirement::Release),
         _ => None,
@@ -3414,6 +3533,11 @@ const ACTIONS: &[(&str, Method, &str)] = &[
         ACTION_SEND,
         Method::Post,
         "/api/v1/feedback-receipts/{id}/drafts/{draft_id}/send",
+    ),
+    (
+        ACTION_TARGET_FACTS,
+        Method::Post,
+        "/api/v1/delivery-tracking/{id}/target-facts",
     ),
 ];
 
@@ -3726,6 +3850,58 @@ pub struct DeliveryLinkResponse {
     ///
     /// 与 `appended=false` 不是一回事：全新提交但关系已在也会 `appended=false`。
     /// 两种都「没写」，但一种是别人先写了，一种是你自己刚写过——补救动作不同。
+    #[serde(default)]
+    pub replayed: bool,
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/delivery-tracking/{id}/target-facts
+// ---------------------------------------------------------------------------
+
+/// 现场核对请求：把目标的两项**当前事实**写成给定值。
+///
+/// 两项都没有缺省值，缺一项就 422。这不是「严格」：只给一项时另一项会被写进默认值
+/// （`unknown` / `0`），而覆盖判定读的正是这两列——那等于调用方顺手把「不知道」
+/// 写成了事实。
+///
+/// 这条命令**核对现状，不建目标**：目标不存在就 404。要通过核对顺手建一个客户目标，
+/// 会把一次笔误变成一条对外承诺（与「观察不建目标」同一条理由）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryTargetFactsRequest {
+    /// 目标定位（客户 × 环境 × 部署单元）。必须指向已存在的目标。
+    pub target: TargetRef,
+    /// 功能开关状态：`synced` / `not-synced` / `unknown`。
+    pub switch_state: String,
+    /// 受影响人群是否已知。`false` 是「还不知道」，不是「没有人受影响」。
+    pub population_known: bool,
+    /// 核对依据（可空）。为空不拒绝：这两项本身就是可观察的现场状态，
+    /// 不像人工补证那样需要一段叙述才构成证据；但给了就留档。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub idempotency_key: String,
+    /// 调用方的关联 ID；缺省由宿主生成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// 判定时刻（审计用）；缺省取宿主当前时刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+}
+
+/// 核对结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryTargetFactsResponse {
+    pub target_id: String,
+    /// 核对之后目标行上的开关状态。
+    pub switch_state: String,
+    /// 核对之后目标行上的人群已知标记。
+    pub population_known: bool,
+    /// 本次核对时刻（毫秒）。它记「最近一次核对」，不是「最近一次变更」。
+    pub updated_at_ms: i64,
+    /// 值是否真的变了。`false` 表示这次核对与现状一致，业务行未被改动。
+    pub changed: bool,
+    /// `true` 表示同一条命令的重放（幂等键命中），本次没有第二次写入。
     #[serde(default)]
     pub replayed: bool,
 }
@@ -8575,8 +8751,8 @@ mod action_rules {
     //! 所以「入口表里有什么」可以变，「四道关的顺序与判据」只有一份。
 
     use super::{
-        ACTION_DRAFT, ACTION_LINK_SOURCE, ACTION_SEND, ActionSurface, CLI_ENTRIES, available_on,
-        select_allowed,
+        ACTION_DRAFT, ACTION_LINK_SOURCE, ACTION_SEND, ACTION_TARGET_FACTS, ActionSurface,
+        CLI_ENTRIES, available_on, select_allowed,
     };
     use crate::authorization::{Principal, PrincipalKind, StageFacts};
     use crate::domain::DomainId;
@@ -8728,15 +8904,32 @@ mod action_rules {
     #[test]
     fn http_surface_lists_served_actions() {
         let http = available_on(ActionSurface::Http);
-        assert_eq!(http, vec![ACTION_LINK_SOURCE, ACTION_DRAFT, ACTION_SEND]);
+        assert_eq!(
+            http,
+            vec![
+                ACTION_LINK_SOURCE,
+                ACTION_DRAFT,
+                ACTION_SEND,
+                ACTION_TARGET_FACTS
+            ]
+        );
         let allowed = select_allowed(
-            &[ACTION_LINK_SOURCE, ACTION_DRAFT, ACTION_SEND],
+            &[
+                ACTION_LINK_SOURCE,
+                ACTION_DRAFT,
+                ACTION_SEND,
+                ACTION_TARGET_FACTS,
+            ],
             &http,
             &facts(),
             &member(),
             Some(&project()),
         );
-        assert_eq!(allowed, vec![ACTION_LINK_SOURCE, ACTION_DRAFT]);
+        // 会员能关联、起草、核对现场事实；发送要求发布权，所以不在这一档里。
+        assert_eq!(
+            allowed,
+            vec![ACTION_LINK_SOURCE, ACTION_DRAFT, ACTION_TARGET_FACTS]
+        );
     }
 
     /// 发布操作人同时满足 Membership 与 Release：HTTP 面三个已接线动作都出现。

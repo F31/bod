@@ -35,6 +35,7 @@ use crate::delivery_send::{
     SendDraftCommand, SendDraftOutcome,
 };
 use crate::delivery_source::{ImportOutcome, ImportSourceCommand};
+use crate::delivery_target_facts::{RecordTargetFactsCommand, RecordTargetFactsOutcome};
 use crate::domain::{DomainId, Scope};
 use crate::store::{SqliteStore, StoreError};
 
@@ -167,6 +168,38 @@ pub fn append_link(
     )?;
     let uow = store.transaction()?;
     match uow.append_delivery_link(command, now_ms) {
+        Ok(outcome) => {
+            uow.commit()?;
+            Ok(outcome)
+        }
+        Err(err) => {
+            let _ = uow.rollback();
+            Err(err)
+        }
+    }
+}
+
+/// 经写宿主核对目标的当前事实。不可见与不存在同答。
+///
+/// 与 `record_observation` 只差一件语义上的事：这里改的是目标行的两列（**现状**），
+/// 那里追加的是观察行（**历史**）。授权与可见性走同一条 `admit_existing_tracking`——
+/// 核对现场和执行交付是同一批人的职责，不该多出一道批准权。
+pub fn record_target_facts(
+    store: &mut SqliteStore,
+    actor: &Principal,
+    command: &RecordTargetFactsCommand,
+    now_ms: i64,
+) -> Result<RecordTargetFactsOutcome, StoreError> {
+    admit_existing_tracking(
+        store,
+        actor,
+        &command.company_id,
+        &command.tracking_id,
+        Some(command.target.customer_id.as_str()),
+        &command.decided_at,
+    )?;
+    let uow = store.transaction()?;
+    match uow.record_target_facts(command, now_ms) {
         Ok(outcome) => {
             uow.commit()?;
             Ok(outcome)

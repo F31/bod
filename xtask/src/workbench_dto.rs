@@ -553,7 +553,7 @@ mod tests {
         );
         assert_eq!(
             drifted.unwrap(),
-            83,
+            85,
             "组件数变了就说明契约换了，读数要一起更新"
         );
     }
