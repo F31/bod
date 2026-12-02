@@ -16,14 +16,17 @@ import {
   ASSIGNMENT_KINDS,
   buildAssignment,
   buildDraft,
+  buildObservation,
   buildSend,
   describeAssignment,
   describeDraft,
+  describeObservation,
   describeSend,
   toTargets,
 } from "../screen31.js";
-import type { AssignmentForm, DraftForm, TargetInput } from "../screen31.js";
+import type { AssignmentForm, DraftForm, ObservationForm, TargetInput } from "../screen31.js";
 import type {
+  DeliveryObservationResponse,
   DraftResponse,
   DraftSendResponse,
   WorkbenchAssignmentResponse,
@@ -51,6 +54,10 @@ const draft = reactive<DraftForm>({
   recipients: "",
 });
 
+/** 补证只收「依据」：跟踪项来自刚导入的回执，目标来自上面填的那几行。 */
+const observation = reactive<ObservationForm>({ trackingId: "", note: "" });
+const observeTarget = ref(0);
+
 const targetChannel = ref("");
 const busy = ref(false);
 const error = ref("");
@@ -59,14 +66,20 @@ const notice = ref("");
 const assignment = ref<WorkbenchAssignmentResponse | null>(null);
 const savedDraft = ref<DraftResponse | null>(null);
 const receipt = ref<DraftSendResponse | null>(null);
+const observed = ref<DeliveryObservationResponse | null>(null);
 
 /** 幂等键由界面持有：失败重试要落回同一次，改表单才换新键。 */
 const assignKey = ref("");
+const obsKey = ref("");
 const sendKey = ref("");
 const chosenTarget = ref(0);
 
 watch(form, () => {
   assignKey.value = "";
+}, { deep: true });
+
+watch(observation, () => {
+  obsKey.value = "";
 }, { deep: true });
 
 const kindNote = computed(
@@ -118,9 +131,59 @@ async function submitAssignment() {
     assignment.value = response;
     savedDraft.value = null;
     receipt.value = null;
+    observed.value = null;
+    // 刚导入的跟踪项就是补证的对象：让人再手打一遍 ID 只会多一个抄错的地方。
+    observation.trackingId = response.tracking_id;
     // 成功即消费掉这个键：再点一次是「又一次导入」，不是「重试」。
     assignKey.value = "";
     notice.value = describeAssignment(response);
+  });
+}
+
+/**
+ * 登记一条人工补证。
+ *
+ * 这是「保存草稿」的前置：草稿要引用一个证据修订，而目标上没有观察就没有证据修订，
+ * 保存会回 `DRAFT_NO_EVIDENCE`。补证不产生出站，也不改任何人的结论——它只是把
+ * 「我核对过什么」写进库里，判定仍由宿主按同一套规则重算。
+ */
+async function recordObservation() {
+  if (!assignment.value) {
+    return;
+  }
+  const rows = targetRows.value;
+  if (!rows.ok) {
+    error.value = rows.error;
+    return;
+  }
+  const target = rows.value[observeTarget.value] ?? rows.value[0];
+  if (!target) {
+    error.value = "请选择一个客户目标";
+    return;
+  }
+  if (obsKey.value === "") {
+    obsKey.value = newIdempotencyKey("observe");
+  }
+  const built = buildObservation(
+    observation,
+    target,
+    new Date().toISOString(),
+    obsKey.value,
+  );
+  if (!built.ok) {
+    error.value = built.error;
+    return;
+  }
+  await run(async () => {
+    const response = await props.client.post<DeliveryObservationResponse>(
+      "/api/v1/delivery-observations",
+      built.value,
+    );
+    observed.value = response;
+    savedDraft.value = null;
+    receipt.value = null;
+    obsKey.value = "";
+    notice.value = describeObservation(response);
   });
 }
 
@@ -282,7 +345,34 @@ async function submitDraft() {
     </article>
 
     <article class="card" :class="{ inactive: !assignment }">
-      <h2>2 · 答复草稿</h2>
+      <h2>2 · 登记补证</h2>
+      <p class="hint">
+        草稿要引用一个证据修订；目标上还没有任何观察时，保存草稿会被宿主拒（DRAFT_NO_EVIDENCE）。
+        人工补证记录「负责人自己核对过什么」：它不来自连接器，也不产生出站，判定仍由宿主按同一套规则重算。
+      </p>
+
+      <div class="grid">
+        <label>
+          落在哪个目标
+          <select v-model.number="observeTarget" :disabled="!assignment">
+            <option v-for="(row, index) in form.targets" :key="index" :value="index">
+              {{ row.customerId || "未填客户" }} · {{ row.environment || "未填环境" }}
+            </option>
+          </select>
+        </label>
+      </div>
+      <label>
+        核对依据
+        <textarea v-model="observation.note" rows="2" placeholder="核对依据（写给之后复查的人）" />
+      </label>
+      <button type="button" :disabled="busy || !assignment" @click="recordObservation">
+        登记补证
+      </button>
+      <p v-if="observed" class="receipt mono">{{ describeObservation(observed) }}</p>
+    </article>
+
+    <article class="card" :class="{ inactive: !assignment }">
+      <h2>3 · 答复草稿</h2>
       <p class="hint">
         草稿挂在刚导入的跟踪项上。保存草稿不产生任何出站：发送意图与 outbox 都不动。
       </p>
@@ -327,7 +417,7 @@ async function submitDraft() {
     </article>
 
     <article class="card" :class="{ inactive: !savedDraft }">
-      <h2>3 · 提交</h2>
+      <h2>4 · 提交</h2>
       <p class="hint">
         提交拿已保存的那一版去受理：回传文本修订与证据修订，带上界面持有的幂等键。
         受理只登记意图，送达状态由宿主对账，不在这里重发。

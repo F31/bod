@@ -538,9 +538,10 @@
     「共享制品：两个客户依据同一版来源」红；② 更正把跟踪项下所有目标都算作受影响 →
     「只影响甲」红（`affected_count = 2`）；③ CLI 读命令默认公司改成 `company-other` →
     e2e 在「CLI 读应成功」处红。
-  - 边界（未消灭）：① **HTTP 导入路径不写来源修订**——只有 git 导入会顺带写那一行；
-    所以「导入后紧跟一条连接器观察」会 422 `SOURCE_REVISION_NOT_FOUND`。夹具用公开写入
-    原语补这一行并写明理由，生产上这条缺口单列在下（未修）；② 更正改的是答复历史，
+  - 边界：① **HTTP 导入曾不写来源修订**（已修，报告 §五）——`import_delivery_source` 现在
+    在同一事务内按 `source.digest` 追加一行：修订 ID 就是摘要（观察端点靠它认依据）、
+    版本留空（导入不知道版本）。V01 原先直写那行的夹具已删除，改由导入自己写；
+    ② 更正改的是答复历史，
     不改覆盖判定，所以 V01 无法用「结论翻转」当证据，只能靠时间线与受影响目标；
     ③ CLI 的**读**命令仍直接打开库（`--db`），只有写命令经宿主，所以 ②条 e2e 证明的是
     「同一份事实 → 同一份结论」，不是「读也走了 HTTP」。
@@ -593,10 +594,9 @@
   - 已在位：`[G-1f]`（`xtask/src/exit_guard.rs`）把结论钉在三层上——结论词只有 `met`/`unmet`；
     判 `met` 要求依赖任务在 `tasks.md` 已勾选；证据 token 必须在仓库里解析得开；矩阵 §17 不许有
     `Supported` 行且计数块与表格相等；报告必须写出矩阵当前读数（两份文件同源）。
-  - 现状：出口 1 / 2 / 3 / 4 / 6 `met`，出口 5 `unmet`（真窗口冒烟已在 7.7 落地，但「提交」那一半被产品缺口挡住）。**5 met / 1 unmet**，
-    `[G-1f]` 自核读数与报告一致。勾的是「六条都写得出命令与读数」，不是「六条都 met」——
-    出口 5 的 `unmet` 有命令（`delivery_read_e2e` 那一半）也有欠项说明，所以这条能勾；
-    「全绿」要等真窗口，不在这条任务的射程里。
+  - 现状：六条出口**全部 `met`**（出口 5 在本轮补上「登记补证」入口后改判：真窗口里
+    「导入 → 补证 → 草稿 → 提交」拿到 `accepted`）。`[G-1f]` 自核读数与报告一致；
+    矩阵 §17 仍是 **0 Supported / 6 Unverified**——出口达标与能力被独立验证是两件事。
   - 反证（实跑，均 rc=1，复原后转绿）：① 结论改成 `ready` → 报「不在词表」；
     ② 出口 3 改成 `met`（7.1 未勾）→ 报「依赖任务 7.1 还没勾选」；
     ③ 矩阵某行改 `Supported` → 三条同时报（Supported 行 / 计数不符 / 报告读数不同源）；
@@ -611,19 +611,41 @@
     预置一条「跟踪项 + 目标」（导入 + 挂目标，不直写库）。
   - 驱动只做两件事：注入脚本（填输入框、点按钮、读 DOM）与判定超时。**结论在 Rust 侧**，页面不参与
     「算不算通过」；会话密钥也在 Rust 侧比对——交给页面去查等于为了查泄漏再泄漏一次。
-  - 读数（实跑）：`real_window_renders_three_screens_and_imports_an_assignment` **1 passed / 0 failed（5.18s，8 步）**——
-    连接就绪（附着外部宿主）、三入口、交办导入（宿主发回 `dt-25997d04…`）、待我决定列表加载完成、
-    交付物 **1 行**且点开有「目标详情」、内联脚本被 CSP 拦住、DOM（3415 字节）里没有会话密钥。
+  - 读数（实跑）：`real_window_renders_three_screens_and_imports_an_assignment` **1 passed / 0 failed（3.61s，8 步）**——
+    连接就绪（附着外部宿主）、三入口、交办导入（宿主发回 `dt-25997d04…`，并建出 `acme`/`prod` 目标行）、
+    待我决定列表加载完成、交付物 **1 行**且点开有「目标详情」、内联脚本被 CSP 拦住、DOM（3623 字节）里没有会话密钥。
   - 一处取证口径改过：宿主注入的脚本与页面**不在同一个 world**（注入侧 `eval` / `Function` 一律放行，
     注入侧写的全局变量页面也读不到）→ 判据改成「内联 `<script>` 能不能改到 DOM 属性」。第一版用 `eval`
     探针，得出的是「CSP 没生效」的错误结论，已更正。
-  - 缺口（未修，报告第七节）：`import_artifact` 收下 `targets` 却不写目标行 → 保存草稿必 422
-    `DELIVERY_TARGET_NOT_IN_TRACKING`。所以 `full_submit_chain_from_the_window` 用 `#[ignore]` 挂着并写明原因，
-    出口 5 维持 `unmet`——欠项从「没有断言」变成「产品缺口」。
+  - 一轮后补（本轮落地）：报告第七节第一道缺口已修——`ImportSourceCommand` 增 `targets` 并进载荷指纹，
+    `store::import_identity` 在确定落到哪条跟踪项后归一目标、逐行 `ensure_delivery_target`（验收条件写入），
+    复用已有跟踪项且新增目标时推进版本；`DeliveryImportResponse` 增 `created_targets`（契约 +7 行、
+    前端 DTO +1 行）；CLI `tracking import --target` 补齐，`mounted_host_idempotency_matches_cli` 才有意义。
+    读数：`store::tests::import` **18 passed**（6 条新）、`cargo test --workspace` **2285 passed / 0 failed / 4 ignored**、
+    `delivery_api::tests` **62 passed**、`delivery_read_e2e` **7 passed**、`openapi_contract` **11 passed**。
+    V01 / C03 两条旧断言（「导入不指定目标」）按新口径重写而非放宽。
+  - 第二轮补（本轮落地，第二道缺口已闭）：「交办」屏在导入与草稿之间加了第 2 张卡「登记补证」，
+    走 `POST /api/v1/delivery-observations`、`kind = manual-evidence`、`source_kind = manual`。
+    **不是**连接器部署观察：那条要来源修订行（报告 §五：导入带 `digest` 才有），补证不需要它。
+    前端 `buildObservation` / `describeObservation` + 3 条新单测；宿主驱动加 `assign_observe` 一步。
+    读数：`npm test` **78 passed**（75 → 78）、typecheck 0、build 0（110.61 kB）；
+    真窗口 `window_smoke` **2 passed / 0 failed（3.90s）**，**两条都不带 `#[ignore]`**（view 8 步 / full 10 步）。
+    full 档实测：`assign_import` → `assign_observe`（`obs-96695bcc…`，结论已按新证据重算）→
+    `assign_draft`（`draft-427fa4c0…`）→ `assign_submit` **`accepted`**（意图 `send-cad1a50d…`，送达 unknown）。
+  - full 用例的判据是 `outcome == "accepted"`，不是 `report.ok`：`rejected` 也会让报告 `ok=true`，
+    不钉 outcome 就会把「界面如实报错」记成「做成了」。
   - 反证（实跑，均 rc=101，复原后转绿）：① `csp` 改回 `null` → 「CSP 没有挡住页面里的内联脚本」；
-    ② 泄漏比对的针换成页面上必然存在的「bod 工作台」→「会话密钥出现在 DOM 里（DOM 长 3414 字节）」。
+    ② 泄漏比对的针换成页面上必然存在的「bod 工作台」→「会话密钥出现在 DOM 里（DOM 长 3414 字节）」；
+    ③ 跳过「登记补证」一步 → `完整提交链未通过："界面显示错误：DRAFT_NO_EVIDENCE"`——补证是链上必需的一环。
+    另一条反证**没成立**，如实记：目标通道换成未登记值仍 `accepted`（送达 `unknown`）——受理只登记
+    意图、不校验渠道存在，是既定语义。
+  - 出口 5 因此改判 `met`（`[G-1f]` 自核读数同步为 6 met / 0 unmet）。边界不随之扩大：目标的人群与开关
+    仍无写入入口，判定停在 `population-unknown`，P10 分发受理在切片 1 仍不可达；矩阵保持
+    **0 Supported / 6 Unverified**（出口达标 ≠ 能力被独立验证）。
   - 边界：只在 Windows + WebView2 + 交互式会话可跑；覆盖到「渲染与接线」为止，不含 CSS 布局、像素与
-    可访问性；`full` 档要 `--ignored` 才会跑。
+    可访问性。宿主二进制取 `BOD_BIN` 或 `CARGO_TARGET_DIR`，
+    都没有时回落到仓库根 `target/debug/bod.exe`——**那个文件可能是很久以前编的**，症状是「宿主 30 秒没写
+    描述文件」，看着像夹具坏了；跑之前先 `cargo build -p bod` 或显式给 `BOD_BIN`。
 
 ## 后续（不在本 Change 勾选）
 

@@ -1,6 +1,8 @@
 //! 导入的幂等语义（P8 3.3）：同键重放、异载荷冲突、失败不污染键、审计同事务。
 
 use super::*;
+use crate::delivery_api::TargetRef;
+use crate::delivery_link::LinkError;
 
 /// §11 的并发导入用例：两人各用一个键导入同一个 PR，
 /// 只产生**一个跟踪项与一条来源关系**；后到者拿到已有关系。
@@ -356,5 +358,288 @@ fn import_rolls_back_when_the_audit_row_is_refused() {
         count_rows(&store, "audit_events"),
         0,
         "审计本身也不得留半条"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 导入建目标（契约里 `targets` 是必填，就不该只是「收下」）
+// ---------------------------------------------------------------------------
+
+fn target(customer: &str, environment: &str, unit: Option<&str>) -> TargetRef {
+    TargetRef {
+        customer_id: customer.to_string(),
+        environment: environment.to_string(),
+        deployment_unit: unit.map(str::to_string),
+    }
+}
+
+/// 一次导入声明两个目标 → 恰好两行，不是「第一项生效」也不是「合成一行」。
+#[test]
+fn import_creates_one_target_row_per_declared_target() {
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
+    let mut command = import_command("k-1", "dt-1", "src-1");
+    command.targets = vec![
+        target("acme", "prod", None),
+        target("beta", "prod", Some("api")),
+    ];
+
+    let outcome = with_uow(&mut store, |uow| {
+        uow.import_delivery_source(&command, 1_000)
+    })
+    .expect("导入应成功");
+
+    assert!(outcome.created_tracking && outcome.created_source);
+    assert_eq!(
+        outcome.created_targets.len(),
+        2,
+        "回执要回答这次建了哪些目标：{outcome:?}"
+    );
+    let rows = target_rows(&store, "dt-1");
+    assert_eq!(
+        rows.iter()
+            .map(|(customer, environment, unit, _)| (
+                customer.as_str(),
+                environment.as_str(),
+                unit.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![("acme", "prod", ""), ("beta", "prod", "api")],
+        "两行、身份三段各按请求原样落库"
+    );
+}
+
+/// 导入的验收条件落到**它建出的**目标上：否则判定停在「验收条件未提供」，
+/// 目标存在却永远判不出结论——那只是把 422 换成了另一种走不通。
+#[test]
+fn import_acceptance_lands_on_the_targets_it_creates() {
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
+    let mut command = import_command("k-1", "dt-1", "src-1");
+    command.requirement = "登录 500 消失，且回归用例全绿".to_string();
+    command.targets = vec![target("acme", "prod", None)];
+
+    with_uow(&mut store, |uow| {
+        uow.import_delivery_source(&command, 1_000)
+    })
+    .expect("导入应成功");
+
+    let rows = target_rows(&store, "dt-1");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].3, "登录 500 消失，且回归用例全绿");
+}
+
+/// 同键重放不重建目标：目标行数、`created_targets` 都保持首次执行的事实。
+#[test]
+fn replaying_the_import_key_does_not_rebuild_targets() {
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
+    let mut command = import_command("k-1", "dt-1", "src-1");
+    command.targets = vec![target("acme", "prod", None), target("beta", "prod", None)];
+    let first = with_uow(&mut store, |uow| {
+        uow.import_delivery_source(&command, 1_000)
+    })
+    .expect("首次导入应成功");
+    assert_eq!(first.created_targets.len(), 2);
+    let version_after_first = tracking_version(&store, "dt-1");
+
+    let again = with_uow(&mut store, |uow| {
+        uow.import_delivery_source(&command, 1_500)
+    })
+    .expect("重放应成功");
+
+    assert!(again.replayed);
+    assert_eq!(
+        again.created_targets, first.created_targets,
+        "重放返回首次执行建了什么，不是「这次建了什么」"
+    );
+    assert_eq!(count_rows(&store, "delivery_targets"), 2, "重放不得再建行");
+    assert_eq!(
+        tracking_version(&store, "dt-1"),
+        version_after_first,
+        "重放没有写入，版本不动"
+    );
+}
+
+/// 复用已有跟踪项又新挂目标：目标落库，且版本前进——否则按旧版本读的客户端看不见它。
+#[test]
+fn import_into_existing_tracking_adds_targets_and_bumps_version() {
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
+    with_uow(&mut store, |uow| {
+        uow.insert_delivery_tracking(&delivery_tracking("company-default", "dt-1"))
+    })
+    .expect("跟踪项应可写入");
+    assert_eq!(tracking_version(&store, "dt-1"), 1);
+
+    let mut first = import_command("k-1", "dt-1", "src-1");
+    first.targets = vec![target("acme", "prod", None)];
+    let one = with_uow(&mut store, |uow| uow.import_delivery_source(&first, 1_000))
+        .expect("首次导入应成功");
+    assert!(!one.created_tracking, "跟踪项本来就在");
+    assert_eq!(one.created_targets.len(), 1);
+    assert_eq!(
+        tracking_version(&store, "dt-1"),
+        2,
+        "给已有跟踪项挂上目标是一次真实写入，版本必须前进"
+    );
+
+    // 换键再导同一来源：身份命中，复用 dt-1，只多挂一个目标。
+    let mut second = import_command("k-2", "dt-1", "src-1");
+    second.targets = vec![target("acme", "prod", None), target("beta", "prod", None)];
+    let two = with_uow(&mut store, |uow| uow.import_delivery_source(&second, 1_100))
+        .expect("第二次导入应成功");
+    assert_eq!(two.tracking_id.as_deref(), Some("dt-1"));
+    assert_eq!(two.created_targets.len(), 1, "只新建了 beta 那一行");
+    assert_eq!(count_rows(&store, "delivery_targets"), 2);
+    assert_eq!(tracking_version(&store, "dt-1"), 3);
+}
+
+/// 已有目标的验收条件不被后一次导入改写：那是事实，不是一次导入的措辞。
+#[test]
+fn import_does_not_overwrite_an_existing_targets_acceptance() {
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
+    let mut first = import_command("k-1", "dt-1", "src-1");
+    first.requirement = "第一版验收".to_string();
+    first.targets = vec![target("acme", "prod", None)];
+    with_uow(&mut store, |uow| uow.import_delivery_source(&first, 1_000)).expect("首次导入应成功");
+
+    let mut second = import_command("k-2", "dt-1", "src-1");
+    second.requirement = "第二版验收".to_string();
+    second.targets = vec![target("acme", "prod", None)];
+    let outcome = with_uow(&mut store, |uow| uow.import_delivery_source(&second, 1_100))
+        .expect("第二次导入应成功");
+
+    assert!(outcome.created_targets.is_empty(), "目标已在，本次没建");
+    assert_eq!(
+        target_rows(&store, "dt-1")[0].3,
+        "第一版验收",
+        "后一次导入不得覆盖已定下的验收条件"
+    );
+    assert_eq!(
+        tracking_version(&store, "dt-1"),
+        1,
+        "两次都没有新增目标，版本不推进——推进了会让客户端白重读一次"
+    );
+}
+
+/// 目标身份不成立就整条拒绝：不留跟踪项，也不留半行目标。
+#[test]
+fn import_with_blank_customer_is_refused_and_writes_nothing() {
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
+    let mut command = import_command("k-1", "dt-1", "src-1");
+    command.targets = vec![target("  ", "prod", None)];
+
+    let err = with_uow(&mut store, |uow| {
+        uow.import_delivery_source(&command, 1_000)
+    })
+    .expect_err("空白客户必须拒绝");
+    assert!(
+        matches!(
+            err,
+            StoreError::Link(LinkError::EmptyTargetField {
+                field: "customer_id",
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        count_rows(&store, "delivery_tracking"),
+        0,
+        "跟踪项必须一并回滚：目标建不出来，这条导入不算成立"
+    );
+    assert_eq!(count_rows(&store, "delivery_targets"), 0);
+}
+
+/// 目标行（客户, 环境, 部署单元, 验收条件），按客户排序——写库顺序不承载语义。
+fn target_rows(store: &SqliteStore, tracking_id: &str) -> Vec<(String, String, String, String)> {
+    let conn = store.read_connection();
+    let mut statement = conn
+        .prepare(
+            "SELECT customer_id, environment, deployment_unit, acceptance
+             FROM delivery_targets
+             WHERE company_id = 'company-default' AND tracking_id = ?1
+             ORDER BY customer_id",
+        )
+        .expect("应能准备查询");
+    statement
+        .query_map(params![tracking_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("应能查询")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("应能读取")
+}
+
+fn tracking_version(store: &SqliteStore, tracking_id: &str) -> i64 {
+    store
+        .read_connection()
+        .query_row(
+            "SELECT resource_version FROM delivery_tracking
+             WHERE company_id = 'company-default' AND tracking_id = ?1",
+            params![tracking_id],
+            |row| row.get(0),
+        )
+        .expect("应能读版本")
+}
+
+/// 导入声明了内容摘要，就顺带登记一条来源修订（§五 的缺口）。
+///
+/// 四件事一起钉：
+/// - 不给摘要就不写——没有内容就没有「哪一版」，凭空造一条等于替调用方伪造依据；
+/// - 给了摘要，修订 ID 就是摘要本身（观察端点拿 `source.digest` 当 ID 去查，不对齐就查不到）；
+/// - 版本留空（导入只知道内容、不知道版本，拿摘要冒充会让 `digest_conflict` 永远判不出来）；
+/// - 同一摘要重复导入仍是那一行（追加本身幂等，不是「每次导入多一条」）。
+#[test]
+fn import_registers_the_source_revision_it_was_given() {
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
+
+    with_uow(&mut store, |uow| {
+        uow.import_delivery_source(&import_command("k-plain", "dt-1", "src-1"), 1_000)
+    })
+    .expect("不带摘要的导入应成功");
+    assert_eq!(
+        count_rows(&store, "delivery_source_revisions"),
+        0,
+        "没给摘要就没有修订可写"
+    );
+
+    // 换一个对象：五元组不同才会落成另一条来源，修订也才有独立的归属。
+    let mut command = import_command("k-digest", "dt-2", "src-2");
+    command.provider_object_id = Some("PR_kw999".to_string());
+    command.locator = "acme/web#999".to_string();
+    command.source_revision = Some(crate::delivery_source::ImportedSourceRevision {
+        digest: "sha256:aaa".to_string(),
+        observed_at: Some("2026-12-01T09:00:00Z".to_string()),
+    });
+    with_uow(&mut store, |uow| {
+        uow.import_delivery_source(&command, 2_000)
+    })
+    .expect("带摘要的导入应成功");
+
+    let revisions = store
+        .list_source_revisions("company-default", "src-2")
+        .expect("时间线应可读");
+    assert_eq!(revisions.len(), 1, "一次导入只登记一条修订");
+    assert_eq!(revisions[0].source_revision_id, "sha256:aaa");
+    assert_eq!(revisions[0].digest, "sha256:aaa");
+    assert!(
+        revisions[0].version.is_empty(),
+        "导入不知道版本，不能拿摘要冒充版本"
+    );
+    assert_eq!(revisions[0].observed_at, "2026-12-01T09:00:00Z");
+    assert_eq!(revisions[0].actor_id, "alice", "登记人可追溯");
+
+    // 同一个对象、同一摘要、换一个键再导入：仍是那一行。
+    let mut again = import_command("k-digest-2", "dt-3", "src-3");
+    again.provider_object_id = Some("PR_kw999".to_string());
+    again.locator = "acme/web#999".to_string();
+    again.source_revision = Some(crate::delivery_source::ImportedSourceRevision {
+        digest: "sha256:aaa".to_string(),
+        observed_at: None,
+    });
+    with_uow(&mut store, |uow| uow.import_delivery_source(&again, 3_000))
+        .expect("同一对象再导入应成功");
+    assert_eq!(
+        count_rows(&store, "delivery_source_revisions"),
+        1,
+        "同一 (版本, 摘要) 只能有一条修订"
     );
 }

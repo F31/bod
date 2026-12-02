@@ -821,6 +821,13 @@
           "created_source": {
             "type": "boolean"
           },
+          "created_targets": {
+            "description": "本次新建的目标 ID。重放时返回首次执行建的那些。\n\n与上面的 `targets`（当前视图）分开：视图里可能还有早先就建好的行，\n而这里回答的是「这条命令当时建了什么」——调用方重试时靠它判断有没有重复建。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "created_tracking": {
             "description": "本次是否新建了跟踪项（重放也算 `true`：当时确实建了）。\n\n与 `created` 分开：`created` 是「本次这条请求产生了新东西」，这个是\n「跟踪项是不是这次导入的产物」。两者在重放时给出相反答案，而操作者两种都要知道。",
             "type": "boolean"

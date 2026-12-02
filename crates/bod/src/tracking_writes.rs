@@ -127,7 +127,9 @@ fn host_line(client: &HostClient) -> String {
 /// 与读命令相反，它会**写**；但在切片 1 之后写的是宿主，本命令只递请求。
 /// 因此 `--db` 被明确拒绝，缺库也不会被「建一个」掩盖：库是宿主那侧的事实。
 pub fn import(flags: &[String]) -> Result<String, String> {
-    use bod_app::delivery_api::{DeliveryImportRequest, DeliveryImportResponse, SourceRef};
+    use bod_app::delivery_api::{
+        DeliveryImportRequest, DeliveryImportResponse, SourceRef, TargetRef,
+    };
 
     let mut descriptor: Option<PathBuf> = None;
     let mut key: Option<String> = None;
@@ -136,6 +138,8 @@ pub fn import(flags: &[String]) -> Result<String, String> {
     let mut connection_id = String::new();
     let mut object_type = String::new();
     let mut provider_object_id: Option<String> = None;
+    let mut digest: Option<String> = None;
+    let mut targets: Vec<TargetRef> = Vec::new();
     let mut title: Option<String> = None;
     let mut requirement = String::new();
     let mut owner: Option<String> = None;
@@ -171,6 +175,14 @@ pub fn import(flags: &[String]) -> Result<String, String> {
             }
             "--provider-object-id" => {
                 provider_object_id = Some(arg(flags, index, "--provider-object-id")?);
+                index += 2;
+            }
+            "--digest" => {
+                digest = Some(arg(flags, index, "--digest")?);
+                index += 2;
+            }
+            "--target" => {
+                targets.push(crate::parse_target(&arg(flags, index, "--target")?)?);
                 index += 2;
             }
             "--title" => {
@@ -223,14 +235,15 @@ pub fn import(flags: &[String]) -> Result<String, String> {
             // 只有定位时这里为空：宿主会把它登记成「候选」，等负责人确认成身份。
             object_id: provider_object_id.clone(),
             url: None,
-            digest: None,
-            // 命令行没有「来源观察时间」这个概念，这里留空。宿主侧的导入命令不读它：
-            // 它只用来源身份与定位。填「现在」会凭空造一个业务时间。
+            digest,
+            // 命令行没有「来源观察时刻」这个概念，这里留空：给了摘要时，修订的观察时刻
+            // 由导入那一刻代填（`import_delivery_source`）。填一个凭空的业务时间才是造假。
             observed_at: String::new(),
         },
-        // 目标在导入时还不知道（客户往往是之后才定的），这里给空数组；
-        // 导入本身的产出是「跟踪项 + 来源」，把目标挂上去是 `link` 的事。
-        targets: Vec::new(),
+        // 导入是「这个来源交付给谁」的一次登记：命令行给了 `--target` 就一并建出目标。
+        // 不给也不报错——候选路径不需要目标，而「先导入、之后再 link」仍是合法序列；
+        // 但给了就必须落地，否则下一步（草稿）会回 DELIVERY_TARGET_NOT_IN_TRACKING。
+        targets,
         acceptance: requirement,
         idempotency_key: key,
         locator: Some(locator.clone()),
@@ -313,6 +326,16 @@ pub fn import(flags: &[String]) -> Result<String, String> {
                     "已有，未新建"
                 }
             );
+            // 目标是要人盯的一条：建了几行决定下一步（草稿）能不能装配。
+            // 只在真的建了时说，避免「0 个」被当成「没给 --target」的另一种说法。
+            if !outcome.created_targets.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "目标 {} 个（新建）：{}",
+                    outcome.created_targets.len(),
+                    outcome.created_targets.join(", ")
+                );
+            }
         }
         (true, Some(candidate_id)) => {
             // 只有定位时进候选：它不是身份，也就撑不起结论。这一支必须说清楚，

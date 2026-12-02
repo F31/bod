@@ -207,6 +207,8 @@ fn import_command(key: &str, tracking_id: &str, source_id: &str) -> ImportSource
         title: "客户 A 登录失败".to_string(),
         requirement: "登录偶发 500".to_string(),
         owner_id: "alice".to_string(),
+        targets: Vec::new(),
+        source_revision: None,
         new_tracking_id: tracking_id.to_string(),
         new_source_id: source_id.to_string(),
         new_candidate_id: format!("{source_id}-cand"),

@@ -226,6 +226,66 @@ pub fn link_id(company_id: &str, kind: &str, tracking_id: &str, reference: &str)
     format!("dl-{digest}")
 }
 
+/// 把目标引用归一：校验身份三段、补上派生 ID、按 ID 去重。
+///
+/// `tracking_id` 是**这次目标要挂到的那一条**，由调用方给出而不是从目标身上推：
+/// 目标 ID 的三段身份里有一段就是它。两个调用方给的东西不一样——`links` 给命令里
+/// 指名的那条，导入给的是「这一次实际落到的那条」（可能是复用的已有项，
+/// 而不是命令里新生成的那个 ID）。共用这一份归一，才不会出现「同一个目标在两条路径上
+/// 算出两个 ID」。
+pub fn normalize_targets(
+    company_id: &str,
+    tracking_id: &str,
+    targets: &[TargetRef],
+) -> Result<Vec<NormalizedTarget>, LinkError> {
+    let mut seen = Vec::with_capacity(targets.len());
+    for target in targets {
+        if target.customer_id.trim().is_empty() {
+            return Err(LinkError::EmptyTargetField {
+                field: "customer_id",
+                tracking_id: tracking_id.to_string(),
+            });
+        }
+        if target.environment.trim().is_empty() {
+            return Err(LinkError::EmptyTargetField {
+                field: "environment",
+                tracking_id: tracking_id.to_string(),
+            });
+        }
+        let deployment_unit = match target.deployment_unit.as_deref() {
+            // 缺省与空串都是「整个环境」：存储层只有一种写法，别在入口留两种。
+            None | Some("") => String::new(),
+            // 全空白既不是「整个环境」也不是某个单元：拒绝，不猜。
+            Some(unit) if unit.trim().is_empty() => {
+                return Err(LinkError::EmptyTargetField {
+                    field: "deployment_unit",
+                    tracking_id: tracking_id.to_string(),
+                });
+            }
+            Some(unit) => unit.to_string(),
+        };
+        let normalized = NormalizedTarget {
+            target_id: target_id_of(
+                company_id,
+                tracking_id,
+                &target.customer_id,
+                &target.environment,
+                &deployment_unit,
+            ),
+            customer_id: target.customer_id.clone(),
+            environment: target.environment.clone(),
+            deployment_unit,
+        };
+        if !seen
+            .iter()
+            .any(|existing: &NormalizedTarget| existing.target_id == normalized.target_id)
+        {
+            seen.push(normalized);
+        }
+    }
+    Ok(seen)
+}
+
 /// 长度前缀拼接后求 sha256。实现上移到 `canonical_json`：导入路径也要用同一条规则，
 /// 两份实现漂移的表现是「重试落不到同一行」。
 fn digest_of_parts(parts: &[&str]) -> String {
@@ -284,52 +344,7 @@ impl AppendLinkCommand {
     ///
     /// **保持调用顺序**：写库顺序影响 `created_at_ms`，也让人读日志时看到的顺序与请求一致。
     pub fn normalized_targets(&self) -> Result<Vec<NormalizedTarget>, LinkError> {
-        let mut seen = Vec::with_capacity(self.targets.len());
-        for target in &self.targets {
-            if target.customer_id.trim().is_empty() {
-                return Err(LinkError::EmptyTargetField {
-                    field: "customer_id",
-                    tracking_id: self.tracking_id.clone(),
-                });
-            }
-            if target.environment.trim().is_empty() {
-                return Err(LinkError::EmptyTargetField {
-                    field: "environment",
-                    tracking_id: self.tracking_id.clone(),
-                });
-            }
-            let deployment_unit = match target.deployment_unit.as_deref() {
-                // 缺省与空串都是「整个环境」：存储层只有一种写法，别在入口留两种。
-                None | Some("") => String::new(),
-                // 全空白既不是「整个环境」也不是某个单元：拒绝，不猜。
-                Some(unit) if unit.trim().is_empty() => {
-                    return Err(LinkError::EmptyTargetField {
-                        field: "deployment_unit",
-                        tracking_id: self.tracking_id.clone(),
-                    });
-                }
-                Some(unit) => unit.to_string(),
-            };
-            let normalized = NormalizedTarget {
-                target_id: target_id_of(
-                    &self.company_id,
-                    &self.tracking_id,
-                    &target.customer_id,
-                    &target.environment,
-                    &deployment_unit,
-                ),
-                customer_id: target.customer_id.clone(),
-                environment: target.environment.clone(),
-                deployment_unit,
-            };
-            if !seen
-                .iter()
-                .any(|existing: &NormalizedTarget| existing.target_id == normalized.target_id)
-            {
-                seen.push(normalized);
-            }
-        }
-        Ok(seen)
+        normalize_targets(&self.company_id, &self.tracking_id, &self.targets)
     }
 
     /// 这条命令建立的关系的 ID。

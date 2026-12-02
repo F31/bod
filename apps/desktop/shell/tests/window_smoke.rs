@@ -96,15 +96,22 @@ fn real_window_renders_three_screens_and_imports_an_assignment() {
     assert_eq!(leak["detail"]["key_present"], json!(false), "{leak}");
 }
 
-/// 切片 1 的完整提交链：导入 → 草稿 → 提交意图。
+/// 切片 1 的完整提交链：导入 → 补证 → 草稿 → 提交意图。
 ///
-/// **当前必红**，原因不是断言写错，而是产品代码少了一件事：`import_artifact` 收下
-/// 了请求里的 `targets` 却从不写目标行（`crates/bod-app/src/delivery_api.rs:1408`），
-/// 所以交办表单里填的「客户目标」在库里不存在，紧接着的保存草稿回
-/// `DELIVERY_TARGET_NOT_IN_TRACKING`。修法有两档（导入即建目标 / 工作台补「挂目标」入口），
-/// 都要改产品口径，等定夺后启用这条。
+/// 两道缺口先后被撞出来、先后被修：
+/// ① `import_artifact` 收下 `targets` 却不建目标行（保存草稿必回 `DELIVERY_TARGET_NOT_IN_TRACKING`）；
+/// ② 装配草稿要求目标有证据修订，而界面上没有登记观察的入口（实跑回 `DRAFT_NO_EVIDENCE`）。
+/// 现在第 2 张卡片是「登记补证」，走的是**人工补证**（`manual-evidence`）——
+/// 不是连接器部署观察：后者的来源修订行 HTTP 导入不写（报告 §五），补证走它必然 422，
+/// 那是另一条独立缺口，不在本链的判定范围内。
+///
+/// `assign_submit` 的读数是 `accepted` / `rejected` 两种。**只有 `accepted` 才算走通**：
+/// 界面如实报错也是一种「没说谎」，但那不是「做成了」——所以这里单独钉住 outcome，
+/// 不靠 `report.ok` 混过去。
+///
+/// 它只证明「界面 + 服务端把这条链走完」，不证明覆盖结论成立：
+/// 目标的人群与开关仍没有写入入口，判定会停在 `population-unknown`（见报告第六节）。
 #[test]
-#[ignore = "切片 1 缺口：导入不写目标行，草稿必 422（DELIVERY_TARGET_NOT_IN_TRACKING），待定夺"]
 fn full_submit_chain_from_the_window() {
     let fixture = Fixture::start("full");
     fixture.seed_deliverable();
@@ -114,6 +121,66 @@ fn full_submit_chain_from_the_window() {
         json!(true),
         "完整提交链未通过：{}",
         report["failure"]
+    );
+
+    let steps = report["steps"].as_array().expect("报告里必须有步骤");
+    let find = |name: &str| {
+        steps
+            .iter()
+            .find(|step| step["name"] == json!(name))
+            .unwrap_or_else(|| panic!("报告里缺步骤 {name}：{steps:?}"))
+    };
+
+    // 每一步都得在，并且按顺序走的是「补证 → 草稿」而不是「直接草稿」。
+    let names: Vec<&str> = steps
+        .iter()
+        .filter_map(|step| step["name"].as_str())
+        .collect();
+    for expected in [
+        "assign_import",
+        "assign_observe",
+        "assign_draft",
+        "assign_submit",
+    ] {
+        assert!(names.contains(&expected), "缺步骤 {expected}：{names:?}");
+    }
+
+    // 补证回执必须来自宿主：ID 是宿主发的，不是页面编的。
+    let observe = find("assign_observe");
+    assert_eq!(observe["ok"], json!(true), "{observe}");
+    assert!(
+        observe["detail"]["notice"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("补证 obs-"),
+        "补证没有落在任何一条观察上：{observe}"
+    );
+
+    // 草稿必须真的存下来（这一步不动出站）。
+    let draft = find("assign_draft");
+    assert_eq!(draft["ok"], json!(true), "{draft}");
+    assert!(
+        draft["detail"]["receipts"]
+            .as_array()
+            .is_some_and(|rows| rows
+                .iter()
+                .any(|row| row.as_str().unwrap_or_default().starts_with("草稿 draft-"))),
+        "草稿没有保存：{draft}"
+    );
+
+    // 提交必须被受理。`rejected` 也是一种「界面没说谎」，但不是「做成了」。
+    let submit = find("assign_submit");
+    assert_eq!(
+        submit["detail"]["outcome"],
+        json!("accepted"),
+        "提交没有被受理（界面如实报错，但这条路没走通）：{submit}"
+    );
+    assert!(
+        submit["detail"]["notice"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("已受理 · 意图 send-"),
+        "受理回执里没有发送意图：{submit}"
     );
 }
 
@@ -388,6 +455,10 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 /// 宿主二进制：`BOD_BIN` 优先，其次当前 target 目录，最后回落到主工作区的构建产物。
+/// 宿主二进制。**两条候选路径都可能指向陈旧的二进制**：仓库根 `target/debug/bod.exe`
+/// 可能是很久以前在主工作区编的（实测有一次是两天前的），它连当时的 schema 都不认，
+/// 症状是「宿主 30 秒内没写出描述文件」——看着像夹具坏了，其实是在跑旧代码。
+/// 跑之前先 `cargo build -p bod`，或显式给 `BOD_BIN` 指到刚编出来的那一个。
 fn bod_bin() -> PathBuf {
     if let Some(path) = std::env::var_os("BOD_BIN") {
         return PathBuf::from(path);

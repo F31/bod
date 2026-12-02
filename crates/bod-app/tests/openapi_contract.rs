@@ -398,6 +398,7 @@ fn product_schemas_match_what_the_types_serialize() {
             tracking_id: "trk-1".to_string(),
             created: true,
             targets: vec![coverage.clone()],
+            created_targets: vec!["dtg-1".to_string()],
             gaps: vec!["no-artifact-mapping".to_string()],
             source_id: Some("src-1".to_string()),
             candidate_id: None,

@@ -73,6 +73,8 @@ fn import_command() -> ImportSourceCommand {
         title: "客户 A 登录失败".to_string(),
         requirement: String::new(),
         owner_id: CLI_USER.to_string(),
+        targets: Vec::new(),
+        source_revision: None,
         new_tracking_id: String::new(),
         new_source_id: String::new(),
         new_candidate_id: String::new(),

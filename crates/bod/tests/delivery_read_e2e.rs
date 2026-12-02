@@ -558,6 +558,8 @@ fn mounted_host_idempotency_matches_cli() {
             OBJECT,
             "--locator",
             "acme/web#318",
+            "--target",
+            "acme:prod",
             "--requirement",
             "登录偶发 500",
             "--json",

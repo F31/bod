@@ -9,6 +9,8 @@
  */
 
 import type {
+  DeliveryObservationRequest,
+  DeliveryObservationResponse,
   DraftCreateRequest,
   DraftResponse,
   DraftSendRequest,
@@ -92,6 +94,12 @@ export interface DraftForm {
   text: string;
   gaps: string;
   recipients: string;
+}
+
+/** 补证表单。只收「哪条跟踪项」与「核对依据」——目标由调用方从已填的行里选。 */
+export interface ObservationForm {
+  trackingId: string;
+  note: string;
 }
 
 /** 装配结果：要么给出可以直接发的请求体，要么给一句人能照着改的原因。 */
@@ -237,6 +245,66 @@ function buildSource(form: AssignmentForm, observedAt: string): Built<SourceRef>
 }
 
 /**
+ * 人工补证的请求体。
+ *
+ * 为什么是 `manual-evidence` 而不是 `deployment`：连接器观察缺省拿 `source.digest`
+ * 当来源修订去查 `delivery_source_revisions`，而 HTTP 导入目前不写那一行（报告 §五），
+ * 于是「导入完紧跟一条连接器观察」必回 `SOURCE_REVISION_NOT_FOUND`。
+ * 人工补证不挂来源修订——它的依据写在 `note` 里，这是唯一不需要额外前置事实的入口。
+ *
+ * 也因此 `note` 必须非空：没有依据的「我核对过了」不是证据，宿主会拒，
+ * 这里先拒能把话说清楚。
+ */
+export function buildObservation(
+  form: ObservationForm,
+  target: TargetRef,
+  observedAt: string,
+  idempotencyKey: string,
+): Built<DeliveryObservationRequest> {
+  const trackingId = form.trackingId.trim();
+  if (!trackingId) {
+    return { ok: false, error: "补证需要先导入一条成果：没有跟踪项就没有可补证的对象" };
+  }
+  const note = form.note.trim();
+  if (!note) {
+    return {
+      ok: false,
+      error: "补证需要写清核对依据：没有依据的「我确认过」不能当证据（宿主也会拒）",
+    };
+  }
+  const key = idempotencyKey.trim();
+  if (!key) {
+    return { ok: false, error: "缺少幂等键：没有它重试会变成第二条观察" };
+  }
+  if (!observedAt.trim()) {
+    return { ok: false, error: "缺少观察时刻" };
+  }
+  return {
+    ok: true,
+    value: {
+      tracking_id: trackingId,
+      // 直指跟踪项时项目归属由宿主按跟踪项取，界面上没有第二个真值可写。
+      targets: [target],
+      // 空连接标识是如实的：人工补证不来自任何一个连接器实例。
+      source: {
+        connection_id: "",
+        // 来源对象类型写 `manual`：这条观察由人录入，不是抓来的上游对象。
+        object_type: "manual",
+        observed_at: observedAt,
+      },
+      // 界面没有「来源内序号」这个概念：乱序重排是连接器路径的事。
+      source_sequence: 1,
+      kind: "manual-evidence",
+      source_kind: "manual",
+      // 不主张「同一版本」：留空是如实表达，不是猜一个。
+      revision: "",
+      note,
+      idempotency_key: key,
+    },
+  };
+}
+
+/**
  * 草稿请求体。保存**不产生出站**，所以这里没有幂等键要求：
  * 宿主按内容指纹兜底，同内容重复保存落回同一份草稿。
  */
@@ -297,6 +365,14 @@ export function describeAssignment(response: WorkbenchAssignmentResponse): strin
     ? ` · 提交 ${response.git.object_id} · 摘要 ${response.git.content_sha256}`
     : "";
   return `${head} · 宿主引用 ${response.tracking_id} · 修订 ${response.version}${git}`;
+}
+
+/** 补证回执：写清「记到了哪个目标上」与「会不会改判定」，不替人宣布结论。 */
+export function describeObservation(response: DeliveryObservationResponse): string {
+  const replay = response.replayed ? " · 同键重放" : "";
+  return `补证 ${response.observation_id} · 目标 ${response.target_id} · 跟踪项修订 ${response.version} · 结论${
+    response.applied ? "已按新证据重算" : "未变（证据不足以改判）"
+  }${replay}`;
 }
 
 /** 草稿回执：明确写「未提交」，避免把「已保存」读成「已发出」。 */

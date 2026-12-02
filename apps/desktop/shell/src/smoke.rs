@@ -192,7 +192,38 @@ fn sequence(app: &AppHandle<Wry>, deadline: Instant, steps: &mut Vec<Value>) -> 
     });
 
     if full {
-        // ② 草稿：保存挂在刚导入的跟踪项上（这一步不动出站）。
+        // ② 补证：草稿要引用一个证据修订，而目标上还没有任何观察时保存必回
+        //    `DRAFT_NO_EVIDENCE`。这一步走的是「人工补证」（`manual-evidence`），
+        //    不是连接器部署观察——后者要来源修订，而 HTTP 导入不写那一行（报告 §五）。
+        run!("assign_observe", {
+            call(
+                app,
+                &script(
+                    r#"
+  set('核对依据（写给之后复查的人）', '现场核对：prod 已返回 200');
+  click('登记补证');
+  return { clicked: true };
+"#,
+                ),
+                Duration::from_secs(10),
+            )?;
+            let snapshot = poll(
+                app,
+                SNAPSHOT,
+                step_deadline(deadline, Duration::from_secs(30)),
+                |v| {
+                    let recorded = v["receipts"].as_array().is_some_and(|rows| {
+                        rows.iter()
+                            .any(|row| row.as_str().unwrap_or_default().starts_with("补证 "))
+                    });
+                    recorded || v["error"].is_string()
+                },
+            )
+            .and_then(guard_error)?;
+            Ok(json!({"receipts": snapshot["receipts"], "notice": snapshot["notice"]}))
+        });
+
+        // ③ 草稿：保存挂在刚导入的跟踪项上（这一步不动出站）。
         run!("assign_draft", {
             call(
                 app,
@@ -221,7 +252,7 @@ fn sequence(app: &AppHandle<Wry>, deadline: Instant, steps: &mut Vec<Value>) -> 
             Ok(json!({"receipts": snapshot["receipts"]}))
         });
 
-        // ③ 提交：登记过渠道就受理，没登记就**如实**报错。两者都算「界面没说谎」，
+        // ④ 提交：登记过渠道就受理，没登记就**如实**报错。两者都算「界面没说谎」，
         //    但读数不同，所以结论里必须区分开，不能都记一笔「通过」。
         run!("assign_submit", {
             call(
@@ -275,7 +306,7 @@ fn sequence(app: &AppHandle<Wry>, deadline: Instant, steps: &mut Vec<Value>) -> 
         });
     }
 
-    // ④ 待我决定：列表要么有行、要么是空状态文案，不能一直停在「读取中」。
+    // ⑤ 待我决定：列表要么有行、要么是空状态文案，不能一直停在「读取中」。
     run!("decisions_view", {
         click_tab(app, "待我决定")?;
         let snapshot = poll(
@@ -296,7 +327,7 @@ fn sequence(app: &AppHandle<Wry>, deadline: Instant, steps: &mut Vec<Value>) -> 
         }))
     });
 
-    // ⑤ 交付物：列表要有刚导入的那一行，点开要有详情——这条才是 `load()` 与
+    // ⑥ 交付物：列表要有刚导入的那一行，点开要有详情——这条才是 `load()` 与
     //    `detail` 两条接线都通了的证据。
     run!("deliverables_view", {
         click_tab(app, "交付物")?;

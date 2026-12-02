@@ -125,6 +125,9 @@ impl GitCommitImportRequest {
             } else {
                 self.owner_id.clone()
             },
+            // git 导入只登记来源与跟踪项：目标由调用方另行关联（P8 3.4 的 `links`）。
+            targets: Vec::new(),
+            source_revision: None,
             new_tracking_id: String::new(),
             new_source_id: String::new(),
             new_candidate_id: String::new(),

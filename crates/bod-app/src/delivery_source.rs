@@ -22,6 +22,8 @@
 const MAX_OBJECT_TYPE: usize = 64;
 const MAX_PROVIDER_ID: usize = 256;
 
+use crate::delivery_api::TargetRef;
+
 // ---------------------------------------------------------------------------
 // 错误
 // ---------------------------------------------------------------------------
@@ -505,6 +507,24 @@ pub fn digest_history(revisions: &[SourceRevisionRow]) -> Vec<(String, String)> 
 /// 调用方才能分清自己是「换了命令」还是「换了载荷」。
 pub const COMMAND_IMPORT_SOURCE: &str = "import-delivery-source";
 
+/// 导入时顺带登记的那一条来源修订（`delivery_source_revisions` 的一行）。
+///
+/// 为什么由导入来写：导入是「我看到了这个来源」的一次声明，内容摘要就是这次看到的
+/// 东西。连接器随后报一条部署观察，说的是「依据哪一版来源」——不先留下这一行，
+/// 那条观察就永远查不到依据（`SOURCE_REVISION_NOT_FOUND`）。git 导入早就这么做
+/// （`store/git_source.rs`：导入同一事务里追加修订），HTTP 导入此前漏了这一步。
+///
+/// 摘要与观察时刻绑在一起给：只有摘要没有时刻，修订的时间线就无从排序；
+/// 只有时刻没有摘要，那是一条空修订（`revision_fingerprint` 会拒）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedSourceRevision {
+    /// 内容摘要。**同时用作修订 ID**——观察端点拿 `source.digest` 当修订 ID 去查
+    /// （`delivery_api::record_observation`），两边必须对齐，否则写了也查不到。
+    pub digest: String,
+    /// 该摘要被观察到的时刻（RFC 3339）。缺省用导入时刻：导入者确实是在此刻看到它的。
+    pub observed_at: Option<String>,
+}
+
 /// 导入一次外部来源。这是本仓里唯一同时踩到两种去重的地方：
 ///
 /// - `idempotency_key` 管**命令重放**：同键同载荷 → 返回首次结果，不再写入。
@@ -526,6 +546,18 @@ pub struct ImportSourceCommand {
     pub title: String,
     pub requirement: String,
     pub owner_id: String,
+    /// 本次导入覆盖的客户目标。
+    ///
+    /// 导入是「一个来源 + 它对谁交付」的一次登记，目标不是后续才补的附属品：
+    /// 少了它，导入成功而跟踪项没有目标，紧接着的保存草稿会回 422。
+    /// 只到候选（只有定位、没有身份）时**不建目标**——那时还没有跟踪项可挂，
+    /// 调用方从回执里的空 `tracking_id` 就能看出这一步没落地。
+    pub targets: Vec<TargetRef>,
+    /// 导入时顺带登记的来源修订：给了摘要就写一行，不给就不写。
+    ///
+    /// 它与 links 那条「目标是一次独立决定」是同一层意思：没有摘要的导入只是
+    /// 「登记了身份」，不能凭空造一条修订（空修订会被 `revision_fingerprint` 拒）。
+    pub source_revision: Option<ImportedSourceRevision>,
     pub new_tracking_id: String,
     pub new_source_id: String,
     pub new_candidate_id: String,
@@ -579,25 +611,68 @@ impl ImportSourceCommand {
     ///
     /// 刻意不含 `idempotency_key`：含了的话换一个键就等于换一份载荷，
     /// 「同键异载荷」永远撞不上——那正好把本模块要拦的事放过去了。
-    pub fn payload_fields(&self) -> Vec<(&'static str, &str)> {
+    ///
+    /// 返回值是 owned 的：目标是一组结构体，拼成一段摘要后没法借用原文
+    /// （与 `AppendLinkCommand::payload_fields` 同款，那边拼的也是摘要）。
+    pub fn payload_fields(&self) -> Vec<(&'static str, String)> {
         vec![
-            ("project_id", self.project_id.as_str()),
-            ("connection_id", self.connection_id.as_str()),
-            ("object_type", self.object_type.as_deref().unwrap_or("")),
+            ("project_id", self.project_id.clone()),
+            ("connection_id", self.connection_id.clone()),
+            (
+                "object_type",
+                self.object_type.as_deref().unwrap_or("").to_string(),
+            ),
             (
                 "provider_object_id",
-                self.provider_object_id.as_deref().unwrap_or(""),
+                self.provider_object_id.as_deref().unwrap_or("").to_string(),
             ),
-            ("locator", self.locator.as_str()),
-            ("title", self.title.as_str()),
-            ("requirement", self.requirement.as_str()),
-            ("owner_id", self.owner_id.as_str()),
-            ("tracking_id", self.new_tracking_id.as_str()),
-            ("source_id", self.new_source_id.as_str()),
-            ("candidate_id", self.new_candidate_id.as_str()),
-            ("imported_by", self.imported_by.as_str()),
+            ("locator", self.locator.clone()),
+            ("title", self.title.clone()),
+            ("requirement", self.requirement.clone()),
+            ("owner_id", self.owner_id.clone()),
+            // 目标进了指纹：同一来源、同一标题，改交付对象是**另一条命令**。
+            // 不进去的话，同一个键换客户会被判成重放，把第一次的目标原样返回——
+            // 调用方会以为自己改成功了。
+            ("targets", targets_fingerprint(&self.targets)),
+            ("tracking_id", self.new_tracking_id.clone()),
+            ("source_id", self.new_source_id.clone()),
+            ("candidate_id", self.new_candidate_id.clone()),
+            ("imported_by", self.imported_by.clone()),
+            // 摘要进了指纹：同一来源、同一标题，改「看到的内容」是另一条命令。
+            // 不进去的话，同键换摘要会被判成重放，修订行永远停在第一次那个摘要上。
+            // 观察时刻**不进**指纹：换个时钟重放同一条命令应当命中重放（同 `decided_at`）。
+            (
+                "source_digest",
+                self.source_revision
+                    .as_ref()
+                    .map(|revision| revision.digest.clone())
+                    .unwrap_or_default(),
+            ),
         ]
     }
+}
+
+/// 目标集合的稳定摘要（载荷指纹用）。
+///
+/// 排序后拼接：目标是一次登记的集合，调用方换个顺序不算改载荷。
+/// 三段用不可见分隔符隔开，避免 `("a","bc")` 与 `("ab","c")` 拼出同一个串。
+///
+/// 这里刻意**不用**派生出的 `target_id`：它依赖跟踪项 ID，而导入在算指纹时还没解析
+/// 来源、也不知道这次会落到哪一条跟踪项上。用身份三段同样是「同一组目标」，且算得出来。
+pub fn targets_fingerprint(targets: &[TargetRef]) -> String {
+    let mut rows: Vec<String> = targets
+        .iter()
+        .map(|target| {
+            format!(
+                "{}\u{1f}{}\u{1f}{}",
+                target.customer_id,
+                target.environment,
+                target.deployment_unit.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
+    rows.sort_unstable();
+    rows.join("\u{1e}")
 }
 
 /// 导入结果。`created_*` 描述**这条命令首次执行时**建了什么；
@@ -616,6 +691,13 @@ pub struct ImportOutcome {
     pub created_tracking: bool,
     pub created_source: bool,
     pub created_candidate: bool,
+    /// 本次新建的目标 ID。
+    ///
+    /// 与 `created_tracking` 分开记：复用一条已有跟踪项（换键再导同一来源）时
+    /// `created_tracking=false`，但这次可能**新挂了目标**——那也是一次真实的写入，
+    /// 回执不说就等于让调用方猜。
+    #[serde(default)]
+    pub created_targets: Vec<String>,
     /// 本次是重放（没有写入）。**唯一**能区分「刚建好」与「早就有了」的字段。
     pub replayed: bool,
 }
@@ -626,6 +708,7 @@ impl ImportOutcome {
         source_id: String,
         created_tracking: bool,
         created_source: bool,
+        created_targets: Vec<String>,
     ) -> Self {
         Self {
             tracking_id: Some(tracking_id),
@@ -634,6 +717,7 @@ impl ImportOutcome {
             created_tracking,
             created_source,
             created_candidate: false,
+            created_targets,
             replayed: false,
         }
     }
@@ -646,6 +730,8 @@ impl ImportOutcome {
             created_tracking: false,
             created_source: false,
             created_candidate,
+            // 候选没有跟踪项，目标没有地方挂（见 `ImportSourceCommand::targets`）。
+            created_targets: Vec::new(),
             replayed: false,
         }
     }
@@ -963,6 +1049,8 @@ mod tests {
             title: "登录偶发 500".to_string(),
             requirement: String::new(),
             owner_id: "alice".to_string(),
+            targets: Vec::new(),
+            source_revision: None,
             new_tracking_id: "dt-1".to_string(),
             new_source_id: "src-1".to_string(),
             new_candidate_id: "cand-1".to_string(),
@@ -972,26 +1060,61 @@ mod tests {
         }
     }
 
+    /// 载荷指纹：`payload_fields` 里混了拼出来的摘要（目标集合），借出切片后再算。
+    fn fingerprint_of(command: &ImportSourceCommand) -> String {
+        let fields = command.payload_fields();
+        let borrowed: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        crate::delivery_idempotency::payload_fingerprint(&borrowed).unwrap()
+    }
+
     /// 幂等键不进载荷指纹：进去了就等于「换键即换载荷」，同键异载荷永远撞不上。
     #[test]
     fn idempotency_key_is_not_part_of_the_payload() {
         let command = import_command();
-        let baseline =
-            crate::delivery_idempotency::payload_fingerprint(&command.payload_fields()).unwrap();
+        let baseline = fingerprint_of(&command);
         let mut other = command.clone();
         other.idempotency_key = "key-2".to_string();
-        assert_eq!(
-            crate::delivery_idempotency::payload_fingerprint(&other.payload_fields()).unwrap(),
-            baseline,
-            "换键不改变载荷指纹"
-        );
+        assert_eq!(fingerprint_of(&other), baseline, "换键不改变载荷指纹");
         // 反过来：换标题必须改变指纹，否则「改了标题重试」会被当成重放。
         let mut retitled = command.clone();
         retitled.title = "登录 500（改）".to_string();
+        assert_ne!(fingerprint_of(&retitled), baseline);
+    }
+
+    /// 目标进指纹：同一来源、同一标题，换交付对象是**另一条命令**。
+    ///
+    /// 不进指纹的后果很实在——同一个键换客户会被判成重放，把第一次的目标原样返回，
+    /// 调用方以为自己改成功了。
+    #[test]
+    fn targets_are_part_of_the_payload_and_order_does_not_matter() {
+        let target = |customer: &str, environment: &str| TargetRef {
+            customer_id: customer.to_string(),
+            environment: environment.to_string(),
+            deployment_unit: None,
+        };
+        let mut command = import_command();
+        command.targets = vec![target("acme", "prod")];
+        let baseline = fingerprint_of(&command);
+
+        let mut other_customer = command.clone();
+        other_customer.targets = vec![target("beta", "prod")];
         assert_ne!(
-            crate::delivery_idempotency::payload_fingerprint(&retitled.payload_fields()).unwrap(),
-            baseline
+            fingerprint_of(&other_customer),
+            baseline,
+            "换客户是另一条命令"
         );
+
+        let mut two = command.clone();
+        two.targets = vec![target("acme", "prod"), target("beta", "prod")];
+        assert_ne!(fingerprint_of(&two), baseline, "多一个目标是另一条命令");
+
+        // 顺序不是载荷的一部分：同一组目标换个写法不该被判成改载荷。
+        let mut reordered = two.clone();
+        reordered.targets.reverse();
+        assert_eq!(fingerprint_of(&reordered), fingerprint_of(&two));
     }
 
     /// 派生 ID 的三条性质：同一身份稳定、不同身份分开、标题与负责人不影响 ID。
@@ -1035,14 +1158,33 @@ mod tests {
     /// 结果体可原样往返，重放标志由调用方此刻决定，不信存档里的值。
     #[test]
     fn outcome_round_trips_and_replay_flag_is_recomputed() {
-        let outcome = ImportOutcome::tracked("dt-1".to_string(), "src-1".to_string(), true, true);
+        let outcome = ImportOutcome::tracked(
+            "dt-1".to_string(),
+            "src-1".to_string(),
+            true,
+            true,
+            vec!["dtg-1".to_string()],
+        );
         let text = serde_json::to_string(&outcome).expect("应可序列化");
         let restored = ImportOutcome::replayed_from(&text).expect("应可反序列化");
         assert_eq!(restored.tracking_id.as_deref(), Some("dt-1"));
         assert_eq!(restored.source_id.as_deref(), Some("src-1"));
         // created_* 保留首次执行的事实，replayed 反映本次。
         assert!(restored.created_tracking && restored.created_source);
+        assert_eq!(
+            restored.created_targets,
+            vec!["dtg-1".to_string()],
+            "重放要能回答当时建了哪些目标"
+        );
         assert!(restored.replayed);
         assert!(ImportOutcome::replayed_from("not json").is_err());
+        // 旧回执没有这个字段：读出来是空表，不是解析失败。
+        let legacy = ImportOutcome::replayed_from(
+            r#"{"tracking_id":"dt-1","source_id":"src-1","candidate_id":null,
+                "created_tracking":true,"created_source":true,"created_candidate":false,
+                "replayed":false}"#,
+        )
+        .expect("旧结果体应仍可读");
+        assert!(legacy.created_targets.is_empty());
     }
 }

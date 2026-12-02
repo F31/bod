@@ -1795,8 +1795,14 @@ impl<'a> UnitOfWork<'a> {
             return Err(IdempotencyError::EmptyCompanyId.into());
         }
         let key = crate::delivery_idempotency::validate_key(&command.idempotency_key)?;
-        let fingerprint =
-            crate::delivery_idempotency::payload_fingerprint(&command.payload_fields())?;
+        // 指纹的字段值可能是一段摘要（目标集合），所以先取 owned 再借出切片——
+        // 与 `append_delivery_link` 同款；直接把 `&str` 交出去就表达不了「拼出来的值」。
+        let fields = command.payload_fields();
+        let borrowed: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let fingerprint = crate::delivery_idempotency::payload_fingerprint(&borrowed)?;
 
         // 重放判定在读回执这一步就结束：命中的命令不再碰任何业务表。
         let existing = find_receipt(self.conn, &command.company_id, key)?;
@@ -1835,6 +1841,45 @@ impl<'a> UnitOfWork<'a> {
                     ImportOutcome::candidate(proposed.candidate_id, proposed.created)
                 }
             };
+            // 导入声明了内容摘要，就顺带登记一条来源修订。为什么在这里而不在接口层：
+            // 修订必须与导入同事务（`git_source::persist` 就是这么做的），否则导入成功
+            // 而修订失败会留下一个「有身份、没依据」的来源，后面的部署观察必被拒。
+            //
+            // 修订 ID 直接用摘要本身：观察端点拿 `source.digest` 当修订 ID 去查
+            // （`delivery_api::record_observation`），两边不对齐就等于写了没人能查。
+            // 版本留空：导入只知道「内容是什么」，不知道「哪个版本」；拿摘要或对象 ID
+            // 冒充版本会让 `digest_conflict`（同一版本两个摘要）永远判不出来。
+            //
+            // 追加本身幂等：同一 (版本, 摘要) 重复导入落回已有行，不会多出第二条。
+            if let (Some(revision), Some(source_id)) =
+                (&command.source_revision, &imported.source_id)
+            {
+                let (observed_at, observed_at_ms) = match revision
+                    .observed_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    Some(raw) => crate::delivery_observation::parse_observed_at(raw)?,
+                    // 没给来源观察时刻就用导入时刻：导入者确实是在此刻看到这份内容的。
+                    // 这不是「从落库时间反推业务时间」，而是观察本来就发生在此刻。
+                    None => (crate::conformance_report::utc_stamp(now_ms), now_ms),
+                };
+                let fingerprint =
+                    crate::delivery_source::revision_fingerprint("", &revision.digest)?;
+                self.append_source_revision(&crate::delivery_source::SourceRevisionRow {
+                    source_revision_id: revision.digest.clone(),
+                    company_id: command.company_id.clone(),
+                    source_id: source_id.clone(),
+                    version: String::new(),
+                    digest: revision.digest.clone(),
+                    content_fingerprint: fingerprint,
+                    actor_id: command.imported_by.clone(),
+                    observed_at,
+                    observed_at_ms,
+                    recorded_at_ms: now_ms,
+                })?;
+            }
             let detail = serde_json::to_string(&imported).map_err(|err| {
                 IdempotencyError::ResultNotRecordable(format!("结果体无法编码为 JSON：{err}"))
             })?;
@@ -1968,11 +2013,42 @@ impl<'a> UnitOfWork<'a> {
             &command.imported_by,
             now_ms,
         )?;
+        // 目标在**确定落到哪一条跟踪项之后**才归一：目标 ID 的身份四段里有一段就是它，
+        // 而这一条可能是复用的已有项，不一定是命令里那个新生成的 ID。
+        // 反过来先归一就会在「身份已存在」的情形下算出另一组 ID，建成两张同义的行。
+        let targets = crate::delivery_link::normalize_targets(
+            &command.company_id,
+            &linked.tracking_id,
+            &command.targets,
+        )?;
+        let mut created_targets = Vec::new();
+        for target in &targets {
+            if self.ensure_delivery_target(
+                &command.company_id,
+                &linked.tracking_id,
+                target,
+                // 导入是「这个来源对谁交付什么」的一次登记，验收条件就该落在它建出的目标上。
+                // 空串是「明确没给」，不是「没这一项」——判定据此停在待核实，是对的。
+                Some(command.requirement.as_str()),
+                now_ms,
+            )? {
+                created_targets.push(target.target_id.clone());
+            }
+        }
+        // 复用已有跟踪项又新挂了目标：这一版的内容变了，版本必须前进。
+        // 不推进的话，按旧版本读的客户端看不见新目标，重启一次也发现不了。
+        // 新建跟踪项时不必推进：版本 1 从落库那一刻就包含这些目标。
+        if !created_targets.is_empty() && !created_tracking {
+            let (current, _, _) =
+                self.delivery_tracking_gate(&command.company_id, &linked.tracking_id)?;
+            self.bump_delivery_version(&command.company_id, &linked.tracking_id, current, now_ms)?;
+        }
         Ok(ImportOutcome::tracked(
             linked.tracking_id,
             registered.source_id,
             created_tracking,
             registered.created,
+            created_targets,
         ))
     }
 
@@ -2100,6 +2176,8 @@ impl<'a> UnitOfWork<'a> {
                     &command.company_id,
                     &command.tracking_id,
                     target,
+                    // 追加关联不改验收条件：那是目标的事实，不归一次「挂关系」改写。
+                    None,
                     now_ms,
                 )? {
                     created_targets.push(target.target_id.clone());
@@ -2862,11 +2940,16 @@ impl<'a> UnitOfWork<'a> {
     /// 那是事实，不归一次关联改写。新建返回 `true`。
     ///
     /// 新建目标的开关与人群记为未知：没有证据就没有事实，不默认「已同步」。
+    ///
+    /// `acceptance` 只对**新建**生效：`None` 是「这条路径没有关于验收条件的事实」
+    /// （`links` 追加关联就属于这一类），`Some(文本)` 是「调用方这次明确给了」。
+    /// 已有目标的验收条件一律不动——后一次导入不该悄悄覆盖前一次定下的条款。
     fn ensure_delivery_target(
         &self,
         company_id: &str,
         tracking_id: &str,
         target: &NormalizedTarget,
+        acceptance: Option<&str>,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         let existing: Option<String> = self
@@ -2892,7 +2975,7 @@ impl<'a> UnitOfWork<'a> {
             "INSERT INTO delivery_targets (
                 target_id, company_id, tracking_id, customer_id, environment, deployment_unit,
                 acceptance, switch_state, population_known, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 'unknown', 0, ?7, ?8)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'unknown', 0, ?8, ?9)",
             params![
                 target.target_id,
                 company_id,
@@ -2900,6 +2983,7 @@ impl<'a> UnitOfWork<'a> {
                 target.customer_id,
                 target.environment,
                 target.deployment_unit,
+                acceptance.unwrap_or(""),
                 now_ms,
                 now_ms,
             ],

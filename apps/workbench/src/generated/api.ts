@@ -217,6 +217,7 @@ export interface DeliveryImportResponse {
   created: boolean;
   created_candidate: boolean;
   created_source: boolean;
+  created_targets?: Array<string>;
   created_tracking: boolean;
   gaps?: Array<string>;
   replayed?: boolean;

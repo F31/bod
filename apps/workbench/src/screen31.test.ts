@@ -5,15 +5,22 @@ import {
   ASSIGNMENT_KINDS,
   buildAssignment,
   buildDraft,
+  buildObservation,
   buildSend,
   describeAssignment,
   describeDraft,
+  describeObservation,
   describeSend,
   isOpenKind,
   toTargets,
 } from "./screen31.js";
-import type { AssignmentForm, DraftForm, TargetInput } from "./screen31.js";
-import type { DraftResponse, WorkbenchAssignmentResponse } from "./generated/api.js";
+import type { AssignmentForm, DraftForm, ObservationForm, TargetInput } from "./screen31.js";
+import type {
+  DeliveryObservationResponse,
+  DraftResponse,
+  TargetRef,
+  WorkbenchAssignmentResponse,
+} from "./generated/api.js";
 
 const target: TargetInput = { customerId: "acme", environment: "prod", deploymentUnit: "" };
 
@@ -182,4 +189,81 @@ test("回执文案把宿主引用、修订与「未提交」写在明面上", ()
     }),
     /同一幂等键重放/,
   );
+});
+
+const targetRef: TargetRef = { customer_id: "acme", environment: "prod", deployment_unit: null };
+
+function observationForm(overrides: Partial<ObservationForm> = {}): ObservationForm {
+  return { trackingId: "trk-1", note: "现场核对：prod 已返回 200", ...overrides };
+}
+
+test("补证装配成人工观察：不挂来源修订、不做成部署观察", () => {
+  const built = buildObservation(
+    observationForm(),
+    targetRef,
+    "2026-12-01T00:00:00Z",
+    "k-obs-1",
+  );
+  assert.equal(built.ok, true);
+  if (!built.ok) {
+    return;
+  }
+  assert.equal(built.value.kind, "manual-evidence");
+  assert.equal(built.value.source_kind, "manual");
+  assert.equal(built.value.source.object_type, "manual");
+  assert.equal(built.value.tracking_id, "trk-1");
+  // 人工补证的依据在 note 里：给一个 `source_revision` 会要求那一行已经在库里，
+  // 而 HTTP 导入不写它（报告 §五）——补证必须能独立成立。
+  assert.equal(built.value.source_revision, undefined);
+  assert.equal(built.value.revision, "");
+  assert.equal(built.value.note, "现场核对：prod 已返回 200");
+  assert.equal(built.value.source_sequence, 1);
+  assert.deepEqual(built.value.targets, [targetRef]);
+});
+
+test("补证缺跟踪项或缺依据时不发请求，并说明原因", () => {
+  const noTracking = buildObservation(
+    observationForm({ trackingId: "  " }),
+    targetRef,
+    "2026-12-01T00:00:00Z",
+    "k",
+  );
+  assert.equal(noTracking.ok, false);
+  if (!noTracking.ok) {
+    assert.match(noTracking.error, /跟踪项/);
+  }
+
+  const noNote = buildObservation(
+    observationForm({ note: "   " }),
+    targetRef,
+    "2026-12-01T00:00:00Z",
+    "k",
+  );
+  assert.equal(noNote.ok, false);
+  if (!noNote.ok) {
+    assert.match(noNote.error, /核对依据/);
+  }
+
+  assert.equal(buildObservation(observationForm(), targetRef, "2026-12-01T00:00:00Z", "").ok, false);
+  assert.equal(buildObservation(observationForm(), targetRef, "  ", "k").ok, false);
+});
+
+test("补证回执写清落在哪个目标、结论有没有变，不替人宣布已生效", () => {
+  const response: DeliveryObservationResponse = {
+    observation_id: "obs-1",
+    target_id: "target-a",
+    version: 5,
+    applied: false,
+    authorized: true,
+    recorded: true,
+    replayed: false,
+    affected_targets: [],
+  };
+  const text = describeObservation(response);
+  assert.match(text, /obs-1/);
+  assert.match(text, /target-a/);
+  assert.match(text, /修订 5/);
+  assert.match(text, /证据不足以改判/);
+  assert.match(describeObservation({ ...response, applied: true }), /已按新证据重算/);
+  assert.match(describeObservation({ ...response, replayed: true }), /同键重放/);
 });

@@ -1277,6 +1277,8 @@ fn derived_source_id(company_id: &str, project_id: &str, source: &SourceRef) -> 
         title: String::new(),
         requirement: String::new(),
         owner_id: String::new(),
+        targets: Vec::new(),
+        source_revision: None,
         new_tracking_id: String::new(),
         new_source_id: String::new(),
         new_candidate_id: String::new(),
@@ -1453,6 +1455,22 @@ fn import_artifact(
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| actor.principal.id.as_str().to_string()),
+        // 契约里 `targets` 是必填，含义是「这次交付覆盖谁」：写进命令而不是在接口层
+        // 另走一次挂目标——那样会有两个幂等键、两次审计，重放时还会各自重建一半。
+        targets: body.targets,
+        // 给了摘要就顺带登记一条来源修订：连接器随后的部署观察要挂「依据哪一版」，
+        // 而那条观察只认得到已经存在的修订行。没给摘要就不写——空修订会被
+        // `revision_fingerprint` 拒，凭空造一条等于替调用方伪造依据。
+        source_revision: body
+            .source
+            .digest
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|digest| crate::delivery_source::ImportedSourceRevision {
+                digest: digest.to_string(),
+                observed_at: nonempty_opt(&body.source.observed_at),
+            }),
         new_tracking_id: String::new(),
         new_source_id: String::new(),
         new_candidate_id: String::new(),
@@ -1492,6 +1510,7 @@ fn import_artifact(
         tracking_id,
         created: outcome.created_tracking && !outcome.replayed,
         targets,
+        created_targets: outcome.created_targets.clone(),
         gaps,
         source_id: outcome.source_id.clone(),
         candidate_id: outcome.candidate_id.clone(),
@@ -3580,6 +3599,12 @@ pub struct DeliveryImportResponse {
     pub created: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<TargetCoverage>,
+    /// 本次新建的目标 ID。重放时返回首次执行建的那些。
+    ///
+    /// 与上面的 `targets`（当前视图）分开：视图里可能还有早先就建好的行，
+    /// 而这里回答的是「这条命令当时建了什么」——调用方重试时靠它判断有没有重复建。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_targets: Vec<String>,
     /// 缺口码（稳定字符串，不随语言变化）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<String>,
@@ -5161,6 +5186,13 @@ mod tests {
     }
 
     fn import_body() -> serde_json::Value {
+        import_body_with_targets(
+            serde_json::json!([{"customer_id": "acme", "environment": "prod"}]),
+        )
+    }
+
+    /// 同一份导入载荷、换一组目标：目标进载荷指纹，换目标就是另一条命令。
+    fn import_body_with_targets(targets: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "project_id": "project-1",
             "source": {
@@ -5170,10 +5202,20 @@ mod tests {
                 "url": "acme/web#318",
                 "observed_at": "2026-11-29T12:00:00Z"
             },
-            "targets": [{"customer_id": "acme", "environment": "prod"}],
+            "targets": targets,
             "acceptance": "登录偶发 500",
             "idempotency_key": "k-http-1"
         })
+    }
+
+    /// 同一份导入载荷 + 内容摘要。
+    ///
+    /// 摘要不是可选的装饰：它决定导入要不要顺带登记一条来源修订，而连接器随后的
+    /// 部署观察只能挂到已经存在的修订上（§五）。要覆盖那条路径就得在导入时给摘要。
+    fn import_body_with_digest(targets: serde_json::Value, digest: &str) -> serde_json::Value {
+        let mut body = import_body_with_targets(targets);
+        body["source"]["digest"] = serde_json::json!(digest);
+        body
     }
 
     /// 只装配读取时 POST 与未装配同答：写端口缺失是装配问题，不是 501。
@@ -5651,6 +5693,13 @@ mod tests {
             title: "acme/web#318".to_string(),
             requirement: "登录偶发 500".to_string(),
             owner_id: "user-dev".to_string(),
+            // 与 `import_body()` 的目标一致：同键同载荷才算重放，改目标就是另一条命令。
+            targets: vec![TargetRef {
+                customer_id: "acme".to_string(),
+                environment: "prod".to_string(),
+                deployment_unit: None,
+            }],
+            source_revision: None,
             new_tracking_id: String::new(),
             new_source_id: String::new(),
             new_candidate_id: String::new(),
@@ -7801,8 +7850,8 @@ mod tests {
 
     /// C03 具名用例：外部执行完成、测试通过、现场仍是旧版——三格分列，没有「客户已使用」。
     ///
-    /// 时间顺序全走产品入口：导入 → 挂目标 → 部署观察（art-v02）→ 草稿/发送（已交通道）
-    /// → 回滚观察（现场回到 art-old）→ 撤回更正。只有两行事实是直写的，理由如下：
+    /// 时间顺序全走产品入口：导入（连同客户目标）→ 挂来源关联 → 部署观察（art-v02）
+    /// → 草稿/发送（已交通道）→ 回滚观察（现场回到 art-old）→ 撤回更正。只有两行事实是直写的，理由如下：
     /// ① `verification_records`——CI 写验证记录不在切片 1 的 HTTP 入口内；
     /// ② `delivery_dispatches`——受理分发（P10 2.1）要接受记录、通道策略、目的地授权三套
     ///    夹具，那是 P10 自己的用例；C03 要证的是投影有没有把三件事分开，不是再证一遍受理。
@@ -7815,14 +7864,18 @@ mod tests {
         let dest = dest_dir();
         let (server, port) = v01_mount(&dest);
 
-        // ① 导入只建跟踪项与来源身份，不点目标。
+        // ① 导入：来源身份、跟踪项，连同声明的那一个客户目标一起建出来。
+        //    `targets` 在契约里是必填，只收下不写，下一步（部署观察）就必然 422。
         let (status, imported) = json_of(
             import_tracking(
                 &server,
                 post_endpoint(
                     "/api/v1/delivery-tracking/imports",
                     Vec::new(),
-                    import_body(),
+                    import_body_with_digest(
+                        serde_json::json!([{"customer_id": "customer-a", "environment": "prod"}]),
+                        "sha256:v02",
+                    ),
                 ),
             )
             .expect("导入应受理"),
@@ -7837,26 +7890,20 @@ mod tests {
             .expect("导入返回来源 ID")
             .to_string();
 
-        // HTTP 导入不写来源修订（V01 已登记的同一缺口）；连接器观察要挂「哪一版」，
-        // 所以用公开写入原语补那一行，之后的断言不再碰夹具。
+        // 来源修订由导入自己登记（§五 的缺口就在这一步）：这里只读回核对。
+        // 修订 ID 就是摘要本身——观察端点拿 `source.digest` 当 ID 去查，两边必须对齐。
         port.with_store_mut(|store| {
-            let uow = store.transaction()?;
-            uow.append_source_revision(&crate::delivery_source::SourceRevisionRow {
-                source_revision_id: "sha256:v02".to_string(),
-                company_id: "company-1".to_string(),
-                source_id: source_id.clone(),
-                version: "v2".to_string(),
-                digest: "sha256:v02".to_string(),
-                content_fingerprint: "v2\u{1f}sha256:v02".to_string(),
-                actor_id: "user-dev".to_string(),
-                observed_at: "2026-12-01T09:00:00Z".to_string(),
-                observed_at_ms: 1000,
-                recorded_at_ms: 1000,
-            })?;
-            uow.commit()?;
+            let revisions = store.list_source_revisions("company-1", &source_id)?;
+            assert_eq!(revisions.len(), 1, "导入应登记恰好一条来源修订");
+            assert_eq!(revisions[0].source_revision_id, "sha256:v02");
+            assert_eq!(revisions[0].digest, "sha256:v02");
+            assert!(
+                revisions[0].version.is_empty(),
+                "导入只知道内容、不知道版本：不能拿摘要冒充版本"
+            );
             Ok(())
         })
-        .expect("来源修订应可写入");
+        .expect("来源修订应可读");
 
         // ② 一件制品挂到一个客户。
         let version = get_json(&server, &tracking_id)["version"]
@@ -7887,9 +7934,12 @@ mod tests {
         );
         assert_eq!(status, 200, "{linked}");
         assert_eq!(
-            linked["created_targets"].as_array().map(Vec::len),
-            Some(1),
-            "一个客户一行目标：{linked}"
+            linked["created_targets"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0),
+            0,
+            "目标在导入那一步已建过：这里只补来源关联，不重建行：{linked}"
         );
 
         // ③ 部署观察：现场当时确实装上了 art-v02。
@@ -8131,15 +8181,21 @@ mod tests {
         let dest = dest_dir();
         let (server, port) = v01_mount(&dest);
 
-        // ① 导入已有制品：成品来自一次 PR。导入只建跟踪项与来源身份，
-        //    不替调用方点目标——目标是一次独立的决定，不是导入的副作用。
+        // ① 导入已有制品：成品来自一次 PR。导入一次说清「这件东西交付给谁」——
+        //    契约里 `targets` 是必填，两个客户各建一行目标，与跟踪项同一次提交。
         let (status, imported) = json_of(
             import_tracking(
                 &server,
                 post_endpoint(
                     "/api/v1/delivery-tracking/imports",
                     Vec::new(),
-                    import_body(),
+                    import_body_with_digest(
+                        serde_json::json!([
+                            {"customer_id": "customer-a", "environment": "prod"},
+                            {"customer_id": "customer-b", "environment": "prod"}
+                        ]),
+                        "sha256:v01",
+                    ),
                 ),
             )
             .expect("导入应受理"),
@@ -8149,43 +8205,37 @@ mod tests {
             imported["created"], true,
             "首次导入应新建跟踪项：{imported}"
         );
-        assert!(
-            imported.get("targets").is_none(),
-            "导入本身不指定目标：目标是一次独立决定，不是导入的副作用：{imported}"
+        assert_eq!(
+            imported["targets"].as_array().map(Vec::len),
+            Some(2),
+            "导入声明两个客户，回执就该看得见两行目标：{imported}"
         );
         let tracking_id = imported["tracking_id"]
             .as_str()
             .expect("导入返回跟踪项")
             .to_string();
 
-        // 导入只登记来源身份，不写来源修订——HTTP 导入路径上没有这一步（只有 git 导入会
-        // 顺带写下修订）。连接器观察要挂的正是「哪一版」，所以这里用公开写入原语补那一行；
-        // 之后所有断言都从目标判定开始，不再碰夹具。
+        // 来源修订由导入自己登记（§五 的缺口就在这里）。读回核对两件事：
+        // ID 必须是摘要本身（观察端点靠它认依据），版本必须为空（导入不知道版本）。
         let source_id = imported["source_id"]
             .as_str()
             .expect("导入返回来源 ID")
             .to_string();
         port.with_store_mut(|store| {
-            let uow = store.transaction()?;
-            uow.append_source_revision(&crate::delivery_source::SourceRevisionRow {
-                source_revision_id: "sha256:v01".to_string(),
-                company_id: "company-1".to_string(),
-                source_id: source_id.clone(),
-                version: "v1".to_string(),
-                digest: "sha256:v01".to_string(),
-                // 指纹是「版本 + 摘要」的拼接，不是摘要本身：同一摘要换版本是正常更新。
-                content_fingerprint: "v1\u{1f}sha256:v01".to_string(),
-                actor_id: "user-dev".to_string(),
-                observed_at: "2026-12-01T09:00:00Z".to_string(),
-                observed_at_ms: 1000,
-                recorded_at_ms: 1000,
-            })?;
-            uow.commit()?;
+            let revisions = store.list_source_revisions("company-1", &source_id)?;
+            assert_eq!(revisions.len(), 1, "导入应登记恰好一条来源修订");
+            assert_eq!(revisions[0].source_revision_id, "sha256:v01");
+            assert_eq!(revisions[0].digest, "sha256:v01");
+            assert!(
+                revisions[0].version.is_empty(),
+                "导入只知道内容、不知道版本：不能拿摘要冒充版本"
+            );
             Ok(())
         })
-        .expect("来源修订应可写入");
+        .expect("来源修订应可读");
 
-        // ② 一件制品挂到两个客户：来源一个，目标两行。
+        // ② 来源与两个客户的关系：目标在导入那一步就建好了，这里补的是来源关联本身
+        //    （带 digest 说明依据哪一版）。同一组目标重挂是幂等的，不重建行也不推进版本。
         let version = get_json(&server, &tracking_id)["version"]
             .as_u64()
             .expect("视图带版本");
@@ -8219,9 +8269,12 @@ mod tests {
         );
         assert_eq!(status, 200, "{linked}");
         assert_eq!(
-            linked["created_targets"].as_array().map(Vec::len),
-            Some(2),
-            "两个客户各建一行目标：{linked}"
+            linked["created_targets"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0),
+            0,
+            "两行目标导入时已建：重挂同一组目标不重建、不推进版本：{linked}"
         );
 
         // ③ 同一个构建（art-v01）在两个现场各部署一次：这是「共享制品」，
