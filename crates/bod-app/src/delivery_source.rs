@@ -418,6 +418,28 @@ pub fn revision_fingerprint(version: &str, digest: &str) -> Result<String, Sourc
     Ok(format!("{version}\u{1f}{digest}"))
 }
 
+/// 来源修订的 ID：`dsr-` + `(公司, 来源, 内容指纹)` 的长度前缀摘要。
+///
+/// **不是摘要本身**。修订属于某一条来源（表上 `source_id` 非空，唯一索引是
+/// `(company_id, source_id, content_fingerprint)`），而主键只有一个
+/// `source_revision_id`：同一份内容挂在两条来源上时，拿摘要当 ID 会让第二行撞主键，
+/// 第二次导入直接写不进去。把来源纳入派生，两行各有身份，摘要仍是各自那一行的内容。
+///
+/// 与观察端点的分工：观察只知道摘要（那是它手里有的东西），由端点按「该跟踪项的来源 +
+/// 摘要」**回查**（`TrackingWrite::source_revision_id_for_digest`），而不是拿摘要去撞 ID。
+/// git 导入与 HTTP 导入共用这一条派生规则——各写一份迟早漂移，漂移的表现是
+/// 「同一条来源的两条修订拿到两个不同 ID」，最难查的那种。
+pub fn source_revision_id(company_id: &str, source_id: &str, content_fingerprint: &str) -> String {
+    format!(
+        "dsr-{}",
+        crate::canonical_json::length_prefixed_digest(&[
+            company_id,
+            source_id,
+            content_fingerprint
+        ])
+    )
+}
+
 // ---------------------------------------------------------------------------
 // 事实行
 // ---------------------------------------------------------------------------
@@ -518,8 +540,9 @@ pub const COMMAND_IMPORT_SOURCE: &str = "import-delivery-source";
 /// 只有时刻没有摘要，那是一条空修订（`revision_fingerprint` 会拒）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedSourceRevision {
-    /// 内容摘要。**同时用作修订 ID**——观察端点拿 `source.digest` 当修订 ID 去查
-    /// （`delivery_api::record_observation`），两边必须对齐，否则写了也查不到。
+    /// 内容摘要。**不是修订 ID**：修订 ID 由 `(公司, 来源, 内容指纹)` 派生
+    /// （[`source_revision_id`]），因为修订属于某一条来源——同一份内容挂在两条来源上
+    /// 必须是两行。观察端点按「来源 + 摘要」回查这一行，不再拿摘要当 ID 去撞。
     pub digest: String,
     /// 该摘要被观察到的时刻（RFC 3339）。缺省用导入时刻：导入者确实是在此刻看到它的。
     pub observed_at: Option<String>,
@@ -686,6 +709,14 @@ pub struct ImportOutcome {
     pub tracking_id: Option<String>,
     /// 来源成为身份时才有。
     pub source_id: Option<String>,
+    /// 这次导入**登记的来源修订 ID**（`dsr-…`）；命令没带摘要时没有。
+    ///
+    /// 为什么必须回传：观察端点的 `source_revision` 收的是修订 ID，而摘要不是 ID
+    /// （同一份内容可以挂在两条来源上，那是两条修订）。调用方手里只有摘要，
+    /// 不回传就只能去翻库——`import-git` 的回执早就带着 `source_revision_id`
+    /// （`GitCommitImportView`），HTTP 导入这条路径不该少这一格。
+    #[serde(default)]
+    pub source_revision_id: Option<String>,
     /// 只有定位、进了候选时才有。
     pub candidate_id: Option<String>,
     pub created_tracking: bool,
@@ -713,6 +744,8 @@ impl ImportOutcome {
         Self {
             tracking_id: Some(tracking_id),
             source_id: Some(source_id),
+            // 修订在拿到来源 ID 之后才登记，由 `import_delivery_source` 回填。
+            source_revision_id: None,
             candidate_id: None,
             created_tracking,
             created_source,
@@ -726,6 +759,8 @@ impl ImportOutcome {
         Self {
             tracking_id: None,
             source_id: None,
+            // 候选还没有身份，谈不上「哪一版来源」。
+            source_revision_id: None,
             candidate_id: Some(candidate_id),
             created_tracking: false,
             created_source: false,

@@ -1244,6 +1244,42 @@ impl SqliteStore {
     ) -> Result<Option<String>, StoreError> {
         lookup_tracking_for_source(&self.conn, company_id, source_id).map_err(StoreError::Sql)
     }
+
+    /// 按「该跟踪项的来源 + 内容摘要」回查已登记的修订 ID。
+    ///
+    /// 连接器观察只知道摘要（`source.digest`），不知道修订 ID——修订 ID 是按来源派生的
+    /// （`delivery_source::source_revision_id`）。拿摘要直接当 ID 曾经能对上，只是因为
+    /// 导入那时恰好也用摘要当 ID；两者分开之后必须回查，否则观察会以
+    /// `SOURCE_REVISION_NOT_FOUND` 被拒，而依据其实就在库里。
+    ///
+    /// 多条命中取**最近观察到**的一条：同一来源观察到同一份内容仍是一条修订
+    /// （内容指纹相同，唯一索引拦住），只有「同一跟踪项挂了多条共享同一摘要的来源」才会
+    /// 出现多条，那时最近的观察是唯一有依据的选择。
+    pub fn source_revision_id_for_digest(
+        &self,
+        company_id: &str,
+        tracking_id: &str,
+        digest: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let digest = digest.trim();
+        if digest.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT r.source_revision_id
+                 FROM delivery_source_revisions r
+                 JOIN delivery_tracking_sources l
+                   ON l.company_id = r.company_id AND l.source_id = r.source_id
+                 WHERE l.company_id = ?1 AND l.tracking_id = ?2 AND r.digest = ?3
+                 ORDER BY r.observed_at_ms DESC, r.recorded_at_ms DESC
+                 LIMIT 1",
+                params![company_id, tracking_id, digest],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Sql)
+    }
 }
 
 impl<'a> UnitOfWork<'a> {
@@ -1820,7 +1856,7 @@ impl<'a> UnitOfWork<'a> {
         self.conn
             .execute_batch("SAVEPOINT import_delivery_source")?;
         let outcome = (|| -> Result<ImportOutcome, StoreError> {
-            let imported = match crate::delivery_source::resolve(
+            let mut imported = match crate::delivery_source::resolve(
                 &command.company_id,
                 &command.project_id,
                 &command.connection_id,
@@ -1845,12 +1881,16 @@ impl<'a> UnitOfWork<'a> {
             // 修订必须与导入同事务（`git_source::persist` 就是这么做的），否则导入成功
             // 而修订失败会留下一个「有身份、没依据」的来源，后面的部署观察必被拒。
             //
-            // 修订 ID 直接用摘要本身：观察端点拿 `source.digest` 当修订 ID 去查
-            // （`delivery_api::record_observation`），两边不对齐就等于写了没人能查。
+            // 修订 ID 由 `(公司, 来源, 内容指纹)` 派生（`delivery_source::source_revision_id`），
+            // **不是摘要本身**：修订属于某一条来源，同一份内容挂在两条来源上必须是两行；
+            // 拿摘要当 ID，第二条会撞主键，整条导入失败（这条边界曾真实存在）。
+            // 观察端点因此改成拿「来源 + 摘要」**回查**
+            // （`TrackingWrite::source_revision_id_for_digest`），不再拿摘要去撞 ID。
             // 版本留空：导入只知道「内容是什么」，不知道「哪个版本」；拿摘要或对象 ID
             // 冒充版本会让 `digest_conflict`（同一版本两个摘要）永远判不出来。
             //
             // 追加本身幂等：同一 (版本, 摘要) 重复导入落回已有行，不会多出第二条。
+            let mut registered_revision = None;
             if let (Some(revision), Some(source_id)) =
                 (&command.source_revision, &imported.source_id)
             {
@@ -1867,19 +1907,29 @@ impl<'a> UnitOfWork<'a> {
                 };
                 let fingerprint =
                     crate::delivery_source::revision_fingerprint("", &revision.digest)?;
-                self.append_source_revision(&crate::delivery_source::SourceRevisionRow {
-                    source_revision_id: revision.digest.clone(),
-                    company_id: command.company_id.clone(),
-                    source_id: source_id.clone(),
-                    version: String::new(),
-                    digest: revision.digest.clone(),
-                    content_fingerprint: fingerprint,
-                    actor_id: command.imported_by.clone(),
-                    observed_at,
-                    observed_at_ms,
-                    recorded_at_ms: now_ms,
-                })?;
+                let revision_id = crate::delivery_source::source_revision_id(
+                    &command.company_id,
+                    source_id,
+                    &fingerprint,
+                );
+                let appended =
+                    self.append_source_revision(&crate::delivery_source::SourceRevisionRow {
+                        source_revision_id: revision_id,
+                        company_id: command.company_id.clone(),
+                        source_id: source_id.clone(),
+                        version: String::new(),
+                        digest: revision.digest.clone(),
+                        content_fingerprint: fingerprint,
+                        actor_id: command.imported_by.clone(),
+                        observed_at,
+                        observed_at_ms,
+                        recorded_at_ms: now_ms,
+                    })?;
+                registered_revision = Some(appended.source_revision_id);
             }
+            // 回执要能说出「这次登记的是哪一行修订」：观察那一步收的就是这个 ID，
+            // 而调用方手里只有摘要。重放命中回执时也原样返回它。
+            imported.source_revision_id = registered_revision;
             let detail = serde_json::to_string(&imported).map_err(|err| {
                 IdempotencyError::ResultNotRecordable(format!("结果体无法编码为 JSON：{err}"))
             })?;

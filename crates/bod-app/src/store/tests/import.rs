@@ -584,17 +584,22 @@ fn tracking_version(store: &SqliteStore, tracking_id: &str) -> i64 {
 ///
 /// 四件事一起钉：
 /// - 不给摘要就不写——没有内容就没有「哪一版」，凭空造一条等于替调用方伪造依据；
-/// - 给了摘要，修订 ID 就是摘要本身（观察端点拿 `source.digest` 当 ID 去查，不对齐就查不到）；
+/// - 给了摘要，修订 ID 由 `(公司, 来源, 内容指纹)` 派生（**不是摘要**：修订属于某一条来源，
+///   同一份内容挂在两条来源上是两行），摘要原样留在 `digest` 里；
 /// - 版本留空（导入只知道内容、不知道版本，拿摘要冒充会让 `digest_conflict` 永远判不出来）；
 /// - 同一摘要重复导入仍是那一行（追加本身幂等，不是「每次导入多一条」）。
 #[test]
 fn import_registers_the_source_revision_it_was_given() {
     let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
 
-    with_uow(&mut store, |uow| {
+    let plain = with_uow(&mut store, |uow| {
         uow.import_delivery_source(&import_command("k-plain", "dt-1", "src-1"), 1_000)
     })
     .expect("不带摘要的导入应成功");
+    assert_eq!(
+        plain.source_revision_id, None,
+        "没给摘要就没有修订，回执不许凭空给一个 ID"
+    );
     assert_eq!(
         count_rows(&store, "delivery_source_revisions"),
         0,
@@ -609,7 +614,7 @@ fn import_registers_the_source_revision_it_was_given() {
         digest: "sha256:aaa".to_string(),
         observed_at: Some("2026-12-01T09:00:00Z".to_string()),
     });
-    with_uow(&mut store, |uow| {
+    let outcome = with_uow(&mut store, |uow| {
         uow.import_delivery_source(&command, 2_000)
     })
     .expect("带摘要的导入应成功");
@@ -618,7 +623,15 @@ fn import_registers_the_source_revision_it_was_given() {
         .list_source_revisions("company-default", "src-2")
         .expect("时间线应可读");
     assert_eq!(revisions.len(), 1, "一次导入只登记一条修订");
-    assert_eq!(revisions[0].source_revision_id, "sha256:aaa");
+    assert!(
+        revisions[0].source_revision_id.starts_with("dsr-"),
+        "修订 ID 是派生值：{}",
+        revisions[0].source_revision_id
+    );
+    assert_ne!(
+        revisions[0].source_revision_id, "sha256:aaa",
+        "摘要不是修订 ID——拿摘要当 ID，两条来源共享内容时第二行会撞主键"
+    );
     assert_eq!(revisions[0].digest, "sha256:aaa");
     assert!(
         revisions[0].version.is_empty(),
@@ -626,6 +639,11 @@ fn import_registers_the_source_revision_it_was_given() {
     );
     assert_eq!(revisions[0].observed_at, "2026-12-01T09:00:00Z");
     assert_eq!(revisions[0].actor_id, "alice", "登记人可追溯");
+    assert_eq!(
+        outcome.source_revision_id.as_deref(),
+        Some(revisions[0].source_revision_id.as_str()),
+        "回执要说出登记的是哪一行修订：观察那一步收的就是它"
+    );
 
     // 同一个对象、同一摘要、换一个键再导入：仍是那一行。
     let mut again = import_command("k-digest-2", "dt-3", "src-3");
@@ -641,5 +659,82 @@ fn import_registers_the_source_revision_it_was_given() {
         count_rows(&store, "delivery_source_revisions"),
         1,
         "同一 (版本, 摘要) 只能有一条修订"
+    );
+}
+
+/// 同一份内容挂在两条来源上：两条修订各有身份，不再争用同一个主键。
+///
+/// 这条边界是「拿摘要当修订 ID」的直接代价：`delivery_source_revisions` 的主键只有
+/// `source_revision_id` 一个，摘要相同就是同一行，第二次导入**整条回滚**（不是少一条
+/// 修订，是来源、跟踪项、目标一起没了）。修法两半：ID 由来源派生，观察端点按
+/// 「来源 + 摘要」回查。
+#[test]
+fn two_sources_sharing_one_digest_get_one_revision_each() {
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
+
+    // 两条来源、同一份内容摘要：五元组只差提供方对象 ID。
+    for (key, tracking, source, object) in [
+        ("k-share-a", "dt-share-a", "src-share-a", "PR_shareA"),
+        ("k-share-b", "dt-share-b", "src-share-b", "PR_shareB"),
+    ] {
+        let mut command = import_command(key, tracking, source);
+        command.provider_object_id = Some(object.to_string());
+        command.locator = format!("acme/web#{object}");
+        command.source_revision = Some(crate::delivery_source::ImportedSourceRevision {
+            digest: "sha256:shared".to_string(),
+            observed_at: Some("2026-12-01T09:00:00Z".to_string()),
+        });
+        with_uow(&mut store, |uow| {
+            uow.import_delivery_source(&command, 1_000)
+        })
+        .expect("同一份内容挂到第二条来源上也应导入成功");
+    }
+
+    assert_eq!(count_rows(&store, "delivery_sources"), 2);
+    assert_eq!(
+        count_rows(&store, "delivery_source_revisions"),
+        2,
+        "两条来源各有一条修订：摘要相同不等于同一行"
+    );
+
+    let first = store
+        .list_source_revisions("company-default", "src-share-a")
+        .expect("第一条来源的时间线应可读");
+    let second = store
+        .list_source_revisions("company-default", "src-share-b")
+        .expect("第二条来源的时间线应可读");
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1);
+    assert_eq!(first[0].digest, "sha256:shared");
+    assert_eq!(second[0].digest, "sha256:shared");
+    assert_ne!(
+        first[0].source_revision_id, second[0].source_revision_id,
+        "同摘要、不同来源必须是两个修订 ID"
+    );
+
+    // 观察端点回查用的就是这一步：按「跟踪项的来源 + 摘要」各自找到自己那一行，
+    // 而不是两条都指回同一个 ID。
+    assert_eq!(
+        store
+            .source_revision_id_for_digest("company-default", "dt-share-a", "sha256:shared")
+            .expect("回查应可读")
+            .as_deref(),
+        Some(first[0].source_revision_id.as_str())
+    );
+    assert_eq!(
+        store
+            .source_revision_id_for_digest("company-default", "dt-share-b", "sha256:shared")
+            .expect("回查应可读")
+            .as_deref(),
+        Some(second[0].source_revision_id.as_str())
+    );
+
+    // 反证口径：没登记过的摘要回查就是 `None`——端点据此把调用方给的值原样交下去，
+    // 由写入原语报 `SOURCE_REVISION_NOT_FOUND`，这里不替它挑一条别的修订。
+    assert_eq!(
+        store
+            .source_revision_id_for_digest("company-default", "dt-share-a", "sha256:absent")
+            .expect("回查应可读"),
+        None
     );
 }

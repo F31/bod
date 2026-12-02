@@ -851,6 +851,13 @@
               "null"
             ]
           },
+          "source_revision_id": {
+            "description": "这次导入登记的来源修订 ID（`dsr-…`）。命令没带摘要时不出现。\n\n观察端点的 `source_revision` 收的是修订 ID，不是摘要；回传这一格，\n调用方（含命令行）不必回库翻。与 `import-git` 回执同形。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "targets": {
             "items": {
               "$ref": "#/components/schemas/TargetCoverage"
@@ -1054,7 +1061,7 @@
             ]
           },
           "source_revision": {
-            "description": "显式来源修订（CLI / 工作台直填）。仅 `source_kind = connector` 时有意义。\n显式给出时优先于 `source.digest` / `source.object_id`。",
+            "description": "显式来源修订 ID（CLI / 工作台直填），形如 `dsr-…`，**不是内容摘要**。\n仅 `source_kind = connector` 时有意义，显式给出时优先于 `source.digest` /\n`source.object_id`。不给时按「该跟踪项的来源 + `source.digest`」回查\n（`source_revision_id_for_digest`）：摘要说明内容，不标识修订。",
             "type": [
               "string",
               "null"

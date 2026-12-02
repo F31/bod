@@ -248,6 +248,17 @@ pub trait TrackingWrite: Send + Sync {
         source_id: &str,
     ) -> Result<Option<String>, crate::store::StoreError>;
 
+    /// 按「跟踪项的来源 + 内容摘要」回查修订 ID（连接器观察只带摘要）。
+    ///
+    /// 修订 ID 不是摘要（[`crate::delivery_source::source_revision_id`]），所以端点不能
+    /// 拿摘要去撞 ID；回查落在库上，端点在两条路径（CLI 直连与宿主）上共用同一份实现。
+    fn source_revision_id_for_digest(
+        &self,
+        company_id: &str,
+        tracking_id: &str,
+        digest: &str,
+    ) -> Result<Option<String>, crate::store::StoreError>;
+
     fn import_git_commit(
         &self,
         request: &crate::git_commit_source::GitCommitImportRequest,
@@ -439,6 +450,17 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
         source_id: &str,
     ) -> Result<Option<String>, crate::store::StoreError> {
         self.with_store_mut(|store| store.tracking_id_for_source(company_id, source_id))
+    }
+
+    fn source_revision_id_for_digest(
+        &self,
+        company_id: &str,
+        tracking_id: &str,
+        digest: &str,
+    ) -> Result<Option<String>, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            store.source_revision_id_for_digest(company_id, tracking_id, digest)
+        })
     }
 
     fn import_git_commit(
@@ -1513,6 +1535,7 @@ fn import_artifact(
         created_targets: outcome.created_targets.clone(),
         gaps,
         source_id: outcome.source_id.clone(),
+        source_revision_id: outcome.source_revision_id.clone(),
         candidate_id: outcome.candidate_id.clone(),
         created_tracking: outcome.created_tracking,
         created_source: outcome.created_source,
@@ -1629,21 +1652,35 @@ fn record_observation(server: &HostServer, endpoint: EndpointRequest) -> Result<
         // 显式给优先：命令行上的 `--source-revision` 就是「这条观察依据哪一版来源」，
         // 不该再被 `source` 的字段覆盖。
         Some(revision) => Some(revision.to_string()),
-        None if source_kind == "connector" => body
-            .source
-            .digest
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                body.source
+        // 只带摘要的连接器观察：按「该跟踪项的来源 + 摘要」**回查**修订 ID。
+        // 修订 ID 是 `(公司, 来源, 内容指纹)` 的派生值，不是摘要——摘要一旦当 ID，
+        // 同一份内容挂在两条来源上就只能是两条修订里的一条，库里也找不到自己那一行。
+        None if source_kind == "connector" => {
+            let digest = body
+                .source
+                .digest
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            match digest {
+                Some(digest) => {
+                    let found = writer
+                        .source_revision_id_for_digest(&actor.company_id, &tracking_id, digest)
+                        .map_err(write_failed)?;
+                    // 查不到就把调用方给的摘要原样交下去，让写入原语报
+                    // `SOURCE_REVISION_NOT_FOUND`——替他挑一条别的修订，等于把
+                    // 「依据不存在」写成一条成立的观察。
+                    Some(found.unwrap_or_else(|| digest.to_string()))
+                }
+                None => body
+                    .source
                     .object_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
-                    .map(str::to_string)
-            }),
+                    .map(str::to_string),
+            }
+        }
         // 人工补证没有「来源修订」这一说：它的依据写在 `note` 里。
         None => None,
     };
@@ -3611,6 +3648,12 @@ pub struct DeliveryImportResponse {
     /// 来源 ID；只有定位、进了候选时缺省。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
+    /// 这次导入登记的来源修订 ID（`dsr-…`）。命令没带摘要时不出现。
+    ///
+    /// 观察端点的 `source_revision` 收的是修订 ID，不是摘要；回传这一格，
+    /// 调用方（含命令行）不必回库翻。与 `import-git` 回执同形。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision_id: Option<String>,
     /// 候选 ID；只在「只有定位、没有身份」时出现。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_id: Option<String>,
@@ -3762,8 +3805,10 @@ pub struct DeliveryObservationRequest {
     /// 显式给出时优先于从 `source` 派生的定位串。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<String>,
-    /// 显式来源修订（CLI / 工作台直填）。仅 `source_kind = connector` 时有意义。
-    /// 显式给出时优先于 `source.digest` / `source.object_id`。
+    /// 显式来源修订 ID（CLI / 工作台直填），形如 `dsr-…`，**不是内容摘要**。
+    /// 仅 `source_kind = connector` 时有意义，显式给出时优先于 `source.digest` /
+    /// `source.object_id`。不给时按「该跟踪项的来源 + `source.digest`」回查
+    /// （`source_revision_id_for_digest`）：摘要说明内容，不标识修订。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
     /// 委任（持续观察）ID。一次性补证不给。
@@ -7891,19 +7936,30 @@ mod tests {
             .to_string();
 
         // 来源修订由导入自己登记（§五 的缺口就在这一步）：这里只读回核对。
-        // 修订 ID 就是摘要本身——观察端点拿 `source.digest` 当 ID 去查，两边必须对齐。
-        port.with_store_mut(|store| {
-            let revisions = store.list_source_revisions("company-1", &source_id)?;
-            assert_eq!(revisions.len(), 1, "导入应登记恰好一条来源修订");
-            assert_eq!(revisions[0].source_revision_id, "sha256:v02");
-            assert_eq!(revisions[0].digest, "sha256:v02");
-            assert!(
-                revisions[0].version.is_empty(),
-                "导入只知道内容、不知道版本：不能拿摘要冒充版本"
-            );
-            Ok(())
-        })
-        .expect("来源修订应可读");
+        // 修订 ID 是 `(公司, 来源, 内容指纹)` 的派生值，**不是摘要**——下一步的部署观察
+        // 只带摘要，靠「来源 + 摘要」回查这一行，回查不到就差一位。
+        let revision_id: String = port
+            .with_store_mut(|store| {
+                let revisions = store.list_source_revisions("company-1", &source_id)?;
+                assert_eq!(revisions.len(), 1, "导入应登记恰好一条来源修订");
+                assert_eq!(revisions[0].digest, "sha256:v02");
+                assert!(
+                    revisions[0].source_revision_id.starts_with("dsr-"),
+                    "修订 ID 由来源派生：{}",
+                    revisions[0].source_revision_id
+                );
+                assert!(
+                    revisions[0].version.is_empty(),
+                    "导入只知道内容、不知道版本：不能拿摘要冒充版本"
+                );
+                Ok(revisions[0].source_revision_id.clone())
+            })
+            .expect("来源修订应可读");
+        assert_eq!(
+            imported["source_revision_id"].as_str(),
+            Some(revision_id.as_str()),
+            "导入回执要回传它登记的修订 ID（观察收的就是它）：{imported}"
+        );
 
         // ② 一件制品挂到一个客户。
         let version = get_json(&server, &tracking_id)["version"]
@@ -7975,6 +8031,23 @@ mod tests {
         assert_eq!(status, 200, "{recorded}");
         assert_eq!(recorded["recorded"], true, "{recorded}");
 
+        // 这条观察挂的是**派生 ID 那一行**，不是摘要：回查在写入之前完成，挂错了要么
+        // 直接 422（`SOURCE_REVISION_NOT_FOUND`），要么在关联表里指向不存在的修订。
+        let linked: i64 = port
+            .with_store_mut(|store| {
+                store
+                    .read_connection()
+                    .query_row(
+                        "SELECT COUNT(*) FROM delivery_observation_sources
+                          WHERE company_id = 'company-1' AND source_revision_id = ?1",
+                        [&revision_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("观察与来源修订的关联应可读");
+        assert_eq!(linked, 1, "部署观察应挂在那条派生 ID 的修订上");
+
         // ④ 两行直写事实（理由见函数文档）：CI 的验证结论、已受理的分发。
         let target_id: String = port
             .with_store_mut(|store| {
@@ -8029,7 +8102,9 @@ mod tests {
                             "url": "acme/web#318",
                             "observed_at": "2026-12-01T12:00:00Z"
                         },
-                        "source_revision": "sha256:v02",
+                        // 显式给的是**修订 ID**（① 读回来的那一行），不是摘要：
+                        // 摘要只是「内容什么样」，同一份内容可以挂在两条来源上。
+                        "source_revision": revision_id.as_str(),
                         "source_sequence": 2,
                         "kind": "rollback",
                         "revision": "art-old",
@@ -8115,8 +8190,9 @@ mod tests {
             entries[0]
         );
         assert_eq!(
-            entries[0]["previous_evidence_revision"], "sha256:v02",
-            "{}",
+            entries[0]["previous_evidence_revision"].as_str(),
+            Some(revision_id.as_str()),
+            "撤回记下的是当时依据的那一行修订（派生 ID，不是摘要）：{}",
             entries[0]
         );
 
@@ -8216,23 +8292,28 @@ mod tests {
             .to_string();
 
         // 来源修订由导入自己登记（§五 的缺口就在这里）。读回核对两件事：
-        // ID 必须是摘要本身（观察端点靠它认依据），版本必须为空（导入不知道版本）。
+        // ID 是 `(公司, 来源, 内容指纹)` 的派生值（**不是摘要**），版本必须为空。
         let source_id = imported["source_id"]
             .as_str()
             .expect("导入返回来源 ID")
             .to_string();
-        port.with_store_mut(|store| {
-            let revisions = store.list_source_revisions("company-1", &source_id)?;
-            assert_eq!(revisions.len(), 1, "导入应登记恰好一条来源修订");
-            assert_eq!(revisions[0].source_revision_id, "sha256:v01");
-            assert_eq!(revisions[0].digest, "sha256:v01");
-            assert!(
-                revisions[0].version.is_empty(),
-                "导入只知道内容、不知道版本：不能拿摘要冒充版本"
-            );
-            Ok(())
-        })
-        .expect("来源修订应可读");
+        let revision_id: String = port
+            .with_store_mut(|store| {
+                let revisions = store.list_source_revisions("company-1", &source_id)?;
+                assert_eq!(revisions.len(), 1, "导入应登记恰好一条来源修订");
+                assert_eq!(revisions[0].digest, "sha256:v01");
+                assert!(
+                    revisions[0].source_revision_id.starts_with("dsr-"),
+                    "修订 ID 由来源派生：{}",
+                    revisions[0].source_revision_id
+                );
+                assert!(
+                    revisions[0].version.is_empty(),
+                    "导入只知道内容、不知道版本：不能拿摘要冒充版本"
+                );
+                Ok(revisions[0].source_revision_id.clone())
+            })
+            .expect("来源修订应可读");
 
         // ② 来源与两个客户的关系：目标在导入那一步就建好了，这里补的是来源关联本身
         //    （带 digest 说明依据哪一版）。同一组目标重挂是幂等的，不重建行也不推进版本。
@@ -8330,8 +8411,9 @@ mod tests {
             "共享制品：两个客户依据同一版来源：{before}"
         );
         assert_eq!(
-            target_a_before["evidence_revision"], "sha256:v01",
-            "依据是导入登记的那一版来源：{target_a_before}"
+            target_a_before["evidence_revision"].as_str(),
+            Some(revision_id.as_str()),
+            "依据是导入登记的那一行修订（派生 ID），不是摘要：{target_a_before}"
         );
 
         // ⑤ 负责人侧：两条草稿、两次发送、两次分发。受理不算外调。

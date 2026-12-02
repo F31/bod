@@ -222,6 +222,7 @@ export interface DeliveryImportResponse {
   gaps?: Array<string>;
   replayed?: boolean;
   source_id?: string | null;
+  source_revision_id?: string | null;
   targets?: Array<TargetCoverage>;
   tracking_id: string;
 }

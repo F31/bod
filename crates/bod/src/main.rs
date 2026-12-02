@@ -150,7 +150,8 @@ pub(crate) const USAGE: &str = "\
       --connection <id> / --object-type <类型> / --provider-object-id <稳定 ID>  连接器来源的身份
       只给定位不给稳定 ID 时进「候选」，等负责人确认后才成为来源身份
       --digest <内容摘要>   给了就由导入顺带登记一条来源修订（连接器随后的部署观察
-      靠它认「依据哪一版」）；不给只登记身份，随后的连接器观察会被拒
+      靠它认「依据哪一版」），回执里的 source_revision_id 就是那一行的 ID
+      不给只登记身份，随后的连接器观察会被拒
       --target <客户>:<环境>[:<部署单元>]   可重复；导入声明这次交付覆盖谁，缺的建、有的不重建
       --title <标题> / --requirement <用户要求> / --owner <负责人>   缺省：标题取定位、负责人取导入者
       --correlation <id> / --decided-at <RFC3339>   审计用；缺省取宿主受理时刻
@@ -176,7 +177,8 @@ pub(crate) const USAGE: &str = "\
       --kind deployment|rollback|manual-evidence   必填：部署与回滚是两件不同的事实
       --observed-at <RFC3339>   必填，业务时间（来源时间）；不默认取现在——晚到补录不能记成今天
       --source-kind connector|manual|internal   缺省：人工补证=manual，部署/回滚=connector
-      --source-revision <来源修订>   声称 connector 时必填，否则「连接器观察」只是自报
+      --source-revision <修订 ID>   声称 connector 时必填（导入回执的 source_revision_id，
+      形如 dsr-…；内容摘要不是 ID），否则「连接器观察」只是自报
       --source-ref <定位> / --revision <部署修订> / --digest <摘要> / --artifact-revision <制品修订>
       --note <备注>   人工补证的授权范围与复验依据（空备注由写入原语拒绝）
       --delegation <委任 ID>   持续观察才给；到期/撤权/目标不符会拒绝，一次性补证不用给

@@ -4,8 +4,9 @@ use super::{SqliteStore, StoreError, UnitOfWork};
 use crate::authorization::{
     RecordAccess, ScopedRecord, StageAction, StageDecision, StageTarget, access_record,
 };
-use crate::canonical_json::length_prefixed_digest;
-use crate::delivery_source::{ImportSourceCommand, SourceRevisionRow, revision_fingerprint};
+use crate::delivery_source::{
+    ImportSourceCommand, SourceRevisionRow, revision_fingerprint, source_revision_id,
+};
 use crate::git_commit_source::{GitCommitImport, GitCommitSourceError, ResolvedCommit};
 use crate::repository_identity::RepositoryObservation;
 use crate::store::facts::StageFactsPort;
@@ -100,16 +101,15 @@ fn persist(
         .ok_or(GitCommitSourceError::SourceNotCreated)?;
     let version = format!("{}:{}", commit.object_format, commit.object_id);
     let fingerprint = revision_fingerprint(&version, &commit.content_sha256)?;
-    let source_revision_id = format!(
-        "dsr-{}",
-        length_prefixed_digest(&[
-            command.scope.company_id.as_str(),
-            source_id.as_str(),
-            fingerprint.as_str(),
-        ])
+    // 与 HTTP 导入共用同一条派生规则（`delivery_source::source_revision_id`）：
+    // 各写一份迟早漂移，漂移的表现是「同一来源的两条修订拿到两个 ID」。
+    let revision_id = source_revision_id(
+        command.scope.company_id.as_str(),
+        source_id.as_str(),
+        fingerprint.as_str(),
     );
     let appended = uow.append_source_revision(&SourceRevisionRow {
-        source_revision_id,
+        source_revision_id: revision_id,
         company_id: command.scope.company_id.as_str().into(),
         source_id,
         version,

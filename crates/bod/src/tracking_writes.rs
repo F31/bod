@@ -3053,8 +3053,8 @@ fn observation_rejection(
              本命令不会替你建目标：凭一条观察建客户记录，会把笔误变成承诺。"
         ),
         "OBSERVATION_CONNECTOR_WITHOUT_SOURCE" => {
-            "\n下一步：要么给 --source-revision <来源修订>（先 `bod sources --db <库>` 找到它），\
-             要么用 --source-kind manual 声明这是人工观察。"
+            "\n下一步：要么给 --source-revision <修订 ID>（导入回执里的 source_revision_id，\
+             形如 dsr-…；内容摘要不是 ID），要么用 --source-kind manual 声明这是人工观察。"
                 .to_string()
         }
         "DELIVERY_MANUAL_EVIDENCE_WITHOUT_NOTE" => {

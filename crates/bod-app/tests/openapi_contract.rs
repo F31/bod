@@ -401,6 +401,7 @@ fn product_schemas_match_what_the_types_serialize() {
             created_targets: vec!["dtg-1".to_string()],
             gaps: vec!["no-artifact-mapping".to_string()],
             source_id: Some("src-1".to_string()),
+            source_revision_id: Some("dsr-1".to_string()),
             candidate_id: None,
             created_tracking: true,
             created_source: true,
