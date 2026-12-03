@@ -1435,6 +1435,54 @@
         ],
         "type": "string"
       },
+      "DiagnosticPreview": {
+        "additionalProperties": false,
+        "description": "设置页展示的预览。所有字段都是固定文案或白名单键名，没有用户数据回填。",
+        "properties": {
+          "analytics_enabled": {
+            "description": "已开启的产品统计；关闭时队列不入新事件。",
+            "type": "boolean"
+          },
+          "black_box_boundary": {
+            "description": "第三方黑盒外联的观测边界。",
+            "type": "string"
+          },
+          "business_audit": {
+            "description": "业务审计的单独解释。",
+            "type": "string"
+          },
+          "destination": {
+            "description": "目的地展示值；空串表示未配置或不可外发。",
+            "type": "string"
+          },
+          "fields": {
+            "description": "请求体字段键名，按 [`ALLOWED_FIELDS`] 顺序。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "outbound_state": {
+            "description": "预览与外发的关系。",
+            "type": "string"
+          },
+          "possible_user_materials": {
+            "description": "可能包含的用户材料：当前白名单下为空。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "analytics_enabled",
+          "destination",
+          "fields",
+          "possible_user_materials",
+          "business_audit",
+          "black_box_boundary",
+          "outbound_state"
+        ],
+        "title": "DiagnosticPreview",
+        "type": "object"
+      },
       "DispatchAcceptRequest": {
         "additionalProperties": false,
         "description": "`POST /api/v1/delivery-tracking/{id}/dispatches` 的请求。\n\n跟踪项走路径而不是请求体：分发意图挂在一条具体跟踪项上，路径里写清楚，\n体里就不用再重复一遍、也不会出现「路径一个 ID、体里另一个」的歧义。\n\n其余八项是 P10 2.1 的绑定，缺任何一项都不落行。`actor_id` 不在体里：\n受理由本机主体发起，自报会让对外动作的归属可改写。",
@@ -4388,6 +4436,58 @@
           }
         ],
         "summary": "提交草稿发送意图（渠道结果另查）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/privacy/diagnostic-preview": {
+      "get": {
+        "description": "会话密钥 + 会话主体；只读预览，不写库、不入队列、不上传、不改判定",
+        "operationId": "get_api_v1_privacy_diagnostic_preview",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiagnosticPreview"
+                }
+              }
+            },
+            "description": "目的地、字段、可能包含的用户材料、业务审计解释与黑盒边界"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "读取诊断上传前的载荷预览",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }

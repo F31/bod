@@ -233,6 +233,9 @@ pub struct HostServer {
     /// 写宿主为 `true`；显式只读副本为 `false`。未装配产品接口时保持 `false`，
     /// 写请求仍走路由表（401），不冒充「只读副本拒绝」。
     accepts_product_writes: bool,
+    /// 启动时生效的隐私配置（切片 1 / 1.3）。只供设置页只读预览；
+    /// 本进程没有外发客户端，改变配置不会在这里产生网络请求。
+    privacy: crate::config::PrivacyConfig,
     /// 当前占用线程的 SSE 订阅数（ADR-0013 条件 A）。
     subscribers: crate::event_stream::SubscriberGauge,
 }
@@ -289,6 +292,7 @@ impl HostServer {
             stopping: AtomicBool::new(false),
             delivery: None,
             accepts_product_writes: false,
+            privacy: crate::config::PrivacyConfig::default(),
             subscribers: crate::event_stream::SubscriberGauge::new(),
         };
         write_descriptor(descriptor_path, &server.descriptor)?;
@@ -358,6 +362,17 @@ impl HostServer {
     /// 本进程是否受理产品写请求。只读副本为 `false`。
     pub fn accepts_product_writes(&self) -> bool {
         self.accepts_product_writes
+    }
+
+    /// 用启动时生效的配置装配隐私口径。只影响预览，不触发外发。
+    pub fn with_privacy(mut self, privacy: &crate::config::PrivacyConfig) -> Self {
+        self.privacy = privacy.clone();
+        self
+    }
+
+    /// 当前生效的隐私配置，供设置页只读预览。
+    pub fn privacy_config(&self) -> &crate::config::PrivacyConfig {
+        &self.privacy
     }
 
     /// 并发 SSE 订阅计数。`run` 会消耗 `self`，观测方在启动前 `clone` 这一份。

@@ -13,6 +13,8 @@ import { onMounted, ref, shallowRef } from "vue";
 import AssignmentScreen from "./screens/AssignmentScreen.vue";
 import DecisionScreen from "./screens/DecisionScreen.vue";
 import DeliverableScreen from "./screens/DeliverableScreen.vue";
+import { SettingsScreen } from "./settings.js";
+import type { DiagnosticPreview } from "./generated/api.js";
 import { createClient, describeError } from "./api.js";
 import type { HostClient } from "./api.js";
 import { connectBridge } from "./bridge.js";
@@ -21,7 +23,7 @@ import { closeOutcome, describe, parseCloseAction } from "./connection.js";
 import type { ConnectionState } from "./connection.js";
 
 type Phase = "loading" | "no-bridge" | "failed" | "ready";
-type Tab = "assign" | "decisions" | "deliverables";
+type Tab = "assign" | "decisions" | "deliverables" | "settings";
 
 const phase = ref<Phase>("loading");
 const tab = ref<Tab>("assign");
@@ -34,7 +36,25 @@ const tabs: { id: Tab; label: string }[] = [
   { id: "assign", label: "交办" },
   { id: "decisions", label: "待我决定" },
   { id: "deliverables", label: "交付物" },
+  { id: "settings", label: "数据与连接" },
 ];
+
+/** 预览是只读的：切换页面只拉一次 GET，没有任何上传按钮或自动外发。 */
+const preview = shallowRef<DiagnosticPreview | null>(null);
+
+async function selectTab(next: Tab) {
+  tab.value = next;
+  if (next !== "settings" || preview.value || problem.value) return;
+  const current = client.value;
+  if (!current) return;
+  try {
+    preview.value = await current.get<DiagnosticPreview>(
+      "/api/v1/privacy/diagnostic-preview",
+    );
+  } catch (error) {
+    problem.value = describeError(error);
+  }
+}
 
 function toState(raw: RawConnectionStatus): ConnectionState {
   return {
@@ -93,7 +113,7 @@ onMounted(async () => {
         :key="item.id"
         type="button"
         :class="{ active: tab === item.id }"
-        @click="tab = item.id"
+        @click="selectTab(item.id)"
       >
         {{ item.label }}
       </button>
@@ -103,6 +123,8 @@ onMounted(async () => {
       <AssignmentScreen v-if="tab === 'assign' && client" :client="client" />
       <DecisionScreen v-else-if="tab === 'decisions' && client" :client="client" />
       <DeliverableScreen v-else-if="tab === 'deliverables' && client" :client="client" />
+      <SettingsScreen v-else-if="tab === 'settings' && preview" :preview="preview" />
+      <p v-else-if="tab === 'settings'" class="card inactive">正在读取诊断预览；本页只读取，不上传。</p>
     </template>
     <p v-else-if="phase === 'loading'" class="card inactive">正在连接宿主…</p>
     <p v-else class="card inactive">

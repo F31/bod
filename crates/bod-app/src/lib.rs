@@ -54,6 +54,8 @@ pub mod delivery_verification;
 pub mod delivery_write;
 pub mod descriptor_schema;
 pub mod desktop_lifecycle;
+/// 诊断上传前的载荷预览与请求准备（切片 1 / 1.3）。只准备、不外发。
+pub mod diagnostic_preview;
 pub mod drill;
 pub mod durable_process;
 pub mod effect_reconciliation;
@@ -100,6 +102,7 @@ pub mod openapi;
 pub mod openspec_integration;
 pub mod perf_probe;
 pub mod protocol_reliability;
+pub mod purpose_manifest;
 pub mod readonly_api;
 pub mod rebuild_precheck;
 pub mod recovery_models;

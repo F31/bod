@@ -716,6 +716,32 @@ fn read_tracking(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply
     Ok(Reply::ok(value))
 }
 
+/// `GET /api/v1/privacy/diagnostic-preview`（切片 1 / 1.3）。
+///
+/// 只读装配当前隐私口径和白名单字段：不写库、不入统计队列、不产生网络请求。
+/// 预览里没有用户资料，因此不需要项目授权，但仍要求会话主体装配完成，
+/// 与产品接口其余 GET 同口径拒绝未装配宿主。
+fn read_diagnostic_preview(
+    server: &HostServer,
+    _endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+
+    if server.delivery_actor().is_none() {
+        return Err(deny(RecordRejection::ApiDenied));
+    }
+    let sample = crate::store::analytics::AnalyticsEvent {
+        category: "diagnostic",
+        component: "host",
+        outcome: "preview",
+        duration_ms: 0,
+    };
+    json_ok(&crate::diagnostic_preview::build_preview(
+        server.privacy_config(),
+        &sample,
+    ))
+}
+
 const WORKBENCH_PROJECT_QUERY: &[QueryParam] = &[QueryParam {
     name: "project_id",
     description: "限定到该项目；缺省为当前主体全部可见项目的汇总",
@@ -2709,6 +2735,27 @@ fn deactivate_release_operator(
 
 /// §11 的写操作加上 dispatch 与更正。顺序与规格 §11 接口表一致，dispatch 接在 send 之后。
 static ROUTES: &[Route<HostServer>] = &[
+    Route {
+        method: Method::Get,
+        pattern: "/api/v1/privacy/diagnostic-preview",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；只读预览，不写库、不入队列、不上传、不改判定",
+        contract: Contract {
+            summary: "读取诊断上传前的载荷预览",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "目的地、字段、可能包含的用户材料、业务审计解释与黑盒边界",
+                Some(ContractBody::json(
+                    "DiagnosticPreview",
+                    crate::openapi::schema_of::<crate::diagnostic_preview::DiagnosticPreview>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: read_diagnostic_preview,
+    },
     Route {
         method: Method::Get,
         pattern: "/api/v1/projects/{id}/resume",
@@ -7047,6 +7094,40 @@ mod tests {
                 .unwrap_or(0)
         ));
         HostServer::bind("127.0.0.1:0", &descriptor, 0).expect("应可绑定")
+    }
+
+    #[test]
+    fn diagnostic_preview_is_read_only_and_whitelisted() {
+        let store = crate::store::SqliteStore::in_memory(&crate::config::BodConfig::default())
+            .expect("内存库应可打开");
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store));
+        let server = bind_host("privacy-preview")
+            .with_delivery(port.clone(), actor("user-dev"))
+            .with_privacy(&crate::config::PrivacyConfig {
+                product_analytics_enabled: false,
+                analytics_endpoint: "https://user:pw@diag.example.test/collect?token=secret"
+                    .to_string(),
+            });
+        let endpoint = EndpointRequest {
+            request: crate::http_router::Request::new("GET", "/api/v1/privacy/diagnostic-preview"),
+            params: Vec::new(),
+        };
+        let (status, view) =
+            json_of(read_diagnostic_preview(&server, endpoint).expect("预览应可读"));
+        assert_eq!(status, 200);
+        assert_eq!(view["destination"], "diag.example.test");
+        assert_eq!(view["fields"].as_array().map(Vec::len), Some(4));
+        assert_eq!(view["analytics_enabled"], false);
+        let text = serde_json::to_string(&view).expect("响应可序列化");
+        assert!(
+            crate::diagnostic_preview::forbidden_hits(&text).is_empty(),
+            "响应泄露无权字段: {text}"
+        );
+        let state = port
+            .with_store_mut(|s| Ok(s.analytics_status("company-default")))
+            .expect("读统计状态应成功");
+        assert_eq!(state.pending, 0, "看预览不得入队");
+        assert_eq!(state.sent_count, 0, "看预览不得产生发送记录");
     }
 
     fn covered_writable(

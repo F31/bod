@@ -8,6 +8,8 @@
 //! 边界：`Connection` 由结构体独占，不跨线程共享可变引用；异步层用有界写请求
 //! 队列把命令送进单一写线程（§37.5）。不在事务内执行网络、Agent 或人工等待。
 
+/// 产品统计开关与独立待发队列（PRIV-T1），与业务 Outbox 物理分离。
+pub mod analytics;
 pub mod artifact;
 pub mod audit;
 pub mod bootstrap;
@@ -176,6 +178,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/055_merge_queue_artifact_acceptances.sql"),
     include_str!("../migrations/056_merge_queue_ticket_redemptions.sql"),
     include_str!("../migrations/057_host_runtime.sql"),
+    include_str!("../migrations/058_analytics_privacy.sql"),
 ];
 
 /// 与 `MIGRATIONS` 一一对应的文件名，供迁移登记与 checksum 校验使用。
@@ -248,6 +251,7 @@ pub const MIGRATION_NAMES: &[&str] = &[
     "056_merge_queue_ticket_redemptions.sql",
     // 057 是切片 1 写宿主世代：锁文件在库外，本表一行一个 Company 的 epoch。
     "057_host_runtime.sql",
+    "058_analytics_privacy.sql",
 ];
 
 /// 已编译进二进制的迁移脚本（文件名 → SQL 正文）。

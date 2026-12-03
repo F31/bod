@@ -144,11 +144,13 @@ fn sequence(app: &AppHandle<Wry>, deadline: Instant, steps: &mut Vec<Value>) -> 
                     .collect()
             })
             .unwrap_or_default();
-        let expected = ["交办", "待我决定", "交付物"];
+        // 切片 1 / 1.3 起「数据与连接」是第四个一级入口；它是只读预览，
+        // 不能因为多了一个 tab 就把桌面三屏回归说成通过——这里显式核对四项。
+        let expected = ["交办", "待我决定", "交付物", "数据与连接"];
         if tabs.iter().map(String::as_str).eq(expected) {
             Ok(json!({"tabs": tabs, "state": ready["state"]}))
         } else {
-            Err(format!("三个入口与预期不符：{tabs:?}"))
+            Err(format!("四个入口与预期不符：{tabs:?}"))
         }
     });
 

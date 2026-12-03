@@ -2088,6 +2088,7 @@ fn serve(flags: &[String]) -> Result<String, String> {
     let feed = std::sync::Arc::new(bod_app::event_stream::MemoryFeed::with_capacity(1024));
     let mut server = HostServer::bind_with_feed(&listen, &descriptor_path, now_ms(), feed.clone())
         .map_err(|err| format!("宿主启动失败：{err}"))?;
+    server = server.with_privacy(&config.privacy);
     // 描述文件是**就绪凭证**：写出之后任何启动步骤失败，都必须把它撤掉。
     // 留在盘上就等于对外声称「这个地址在服务」，而实际连接会被拒（Windows 上是 10061）——
     // 消费方（spawner、测试、别的守护进程）只能看到一个说谎的文件。

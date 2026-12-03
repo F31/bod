@@ -681,6 +681,10 @@ const MIGRATION_TABLES: &[(&str, &[&str])] = &[
         &["merge_queue_ticket_redemptions"],
     ),
     ("057_host_runtime.sql", &["host_runtime"]),
+    (
+        "058_analytics_privacy.sql",
+        &["analytics_settings", "analytics_queue"],
+    ),
 ];
 
 fn inspect_migration_tables<'a>(sql: &str, required: &'a [&str]) -> (Vec<&'a str>, Vec<String>) {

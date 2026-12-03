@@ -48,6 +48,7 @@ delivery_verification	live
 delivery_write	live
 descriptor_schema	live
 desktop_lifecycle	orphan
+diagnostic_preview	live
 drill	live
 durable_process	live
 effect_reconciliation	orphan
@@ -94,6 +95,7 @@ openapi	live
 openspec_integration	live
 perf_probe	live
 protocol_reliability	live
+purpose_manifest	live
 readonly_api	test_only
 rebuild_precheck	live
 recovery_models	live

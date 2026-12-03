@@ -23,6 +23,8 @@
     "src/screen32.ts",
     "src/screen32.test.ts",
     "src/screen33.ts",
-    "src/screen33.test.ts"
+    "src/screen33.test.ts",
+    "src/settings.ts",
+    "src/settings.test.ts"
   ]
 }

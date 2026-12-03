@@ -36,6 +36,10 @@ pub const SECTION_FIELDS: &[(&str, &[&str])] = &[
     ),
     ("cache", &["max_entries", "max_bytes", "probe_ttl_seconds"]),
     ("reliability", &["minimum_retry_window_hours"]),
+    (
+        "privacy",
+        &["product_analytics_enabled", "analytics_endpoint"],
+    ),
 ];
 
 /// 字段元数据：类型、默认值、语义。explain 与 schema 输出均以本表为唯一来源。
@@ -150,6 +154,18 @@ pub const FIELD_DOCS: &[FieldDoc] = &[
         default: "168",
         semantics: "与对端协商的重投窗口下界；实际保留取已承诺窗口、活跃工作与未决风险所需的最大值，168 小时到期不删除 Unknown 去重（§37.14）。",
     },
+    FieldDoc {
+        path: "privacy.product_analytics_enabled",
+        ty: "bool",
+        default: "false",
+        semantics: "产品统计默认关闭；关闭时停止新事件并清空待发统计队列，与业务 Outbox 分开标记，不影响业务证据账本（规范 §二之六、PRIV-T1）。",
+    },
+    FieldDoc {
+        path: "privacy.analytics_endpoint",
+        ty: "string",
+        default: "",
+        semantics: "产品统计上报端点；空表示不发送，分支构建缺省不回退到发行方端点，认证信息不用于生成统计身份（§4.9、PRIV-T1）。",
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -259,6 +275,13 @@ pub struct ReliabilityConfig {
     pub minimum_retry_window_hours: u64,
 }
 
+/// 产品统计与诊断的发布边界。默认值即 PRIV-T1 的洁净安装口径。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrivacyConfig {
+    pub product_analytics_enabled: bool,
+    pub analytics_endpoint: String,
+}
+
 /// 生效配置。所有字段的默认值均来自 §37.14，见 [`FIELD_DOCS`]。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BodConfig {
@@ -268,6 +291,7 @@ pub struct BodConfig {
     pub queue: QueueConfig,
     pub cache: CacheConfig,
     pub reliability: ReliabilityConfig,
+    pub privacy: PrivacyConfig,
 }
 
 // 原始片段用 Option 表达“未出现”，避免 serde 字段级 default 使用类型零值
@@ -321,6 +345,13 @@ struct RawReliabilityConfig {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawPrivacyConfig {
+    product_analytics_enabled: Option<bool>,
+    analytics_endpoint: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawBodConfig {
     server: Option<RawServerConfig>,
     desktop: Option<RawDesktopConfig>,
@@ -328,6 +359,7 @@ struct RawBodConfig {
     queue: Option<RawQueueConfig>,
     cache: Option<RawCacheConfig>,
     reliability: Option<RawReliabilityConfig>,
+    privacy: Option<RawPrivacyConfig>,
 }
 
 impl BodConfig {
@@ -397,6 +429,14 @@ impl BodConfig {
             .and_then(|section| section.minimum_retry_window_hours)
         {
             out.reliability.minimum_retry_window_hours = v;
+        }
+        if let Some(section) = raw.privacy {
+            if let Some(v) = section.product_analytics_enabled {
+                out.privacy.product_analytics_enabled = v;
+            }
+            if let Some(v) = section.analytics_endpoint {
+                out.privacy.analytics_endpoint = v;
+            }
         }
         out
     }
@@ -486,6 +526,10 @@ impl BodConfig {
             "reliability.minimum_retry_window_hours" => {
                 self.reliability.minimum_retry_window_hours.to_string()
             }
+            "privacy.product_analytics_enabled" => {
+                self.privacy.product_analytics_enabled.to_string()
+            }
+            "privacy.analytics_endpoint" => self.privacy.analytics_endpoint.clone(),
             _ => return None,
         };
         Some(value)
@@ -519,6 +563,21 @@ impl std::error::Error for ConfigError {}
 pub struct LoadedConfig {
     pub config: BodConfig,
     pub overridden: BTreeSet<String>,
+}
+
+/// 用途清单自洽是配置生效的前置条件：清单九列不全或产品统计默认非关闭时，
+/// 配置不得生效，避免「声明与实现脱节」被启动掩盖。
+pub fn validate_purpose_manifest() -> Result<(), ConfigError> {
+    crate::purpose_manifest::validate().map_err(|errors| {
+        ConfigError::Invalid(format!(
+            "用途清单不完整: {}",
+            errors
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ))
+    })
 }
 
 /// 片段校验：未知 section/字段必须在合并前被拒绝，同时收集覆盖路径。
@@ -638,7 +697,15 @@ mod tests {
         assert_eq!(c.cache.max_bytes, 8_388_608);
         assert_eq!(c.cache.probe_ttl_seconds, 30);
         assert_eq!(c.reliability.minimum_retry_window_hours, 168);
-        assert_eq!(FIELD_DOCS.len(), 17);
+        assert!(
+            !c.privacy.product_analytics_enabled,
+            "洁净安装默认关闭产品统计"
+        );
+        assert_eq!(
+            c.privacy.analytics_endpoint, "",
+            "缺省端点为空，不回退发行方"
+        );
+        assert_eq!(FIELD_DOCS.len(), 19);
     }
 
     #[test]
@@ -718,6 +785,27 @@ mod tests {
     fn malformed_toml_is_reported_as_parse_error() {
         let err = load_from_str("[server\nlisten = 1").expect_err("语法错误必须被拒绝");
         assert!(matches!(err, ConfigError::Parse(_)), "实际错误: {err}");
+    }
+
+    #[test]
+    fn privacy_defaults_are_closed_and_explicit_override_is_tracked() {
+        let clean = load_from_str("").expect("空片段应通过");
+        assert!(!clean.config.privacy.product_analytics_enabled);
+        assert_eq!(clean.config.privacy.analytics_endpoint, "");
+
+        let text = "[privacy]\nproduct_analytics_enabled = true\nanalytics_endpoint = \"https://example.invalid\"\n";
+        let loaded = load_from_str(text).expect("合法 privacy 片段应通过");
+        assert!(loaded.config.privacy.product_analytics_enabled);
+        assert_eq!(
+            loaded.config.privacy.analytics_endpoint,
+            "https://example.invalid"
+        );
+        assert!(
+            loaded
+                .overridden
+                .contains("privacy.product_analytics_enabled")
+        );
+        assert!(loaded.overridden.contains("privacy.analytics_endpoint"));
     }
 
     #[test]
