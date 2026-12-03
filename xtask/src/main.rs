@@ -4,6 +4,7 @@
 //! - `verify --stage P0`：G-1 依赖方向守卫 + G-1b 前端依赖 + G-1c 工作台 DTO 漂移
 //!   + G-1d 手抄契约类型 + G-1e 桥接白名单 + G-1f 出口结论 + AGENTS.md 存在性校验。
 //! - `workbench-dto [--check]`：从契约生成工作台 TypeScript 类型，或只查漂移。
+//! - `purpose-check [--check]`：校验数据用途清单并生成随版本报告，或只查报告漂移。
 //! - `migration-check`：校验全部迁移（D1 领域 + D2 队列）含必需表且不含破坏性 DDL。
 //! - `bench`：跑 P7 容量基线（`perf_probe::run`），输出 Markdown，可选写文件。
 //! - `--self-test`：违例注入测试，证明守卫确实能阻断违例（不是永远返回通过）。
@@ -25,6 +26,7 @@ mod bridge_guard;
 mod cross_check;
 mod exit_guard;
 mod impact_sample;
+mod purpose_check;
 mod reach;
 mod revalidate;
 mod workbench_dto;
@@ -1378,6 +1380,9 @@ fn print_help() {
     println!(
         "  workbench-dto [--check]                  从 verification/openapi.json 生成工作台 DTO（--check 只查漂移）"
     );
+    println!(
+        "  purpose-check [--check]                  校验用途清单并生成 verification/reports/privacy-purposes-<版本>.md（--check 只查漂移）"
+    );
     println!("  --self-test         违例注入自测");
 }
 
@@ -1776,6 +1781,7 @@ fn main() -> ExitCode {
         [cmd, rest @ ..] if cmd == "impact" => impact(rest),
         [cmd, rest @ ..] if cmd == "revalidate" => revalidate(rest),
         [cmd, rest @ ..] if cmd == "workbench-dto" => workbench_dto::run(&root, rest),
+        [cmd, rest @ ..] if cmd == "purpose-check" => purpose_check::run(&root, rest),
         [cmd, rest @ ..] if cmd == "archive-plan" => archive_plan::run(&root, rest),
         [cmd, rest @ ..] if cmd == "archive-admit" => archive_admit::run(&root, rest),
         [cmd, rest @ ..] if cmd == "archive-stage" => archive_stage::run(&root, rest),

@@ -260,6 +260,7 @@ pub(crate) const USAGE: &str = "\
   bod serve --db <path>            可写挂载既有业务库并取写锁；同一库第二份写 serve 被拒
   bod serve --db <path> --readonly 只读挂载既有库：不取写锁、不改 epoch，可与写宿主并存；产品写入被拒
   bod serve --company <id>         产品接口使用的公司（默认 company-default）
+  bod serve --config <path>        读取 TOML 配置（未给时用内置默认；文件不合法则拒绝启动）
   bod serve --bootstrap-admin      把公司范围 ManageScope 授给本机账户（只成功一次；不接受主体参数）
   bod serve --json                 就绪后输出机器可读的一行（不含任何令牌）
   bod --help                       显示本帮助
@@ -364,6 +365,22 @@ fn adapter_or_err() -> Result<bod_app::local_process::LocalProcessAdapter, Strin
 
 fn read_config_file(path: &str) -> Result<String, String> {
     fs::read_to_string(path).map_err(|err| format!("无法读取配置文件 {path}: {err}"))
+}
+
+/// `bod serve --config` 的加载：未给文件时用内置默认；给了却读不通就拒绝启动。
+///
+/// 抽成函数是为了让「配置文件真的接到宿主启动」有一条能跑的断言——
+/// 仅仅在 `serve` 里写一句 `load_from_str` 而没人测，等于又一次声明。
+fn load_serve_config(path: Option<&str>) -> Result<BodConfig, String> {
+    match path {
+        Some(path) => {
+            let text = read_config_file(path)?;
+            load_from_str(&text)
+                .map(|loaded| loaded.config)
+                .map_err(|err| format!("配置文件 {path} 不生效，拒绝启动：{err}"))
+        }
+        None => Ok(BodConfig::default()),
+    }
 }
 
 fn run(args: &[String]) -> Result<String, String> {
@@ -1984,6 +2001,7 @@ fn serve(flags: &[String]) -> Result<String, String> {
     let mut descriptor_path: Option<std::path::PathBuf> = None;
     let mut db: Option<std::path::PathBuf> = None;
     let mut company: Option<String> = None;
+    let mut config_path: Option<String> = None;
     let mut json = false;
     let mut readonly = false;
     let mut bootstrap_admin = false;
@@ -2016,6 +2034,13 @@ fn serve(flags: &[String]) -> Result<String, String> {
                     .get(index + 1)
                     .ok_or_else(|| "--company 需要一个公司 ID".to_string())?;
                 company = Some(value.clone());
+                index += 2;
+            }
+            "--config" => {
+                let value = flags
+                    .get(index + 1)
+                    .ok_or_else(|| "--config 需要一个 TOML 文件路径".to_string())?;
+                config_path = Some(value.clone());
                 index += 2;
             }
             "--json" => {
@@ -2054,7 +2079,10 @@ fn serve(flags: &[String]) -> Result<String, String> {
         );
     }
 
-    let config = BodConfig::default();
+    // 配置只从 `--config` 显式给出；未给时用内置默认（与 `bod config explain` 同源）。
+    // 给了却读不通就拒绝启动：配置写错却被静默当作「照默认跑」，会让
+    // privacy 这类「声明关闭」的段看起来生效、实际从未被读过。
+    let config = load_serve_config(config_path.as_deref())?;
     // CR-002：诊断日志装到 stderr（stdout 留给就绪行与命令结果）。
     // 装不上只报告，不让宿主拒绝启动——日志参数错不该等于服务起不来。
     if let Err(err) = bod_app::telemetry::init_from_env() {
@@ -3559,6 +3587,39 @@ mod tests {
         let err = run(&args).expect_err("未知字段必须被拒绝");
         assert!(err.contains("server.auth_require"), "实际错误: {err}");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn serve_config_file_actually_reaches_the_loaded_config() {
+        // 这条测的是 `serve` 用的同一个函数：只写一句 `load_from_str` 而没人测，
+        // 「privacy 段已接到启动」就还是声明。
+        let path = temp_config(
+            "[privacy]\nproduct_analytics_enabled = true\nanalytics_endpoint = \"https://example.invalid/collect\"\n",
+        );
+        let loaded = load_serve_config(Some(&path.to_string_lossy())).expect("合法配置应加载");
+        assert!(loaded.privacy.product_analytics_enabled);
+        assert_eq!(
+            loaded.privacy.analytics_endpoint,
+            "https://example.invalid/collect"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn serve_config_file_with_unknown_field_refuses_to_start() {
+        let path = temp_config("[privacy]\nproduct_analytics_enabld = true\n");
+        let err = load_serve_config(Some(&path.to_string_lossy()))
+            .expect_err("未知字段必须拒绝启动，不能静默忽略后照默认跑");
+        assert!(err.contains("不生效，拒绝启动"), "实际错误: {err}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn serve_without_config_keeps_the_builtin_defaults() {
+        let config = load_serve_config(None).expect("未给文件时用内置默认");
+        assert_eq!(config, BodConfig::default());
+        assert!(!config.privacy.product_analytics_enabled);
+        assert!(config.privacy.analytics_endpoint.is_empty());
     }
 
     #[test]

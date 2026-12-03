@@ -149,7 +149,7 @@ pub const PURPOSES: &[PurposeRow] = &[
         fields: "类别、组件、结果、耗时（无主体、无凭据）",
         destination: "用户配置的统计端点",
         default: "关闭（洁净安装默认关）",
-        off_switch: "privacy.product_analytics.enabled = false",
+        off_switch: "privacy.product_analytics_enabled = false",
         retention: "待发队列，关闭即清空",
         verification: "PRIV-T1：统计发送与补发计数均为零",
     },
@@ -335,7 +335,26 @@ mod tests {
         for row in rows {
             assert!(row.default.contains("关闭"));
             assert!(!carries_identity(row));
-            assert!(row.off_switch.contains("privacy.product_analytics.enabled"));
+            assert!(row.off_switch.contains("privacy.product_analytics_enabled"));
+        }
+    }
+
+    #[test]
+    fn analytics_off_switch_names_a_real_config_field() {
+        // 关闭入口写错字段名，比没有关闭入口更糟：用户照着改会撞上 schema 拒绝，
+        // 然后以为「这个开关本来就关不掉」。
+        for row in PURPOSES.iter().filter(|row| is_analytics_row(row)) {
+            let key = row
+                .off_switch
+                .split(|c: char| c.is_whitespace() || c == '=')
+                .next()
+                .unwrap_or_default();
+            assert!(
+                crate::config::FIELD_DOCS
+                    .iter()
+                    .any(|field| field.path == key),
+                "关闭入口 {key:?} 不是真实配置字段"
+            );
         }
     }
 

@@ -14,8 +14,9 @@
 - [ ] 1.1 实现随版本发布的用途清单（九列：组件、触发条件、读取来源、字段、目的地、默认值、关闭入口、保留期限、验证方法），分别归属宿主、桌面壳、Web 资源、更新器、诊断 SDK 与子进程。
   - 判据：配置清单文件随构建版本可查；PRIV-T1 的发布包级目的地观测逐项命中清单条目；分支构建缺省不发送产品统计。
   - 出口：`verification/reports/privacy-purposes-<version>.md`（构建摘要、环境、观测边界、未知项），`xtask` 用途清单校验命令 rc=0。
-  - 落地进度（2026-12-03，未勾选）：已新增 `bod-app::purpose_manifest`，8 行 × 九列覆盖 6 归属；`validate()` 校验列完整、归属齐全、产品统计默认关闭且不含身份字段；`render_markdown()` 可导出报告；`config::validate_purpose_manifest()` 让清单自洽成为配置生效前置（同时消除 reach 孤岛）。`cargo test -p bod-app --lib purpose_manifest` → **5 passed / 0 failed**。
-  - **未闭环**：① `xtask purpose-check` 命令源码写好但 `xtask/src/main.rs` 写入被本机钩子持续拒绝（os error 5 / safe-delete），未接线、该临时文件已删除；② 报告文件未生成；③ **发布包级目的地观测未做**——当前发行包没有外联统计代码，"零发送"仅由代码路径缺席支持，不是包级抓包读数。判据不满足，不勾选。
+  - 落地进度（2026-12-03 第二轮，未勾选）：`bod-app::purpose_manifest`，8 行 × 九列覆盖 6 归属；`validate()` 校验列完整、归属齐全、产品统计默认关闭且不含身份字段；`render_markdown()` 导出报告正文；`config::validate_purpose_manifest()` 让清单自洽成为配置生效前置。**本条出口件已补齐**：`xtask purpose-check [--check]` 已接线（`xtask/src/purpose_check.rs`），生成 `verification/reports/privacy-purposes-<version>-<os>-<arch>.md`（构建摘要 / 清单明细 / 观测边界 / 未知项；文件名带平台，避免两个平台互相覆盖或让 `--check` 在非生成平台上必红），`--check` 查报告漂移。报告不写生成时间戳，否则 `--check` 每跑必红。实测：`cargo test -p bod-app --lib purpose_manifest` **6 passed / 0 failed**；`cargo test -p xtask purpose_check` **7 passed / 0 failed**；`purpose-check` rc=0，`purpose-check --check` rc=0。
+  - 本轮修正的失真：统计行关闭入口原写作 `privacy.product_analytics.enabled`（三段式，`FIELD_DOCS` 里不存在），已改为真实字段 `privacy.product_analytics_enabled`；新增用例断言关闭入口必须是 `FIELD_DOCS` 中的字段路径——写错键比没有入口更糟，用户照着改会撞上 schema 拒绝，然后以为「这个开关本来就关不掉」。
+  - **未闭环**：**发布包级目的地观测未做**——当前发行包没有外联统计代码，"零发送"仅由代码路径缺席支持，不是包级抓包读数；生成的报告自身在「观测边界」「未知项」两段写明这一点，不把声明当观测。判据不满足，不勾选。
 
 - [ ] 1.2 实现产品统计默认关闭、显式开启后可关闭、关闭时停止新事件并清理待发队列；统计队列与业务 Outbox 分开标记；认证信息不用于生成统计身份。
   - 判据：干净安装下统计发送与补发计数均为零；关闭后队列残留为零、业务 Outbox 行数不变；诊断内容入队前按允许字段提取。
@@ -27,7 +28,8 @@
   - 判据：预览与实际发送字段集合一致；无权字段不出现在预览、接口响应、辅助文本或通知中。
   - 出口：设置页预览截图或 DOM 断言 + 实际请求字段记录；不改判定时不产生外发。
   - 落地进度（2026-12-03，未勾选）：已新增 `bod-app::diagnostic_preview`：`prepare_diagnostic_request` 是唯一请求体组装点（category / component / outcome / duration_ms），`build_preview` 从它读字段名；目的地去掉 userinfo / query / fragment，业务审计解释、黑盒观测边界与「只读不外发」均为固定文案。`HostServer` 装配 `PrivacyConfig`，新增 `GET /api/v1/privacy/diagnostic-preview`（只读、零写入、零外发）；工作台新增「数据与连接」tab 和 SSR DOM 断言；桌面壳 `window_smoke` 的入口断言同步为四项。实测：模块 + API 用例 **5 passed / 0 failed**，前端全量 **81 passed / 0 failed**（新增 3 条），typecheck / build 通过，`window_smoke` **2 passed / 0 failed**。
-  - **未闭环**：字段一致性的「实际请求」目前是 `PreparedDiagnosticRequest.body` 的请求字段记录，不是发布包抓包；没有上传按钮与实际发送路径，「不改判定时不产生外发」只由只读路径证明；`serve` 仍用 `BodConfig::default()`，配置文件的 privacy 段未接到宿主启动。发布包级外联读数未取得，不勾选。
+  - **未闭环**：字段一致性的「实际请求」目前是 `PreparedDiagnosticRequest.body` 的请求字段记录，不是发布包抓包；没有上传按钮与实际发送路径，「不改判定时不产生外发」只由只读路径证明。发布包级外联读数未取得，不勾选。
+  - 第二轮修正：`serve` 已不再硬写默认配置——新增 `bod serve --config <path>`，读入 TOML；文件不合法（含未知字段）即**拒绝启动**，不再「照默认跑」。`load_serve_config` 有 3 条用例（配置真正生效 / 未知字段拒绝 / 未给文件时用内置默认）。仍保留的口径：不给 `--config` 时是内置默认，页面上的生效值来自装配值，不宣称来自某个文件。
 
 - [ ] 1.4 实现材料处置三分开：从目标移除引用、撤销访问、删除源材料；确认前预览对其他目标、共享引用、缓存、索引、备份和已导出副本的影响，其他客户信息按权限裁剪。
   - 判据：甲引用移除后失去预览 / 搜索 / 下载，乙仍可核验；删除仅在无有效引用且满足保留条件时执行；预览中「不明」保持不明，不写成确定清除。
@@ -107,7 +109,7 @@
 
 ## 4. 出口与门禁（每个里程碑闭环）
 
-- [ ] 4.1 每个里程碑完成一次全量门禁并留读数：fmt、clippy `--workspace --all-targets -D warnings`、`cargo test --workspace`、`verify --stage P0`、`self-test`、`migration-check`、`reach --check`、`bod verify-index`、`openspec validate --all --strict`、前端 typecheck / test / build、`workbench-dto --check`；涉及桌面壳时重跑 `window_smoke`。
+- [ ] 4.1 每个里程碑完成一次全量门禁并留读数：fmt、clippy `--workspace --all-targets -D warnings`、`cargo test --workspace`、`verify --stage P0`、`self-test`、`migration-check`、`reach --check`、`bod verify-index`、`openspec validate --all --strict`、前端 typecheck / test / build、`workbench-dto --check`、`purpose-check --check`；涉及桌面壳时重跑 `window_smoke`。
   - 判据：全部 rc=0 或明确的全绿读数；本机 LNK1104 用 `--no-run -j 1` 预链接收敛，抢锁 `os error 5` 单跑复验，不放宽断言。
   - 出口：报告写入 `docs/reports/`，README / tasks 同步实测读数；`docs/` 按仓库约定不入库。
 
