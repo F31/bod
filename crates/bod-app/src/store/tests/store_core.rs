@@ -255,7 +255,7 @@ fn migration_creates_all_d1_tables() {
         )
         .expect("应能查询表目录");
     assert_eq!(
-        count, 114,
+        count, 118,
         "应创建 9 张 D1 + 3 张 D2 + 4 张 D3 + 6 张 D4 + 10 张 D5 + 5 张 D6 + 12 张 P2 表 \
              + 1 张审计表 + 3 张交付跟踪表（016）+ 4 张来源表（017：身份/候选/修订/观察关联）\
              + 2 张去重表（018：命令回执/来源关系）\
@@ -295,7 +295,8 @@ fn migration_creates_all_d1_tables() {
              + 1 张合并队列 D5 接受指针表（055：merge_queue_artifact_acceptances）\
              + 1 张合并队列票据核销表（056：merge_queue_ticket_redemptions）\
              + 1 张宿主运行记录表（057：host_runtime）\
-             + 2 张隐私统计表（058：analytics_settings / analytics_queue）"
+             + 2 张隐私统计表（058：analytics_settings / analytics_queue）\
+             + 4 张材料处置表（059：materials / material_references / material_access_grants / material_disposals）"
     );
 }
 

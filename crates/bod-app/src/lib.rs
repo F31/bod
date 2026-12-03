@@ -91,6 +91,8 @@ pub mod lifecycle_recovery;
 pub mod local_process;
 pub mod maintenance;
 pub mod manager_transfer;
+/// 材料处置三分开与影响预览（切片 1 / 1.4 / PRIV-T2）。只判定，不落库。
+pub mod material_disposal;
 pub mod membership;
 pub mod merge_queue;
 pub mod migration_safety;

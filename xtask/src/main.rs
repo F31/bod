@@ -687,6 +687,15 @@ const MIGRATION_TABLES: &[(&str, &[&str])] = &[
         "058_analytics_privacy.sql",
         &["analytics_settings", "analytics_queue"],
     ),
+    (
+        "059_material_disposal.sql",
+        &[
+            "materials",
+            "material_references",
+            "material_access_grants",
+            "material_disposals",
+        ],
+    ),
 ];
 
 fn inspect_migration_tables<'a>(sql: &str, required: &'a [&str]) -> (Vec<&'a str>, Vec<String>) {

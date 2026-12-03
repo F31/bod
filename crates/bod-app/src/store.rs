@@ -35,6 +35,8 @@ pub mod governance;
 /// 写宿主世代（切片 1 / ADR-0011）：`host_runtime` 一行一个 Company。
 pub mod host;
 pub mod maintenance;
+/// 材料处置三分开的装配与写入（切片 1 / 1.4 / PRIV-T2）。
+pub mod material_disposal;
 pub mod membership;
 pub mod merge_binding;
 pub mod merge_queue;
@@ -179,6 +181,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/056_merge_queue_ticket_redemptions.sql"),
     include_str!("../migrations/057_host_runtime.sql"),
     include_str!("../migrations/058_analytics_privacy.sql"),
+    include_str!("../migrations/059_material_disposal.sql"),
 ];
 
 /// 与 `MIGRATIONS` 一一对应的文件名，供迁移登记与 checksum 校验使用。
@@ -252,6 +255,8 @@ pub const MIGRATION_NAMES: &[&str] = &[
     // 057 是切片 1 写宿主世代：锁文件在库外，本表一行一个 Company 的 epoch。
     "057_host_runtime.sql",
     "058_analytics_privacy.sql",
+    // 059 是切片 1 / PRIV-T2：材料处置三分开的台账与追加式约束。
+    "059_material_disposal.sql",
 ];
 
 /// 已编译进二进制的迁移脚本（文件名 → SQL 正文）。
@@ -393,6 +398,11 @@ pub enum StoreError {
     /// 与 `Membership` 分开：那一档改的是成员名单，这一档改的是**管理权本身**。
     /// 合成一档会让「第一个管理者怎么来」再次失去自己的错误码。
     Bootstrap(crate::bootstrap::BootstrapError),
+    /// 材料处置命令不成立（切片 1 / 1.4 / PRIV-T2）：缺字段、材料/引用/授予不存在。
+    ///
+    /// **不是「删除被门禁拒绝」**：那是正常结果（`outcome = refused`），走返回值
+    /// 而不是错误。混在一起会让「删不掉」看起来像「这次请求写错了」。
+    Disposal(material_disposal::DisposalError),
 }
 
 impl StoreError {
@@ -425,6 +435,7 @@ impl StoreError {
             Self::ReleaseOperator(err) => Some(err.as_code()),
             Self::Access(err) => Some(err.as_code()),
             Self::Bootstrap(err) => Some(err.as_code()),
+            Self::Disposal(err) => Some(err.code()),
             Self::Io(_)
             | Self::Sql(_)
             | Self::Pragma(_)
@@ -467,6 +478,7 @@ impl StoreError {
             Self::ReleaseOperator(err) => Some(err.explain().to_string()),
             Self::Access(err) => Some(err.message().to_string()),
             Self::Bootstrap(err) => Some(err.explain()),
+            Self::Disposal(err) => Some(err.explain()),
             Self::Io(_)
             | Self::Sql(_)
             | Self::Pragma(_)
@@ -514,6 +526,7 @@ impl fmt::Display for StoreError {
             Self::ReleaseOperator(err) => write!(f, "发布操作人写入被拒: {}", err.explain()),
             Self::Access(err) => write!(f, "交付写入被拒: {}", err.message()),
             Self::Bootstrap(err) => write!(f, "冷启动授权被拒: {}", err.explain()),
+            Self::Disposal(err) => write!(f, "材料处置被拒: {}", err.explain()),
             Self::CoordinationFacts(err) => write!(f, "研判事实装配失败: {}", err.explain()),
             Self::CoordinationRun(err) => write!(f, "协调运行记录被拒: {}", err.explain()),
             Self::MissingDatabase(path) => write!(
@@ -644,6 +657,11 @@ impl From<crate::release_operator::ReleaseOperatorError> for StoreError {
 impl From<crate::bootstrap::BootstrapError> for StoreError {
     fn from(value: crate::bootstrap::BootstrapError) -> Self {
         Self::Bootstrap(value)
+    }
+}
+impl From<material_disposal::DisposalError> for StoreError {
+    fn from(value: material_disposal::DisposalError) -> Self {
+        Self::Disposal(value)
     }
 }
 

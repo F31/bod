@@ -84,6 +84,7 @@ lifecycle_recovery	live
 local_process	live
 maintenance	orphan
 manager_transfer	live
+material_disposal	live
 membership	live
 merge_queue	live
 migration_safety	live

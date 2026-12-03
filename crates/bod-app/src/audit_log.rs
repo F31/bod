@@ -169,6 +169,16 @@ pub enum AuditAction {
     /// 只能靠这一行。审计的 `actor` 就是被授权的主体——本机账户给自己授权，
     /// 这不是自报，而是这条路径唯一诚实的写法。
     BootstrapCompanyAdmin,
+    /// 从目标移除一条材料引用（切片 1 / PRIV-T2）：只关该目标的读权，不删源材料。
+    ///
+    /// 三个处置动作用三个词而不是一个 `DisposeMaterial`：三分开的全部意义就是
+    /// 「事后能分别查」。合成一词之后，「移除了引用」与「删了源材料」在审计里
+    /// 长得一样，而这正是最需要分清的两件事。
+    RemoveMaterialReference,
+    /// 撤销某主体对某材料的共享访问；引用记录不动。
+    RevokeMaterialAccess,
+    /// 删除源材料本体：只在无有效引用且保留期已过时发生，被门禁拒绝时也留一行。
+    DeleteMaterial,
 }
 
 impl AuditAction {
@@ -227,6 +237,9 @@ impl AuditAction {
             Self::RegisterReleaseOperator => "register-release-operator",
             Self::DeactivateReleaseOperator => "deactivate-release-operator",
             Self::BootstrapCompanyAdmin => "bootstrap-company-admin",
+            Self::RemoveMaterialReference => "remove-material-reference",
+            Self::RevokeMaterialAccess => "revoke-material-access",
+            Self::DeleteMaterial => "delete-material",
         }
     }
 
@@ -285,6 +298,9 @@ impl AuditAction {
             "register-release-operator" => Some(Self::RegisterReleaseOperator),
             "deactivate-release-operator" => Some(Self::DeactivateReleaseOperator),
             "bootstrap-company-admin" => Some(Self::BootstrapCompanyAdmin),
+            "remove-material-reference" => Some(Self::RemoveMaterialReference),
+            "revoke-material-access" => Some(Self::RevokeMaterialAccess),
+            "delete-material" => Some(Self::DeleteMaterial),
             _ => None,
         }
     }
