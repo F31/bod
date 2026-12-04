@@ -422,3 +422,111 @@ button.ghost {
   padding-left: 1.1rem;
   font-size: 0.88rem;
 }
+
+/* ── 窄屏（移动 Web）─────────────────────────────────────────────
+   两条原则：
+
+   1. **不靠隐藏来适配**。六列挤不下就换行堆叠，不能把「责任人」或「可采取动作」
+      裁掉——被裁掉的往往正是「这事该谁处理」。所以这里只改列数与换行，不出现
+      `display: none`。
+   2. **触控目标够大**。按钮与输入框在窄屏统一抬到 2.5rem（40px）以上，
+      避免「点不中」被读成「没反应」。
+
+   断点取 48rem（约 768px）：平板竖屏也按单列走，多一档没有对应的真实设备。
+*/
+@media (max-width: 48rem) {
+  body {
+    padding: 0.75rem 0.75rem 2rem;
+  }
+
+  h1 {
+    font-size: 1.15rem;
+  }
+
+  .card {
+    padding: 0.75rem 0.85rem;
+    border-radius: 8px;
+  }
+
+  /* 入口条横向滚动：四个按钮换行会把正文顶下去一大截。 */
+  .tabs {
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    padding-bottom: 0.25rem;
+    scrollbar-width: thin;
+  }
+
+  .tabs button {
+    flex: 0 0 auto;
+    padding: 0.45rem 0.8rem;
+    min-height: 2.5rem;
+  }
+
+  /* 交办页的目标行：三个输入框并排时每个只剩两个字宽。 */
+  .target-row {
+    grid-template-columns: 1fr;
+  }
+
+  /* 待决列表：种类与摘要占首行，其余各占整行。 */
+  .decision-row {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 0.25rem 0.5rem;
+    align-items: baseline;
+    font-size: 0.9rem;
+    padding: 0.6rem 0.7rem;
+    min-height: 2.75rem;
+  }
+
+  .decision-row .badge {
+    grid-column: 1;
+  }
+
+  .decision-row .summary {
+    grid-column: 2;
+  }
+
+  .decision-row .mono,
+  .decision-row .owner,
+  .decision-row .actions {
+    grid-column: 1 / -1;
+  }
+
+  /* 交付物行同理：判定标签留在首行，其余堆叠。 */
+  .deliverable-row {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 0.25rem 0.5rem;
+    align-items: start;
+    max-width: none;
+    min-height: 2.75rem;
+  }
+
+  .deliverable-row > * {
+    grid-column: 1 / -1;
+  }
+
+  .deliverable-row .badge {
+    grid-column: 1;
+  }
+
+  /* 三态从「标签 | 内容」改成上下两行：8.5rem 的标签列在 320px 屏上占掉一半。 */
+  .state {
+    grid-template-columns: 1fr;
+    gap: 0.15rem;
+  }
+
+  .impact,
+  .receipt {
+    font-size: 0.9rem;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    min-height: 2.5rem;
+  }
+
+  .actions-pick .action {
+    padding: 0.2rem 0;
+  }
+}

@@ -18,6 +18,8 @@
     "src/listview.ts",
     "src/listview.test.ts",
     "src/result.ts",
+    "src/route.ts",
+    "src/route.test.ts",
     "src/screen31.ts",
     "src/screen31.test.ts",
     "src/screen32.ts",

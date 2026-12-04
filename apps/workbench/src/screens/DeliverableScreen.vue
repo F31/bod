@@ -10,12 +10,13 @@
  * 2. 不给「客户已使用」：本仓没有客户验收回执的来源，现场未生效时更不许给。
  * 3. 详情读不到（404）时说「看不见或不存在」，不用列表里的旧结论顶着——那是缓存冒充事实。
  */
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
 import { describeError } from "../api.js";
 import type { HostClient } from "../api.js";
 import { createLatest } from "../latest.js";
 import { decideListLoad } from "../listview.js";
+import { locateTarget } from "../route.js";
 import type { LoadOutcome } from "../listview.js";
 import {
   deliverableRow,
@@ -30,10 +31,16 @@ import type {
   DeliverableList,
 } from "../generated/api.js";
 
-const props = defineProps<{ client: HostClient }>();
+const props = defineProps<{
+  client: HostClient;
+  /** 链接带来的项目过滤。只在挂载时读一次：换项目由 `App.vue` 整块重建本屏。 */
+  initialProject?: string;
+  /** 链接指向的条目。只在**已取回的可见列表**里定位，找不到不为它单独请求。 */
+  target?: string;
+}>();
 
 /** 输入框里的项目；只有在点「刷新列表」时才成为 `committed`。 */
-const projectId = ref("");
+const projectId = ref(props.initialProject?.trim() ?? "");
 /** 列表真正对应的项目。「当前视图」指的是它，不是输入框。 */
 const committedProject = ref("");
 const items = ref<DeliverableItem[]>([]);
@@ -138,7 +145,45 @@ async function select(item: DeliverableItem): Promise<void> {
   detail.value = outcome.value;
 }
 
-onMounted(load);
+/** 链接定向的结论：找不到时说清是「不在当前可见列表」，而不是「不存在」。 */
+const targetNotice = ref("");
+
+/**
+ * 按链接选中某一行。
+ *
+ * 命中才请求详情——那一行本来就在宿主按当前授权筛过的列表里；未命中时**什么都不发**。
+ * 单独 GET 一个不在列表里的 id 会让宿主回答「它存在吗」，而 404 的两种含义在界面上
+ * 故意不区分，正是为了不泄露存在性。
+ */
+function applyTarget(): void {
+  const located = locateTarget(
+    items.value,
+    props.target ?? "",
+    (item) => item.tracking_id,
+    "deliverables",
+  );
+  if (located.kind === "hit") {
+    targetNotice.value = "";
+    void select(located.item);
+  } else if (located.kind === "miss") {
+    targetNotice.value = located.text;
+  }
+}
+
+onMounted(async () => {
+  await load();
+  applyTarget();
+});
+
+// 地址栏被改成另一条（入口与项目都没变）时重新定位；换项目会走到整块重建。
+watch(
+  () => props.target,
+  () => {
+    if (!loading.value) {
+      applyTarget();
+    }
+  },
+);
 
 // 切走这一屏后落回的响应没有读者：作废它们。
 onUnmounted(() => {
@@ -201,6 +246,8 @@ onUnmounted(() => {
           </button>
         </li>
       </ul>
+
+      <p v-if="targetNotice" class="notice" role="status">{{ targetNotice }}</p>
     </article>
 
     <article v-if="detailLoading" class="card inactive">正在读取详情…</article>

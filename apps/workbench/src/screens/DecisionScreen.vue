@@ -16,6 +16,7 @@ import { ApiError, describeError, newIdempotencyKey } from "../api.js";
 import type { HostClient } from "../api.js";
 import { createLatest } from "../latest.js";
 import { decideListLoad } from "../listview.js";
+import { locateTarget } from "../route.js";
 import type { LoadOutcome } from "../listview.js";
 import {
   actionOptions,
@@ -35,10 +36,16 @@ import type {
   WorkbenchDecisionResponse,
 } from "../generated/api.js";
 
-const props = defineProps<{ client: HostClient }>();
+const props = defineProps<{
+  client: HostClient;
+  /** 链接带来的项目过滤。只在挂载时读一次：换项目由 `App.vue` 整块重建本屏。 */
+  initialProject?: string;
+  /** 链接指向的条目。只在**已取回的可见列表**里定位，不为它单独发请求。 */
+  target?: string;
+}>();
 
 /** 输入框里的项目；只有在点「刷新列表」时才成为 `committed`。 */
-const projectId = ref("");
+const projectId = ref(props.initialProject?.trim() ?? "");
 /** 列表真正对应的项目。界面上「当前视图」指的就是它，不是输入框。 */
 const committedProject = ref("");
 const items = ref<DecisionItem[]>([]);
@@ -225,7 +232,44 @@ async function submit(): Promise<void> {
   }
 }
 
-onMounted(load);
+/** 链接定向的结论：找不到时说清是「不在当前可见列表」，而不是「不存在」。 */
+const targetNotice = ref("");
+
+/**
+ * 按链接选中某一条。
+ *
+ * 只在 `items` 里找，不额外请求：单独 GET 一次 `/{id}` 会让宿主回答「这个 id 存在吗」，
+ * 而那正是越权信息的出口。列表是宿主按当前授权筛过的，找不到就只等于「看不到」。
+ */
+function applyTarget(): void {
+  const located = locateTarget(
+    items.value,
+    props.target ?? "",
+    (item) => item.id,
+    "decisions",
+  );
+  if (located.kind === "hit") {
+    targetNotice.value = "";
+    select(located.item);
+  } else if (located.kind === "miss") {
+    targetNotice.value = located.text;
+  }
+}
+
+onMounted(async () => {
+  await load();
+  applyTarget();
+});
+
+// 地址栏被改成另一条（入口与项目都没变）时重新定位；换项目会走到整块重建。
+watch(
+  () => props.target,
+  () => {
+    if (!loading.value) {
+      applyTarget();
+    }
+  },
+);
 
 // 切走这一屏之后落回的响应没有读者：作废它们，免得旧项目的数据写进已卸载的视图。
 onUnmounted(() => {
@@ -263,6 +307,8 @@ onUnmounted(() => {
           </span>
         </div>
       </div>
+
+      <p v-if="targetNotice" class="notice" role="status">{{ targetNotice }}</p>
 
       <p v-if="!loading && items.length === 0" class="inactive-note">
         {{ emptyDecisions(committedProject.length > 0) }}

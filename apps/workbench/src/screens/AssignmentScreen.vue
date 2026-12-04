@@ -32,11 +32,16 @@ import type {
   WorkbenchAssignmentResponse,
 } from "../generated/api.js";
 
-const props = defineProps<{ client: HostClient }>();
+const props = defineProps<{
+  client: HostClient;
+  /** 链接带来的项目。只在挂载时读一次：换项目由 `App.vue` 整块重建本屏。 */
+  initialProject?: string;
+}>();
 
 const form = reactive({
   kind: "import-artifact",
-  projectId: "",
+  // 交办页的项目是表单字段，不是过滤条件：链接给的值只做初值，用户随时可改。
+  projectId: props.initialProject?.trim() ?? "",
   acceptance: "",
   targets: [{ customerId: "", environment: "", deploymentUnit: "" }] as TargetInput[],
   connectionId: "",
