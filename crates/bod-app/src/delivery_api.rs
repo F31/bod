@@ -1166,7 +1166,9 @@ fn submit_workbench_decision(
                 decision_id: decision_id.to_string(),
                 action: body.action,
                 replayed: outcome.replayed,
-                dispatched: outcome.recorded,
+                // 重放不写第二笔：`recorded` 在重放里是存档时的 `true`（那次确实写过），
+                // 直接透出去会让界面把「查询原提交」报成「本次又记了一笔」。
+                dispatched: outcome.recorded && !outcome.replayed,
             })
         }
         _ => Err(RouteError::new(422, "DECISION_ACTION_UNSUPPORTED")),
@@ -7737,6 +7739,139 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(replay["replayed"], true);
         assert_eq!(count_rows(&port, "delivery_observations"), observations + 1);
+    }
+
+    /// 1.11 / PM-T4：旧修订与撤权下的移动提交被宿主拒绝，同一把键只受理一次。
+    ///
+    /// 与 `v16_t1` **共用** `writable_list_mount` 夹具：同一份事实、同一条待决。
+    /// 本切片的决策入口只派发 `observe`，所以「审批被拒」在这里的形态就是「补证提交被拒」——
+    /// 不换别的动作码来顶替，否则这条读数证的是另一件事。
+    ///
+    /// 四段各自独立可读：① 旧修订 409；② 撤权与「不可见」同答；③ 恢复授权后同一把键仍未被
+    /// 占用（说明被拒的两次没有留下任何消费痕迹）；④ 回包丢失后同键重发命中回执，不写第二笔。
+    /// 「零派发」在每一步之后都重数一遍派发表：审批（这里是一次补证受理）之前没有分发。
+    #[test]
+    fn pm_t4_stale_revision_and_revoked_authority_reject_the_mobile_submission() {
+        const TABLES: &[&str] = &[
+            "delivery_observations",
+            "delivery_send_intents",
+            "delivery_drafts",
+            "delivery_command_receipts",
+            "delivery_dispatches",
+        ];
+        let snapshot = |port: &crate::store::read_port::StoreTrackingRead| -> Vec<i64> {
+            TABLES.iter().map(|table| count_rows(port, table)).collect()
+        };
+
+        let (server, port) = writable_list_mount("user-dev");
+        let opened = get_list(&server, "/api/v1/workbench/decisions");
+        assert_eq!(opened["total"], 1, "夹具应有且只有一条待决：{opened}");
+        let decision_id = opened["items"][0]["id"]
+            .as_str()
+            .expect("应有待决")
+            .to_string();
+        let seen = opened["items"][0]["expected_revision"]
+            .as_str()
+            .expect("待决应带 expected_revision")
+            .to_string();
+        assert_eq!(seen, "1", "夹具变了：这条待决的起始修订是 1");
+        let baseline = snapshot(&port);
+        assert_eq!(
+            baseline[4], 0,
+            "夹具变了：审批前就已经有分发记录，这条判据就没有读数了"
+        );
+
+        // ① 旧修订：桌面推进了目标修订，手机仍按打开时看到的那版提交。
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "UPDATE delivery_tracking SET resource_version = resource_version + 1
+                 WHERE company_id = 'company-1' AND tracking_id = 'trk-a';",
+            )
+        })
+        .expect("目标修订应可推进");
+        let (status, conflict) = post_decision(
+            &server,
+            &decision_id,
+            observe_decision_body(&seen, "k-pm-t4"),
+        )
+        .expect("旧修订应回响应体");
+        assert_eq!(status, 409, "旧修订必须被拒：{conflict}");
+        assert_eq!(conflict["error"], "DECISION_REVISION_CONFLICT");
+        assert_eq!(conflict["decision_id"], decision_id);
+        assert_eq!(conflict["expected_revision"], seen);
+        assert_ne!(conflict["expected_revision"], conflict["current_revision"]);
+        assert_eq!(snapshot(&port), baseline, "被拒的提交不得动任何一张表");
+
+        // ② 撤权：成员被停用后提交，宿主与「这条看不见」同答——回执不携带「存在但无权」。
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "UPDATE project_members SET active = 0
+                 WHERE company_id = 'company-1' AND principal_id = 'user-dev';",
+            )
+        })
+        .expect("撤权应可写入");
+        let revoked = post_decision(
+            &server,
+            &decision_id,
+            observe_decision_body(&seen, "k-pm-t4"),
+        );
+        match revoked {
+            Err(err) => {
+                assert_eq!(err.status, 404, "撤权应与不可见同答：{}", err.code);
+                assert_eq!(err.code, "BOD_NOT_FOUND");
+            }
+            Ok((_, value)) => panic!("撤权后不得受理：{value}"),
+        }
+        assert_eq!(snapshot(&port), baseline, "撤权被拒同样零写入");
+
+        // ③ 恢复授权后按刷新到的新修订提交：同一把键仍未被占用（前两次没有消费它）。
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "UPDATE project_members SET active = 1
+                 WHERE company_id = 'company-1' AND principal_id = 'user-dev';",
+            )
+        })
+        .expect("恢复授权应可写入");
+        let refreshed = get_list(&server, "/api/v1/workbench/decisions");
+        let current = refreshed["items"][0]["expected_revision"]
+            .as_str()
+            .expect("待决应带 expected_revision")
+            .to_string();
+        assert_ne!(current, seen, "① 之后修订已经变了：{current}");
+        let (status, accepted) = post_decision(
+            &server,
+            &decision_id,
+            observe_decision_body(&current, "k-pm-t4"),
+        )
+        .expect("按新修订提交应受理");
+        assert_eq!(status, 200);
+        assert_eq!(accepted["replayed"], false, "旧键没有被前两次拒绝占用");
+        assert_eq!(accepted["dispatched"], true);
+        let after_accept = snapshot(&port);
+        assert_eq!(after_accept[0], baseline[0] + 1, "只多一条观察");
+        assert_eq!(after_accept[1], baseline[1], "补证不建发送意图");
+        assert_eq!(after_accept[2], baseline[2], "补证不落草稿");
+        assert_eq!(after_accept[3], baseline[3] + 1, "只多一条命令回执");
+        assert_eq!(after_accept[4], baseline[4], "补证不是分发：派发表一条不动");
+
+        // ④ 回包丢失：同键重发就是「查询原提交」——命中回执，不再写第二笔。
+        let (status, replay) = post_decision(
+            &server,
+            &decision_id,
+            observe_decision_body(&current, "k-pm-t4"),
+        )
+        .expect("同键重发应命中回执");
+        assert_eq!(status, 200);
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(
+            replay["dispatched"], false,
+            "重放没有写第二笔，不能报成「本次记了一笔」"
+        );
+        assert_eq!(
+            snapshot(&port),
+            after_accept,
+            "重放之后四张业务表与派发表都必须逐字不变"
+        );
     }
 
     /// 6.4：屏幕 3.2 装配出的请求体，喂给 4.2/4.3 同一夹具的提交入口必须被受理。

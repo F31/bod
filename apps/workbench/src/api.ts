@@ -29,13 +29,21 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly reason?: string;
+  /**
+   * 宿主给的响应体原文（已解析成对象）。
+   *
+   * 只有需要读结构化拒绝体时才用得到（例如 409 的 `expected_revision` / `current_revision`）。
+   * **不要**直接渲染：这里没有做脱敏，展示一律走 `describeError` 或调用方自己的文案。
+   */
+  readonly payload?: unknown;
 
-  constructor(status: number, code: string, reason?: string) {
+  constructor(status: number, code: string, reason?: string, payload?: unknown) {
     super(reason ? `${code}：${reason}` : code);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.reason = reason;
+    this.payload = payload;
   }
 }
 
@@ -110,7 +118,8 @@ export function createClient(endpoint: HostEndpoint): HostClient {
 
     if (!response.ok) {
       const body = (payload ?? {}) as HostErrorBody;
-      throw new ApiError(response.status, body.error ?? "BOD_HTTP_ERROR", body.reason);
+      // 拒绝体原样挂在错误上：409 的两个修订号只在体里，界面要按它说「差在哪」。
+      throw new ApiError(response.status, body.error ?? "BOD_HTTP_ERROR", body.reason, payload);
     }
     return payload as T;
   }

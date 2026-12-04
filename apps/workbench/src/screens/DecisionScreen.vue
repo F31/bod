@@ -2,17 +2,20 @@
 /**
  * 屏幕 3.2「待我决定」。
  *
- * 列表 → 选中 → 提交前看决定与影响 → 提交。判断全在 `screen32.ts`，这里只做状态与画法。
+ * 列表 → 选中 → 提交前看决定与影响 → 提交。判断全在 `screen32.ts` / `submit.ts`，
+ * 这里只做状态与画法。
  *
- * 两处刻意的省略，都是为了不撒谎：
+ * 三处刻意的省略，都是为了不撒谎：
  * 1. 动作码照宿主给的列出来，但只有 `observe` 会渲染成可提交——决策入口只派发它。
  *    其余动作写清去哪个环节，而不是给一个点了必然 422 的按钮。
- * 2. 修订冲突（409）不当成失败：刷新列表、提示按新修订重来。冲突说明这条待决在你
- *    打开之后被改过，把旧修订硬写进去才是错的。
+ * 2. 修订冲突（409）不当成失败：宿主回的两个修订号原样摆出来，刷新列表、请用户按新摘要
+ *    重新决定。界面**不**把新修订填回去替你重提。
+ * 3. 回包丢失时不换键：再按一次是「查询原提交」（同键重发，宿主命中回执就回重放）。
+ *    内容改了就先明确放弃原提交——那才可能变成第二次决定。
  */
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 
-import { ApiError, describeError, newIdempotencyKey } from "../api.js";
+import { describeError, newIdempotencyKey } from "../api.js";
 import type { HostClient } from "../api.js";
 import { createLatest } from "../latest.js";
 import { decideListLoad } from "../listview.js";
@@ -34,11 +37,24 @@ import {
   describeDecisionReceipt,
   describeImpact,
   emptyDecisions,
-  isRevisionConflict,
   noActionNote,
   submittableActions,
 } from "../screen32.js";
 import type { DecisionForm } from "../screen32.js";
+import {
+  ABANDON_LABEL,
+  ABANDON_NOTE,
+  QUERY_LABEL,
+  SUBMIT_LABEL,
+  attemptSignature,
+  classifySubmitFailure,
+  describeAuthorityLoss,
+  describeLostReply,
+  describeRevisionConflict,
+  planPendingAttempt,
+  readRevisionConflict,
+} from "../submit.js";
+import type { PendingAttempt } from "../submit.js";
 import type {
   DecisionItem,
   DecisionList,
@@ -80,6 +96,14 @@ const receipt = ref<WorkbenchDecisionResponse | null>(null);
 const key = ref("");
 
 /**
+ * 悬着的那次提交（只在回包丢失时存在）。
+ *
+ * 它钉住「用的哪把键、内容是什么签名」：内容没变时再按一次就是同键重发的**查询**；
+ * 内容变了就必须先明确放弃，否则重发会变成第二次决定。
+ */
+const pending = ref<PendingAttempt | null>(null);
+
+/**
  * 拉模式的同步状态。
  *
  * `lastSyncedAt` 为 `null` 表示还没同步过；`syncReport` 只在**第二次及以后**的
@@ -116,14 +140,40 @@ const selectedRow = computed(() => (selected.value ? decisionRow(selected.value)
 /** 选中项的动作，含不可在本屏提交的那些（要展示原因）。 */
 const options = computed(() => (selected.value ? actionOptions(selected.value) : []));
 
+/**
+ * 悬着的提交现在还能怎么走。
+ *
+ * 内容签名含键：表单改过一次，`watch(form)` 就会把键清掉，签名必然变——所以「改过」
+ * 不需要额外的标记，签名本身说得清。
+ */
+const pendingPlan = computed(() =>
+  planPendingAttempt(
+    pending.value,
+    selected.value ? attemptSignature(selected.value, form, key.value) : "",
+  ),
+);
+
 /** 当前选中的动作能不能在本屏提交。不能时按钮禁用并展示原因。 */
 const canSubmit = computed(() => {
   const item = selected.value;
   if (!item) {
     return false;
   }
+  // 悬着的提交 + 内容已改：先明确放弃，别让这一下变成第二次决定。
+  if (pendingPlan.value === "changed") {
+    return false;
+  }
   return submittableActions(item).some((option) => option.code === form.action);
 });
+
+/** 同一颗按钮在悬着的提交上做的是「查询」，不是「再提交一次」。 */
+const submitLabel = computed(() =>
+  pending.value !== null && pendingPlan.value === "retry-same" ? QUERY_LABEL : SUBMIT_LABEL,
+);
+
+const lostReplyText = computed(() =>
+  pending.value === null ? "" : describeLostReply(pendingPlan.value),
+);
 
 const impact = computed(() =>
   selected.value ? describeImpact(selected.value, form.action) : "",
@@ -212,11 +262,17 @@ function select(item: DecisionItem): void {
   error.value = "";
   notice.value = "";
   conflict.value = "";
+  // 换一条待决就换一次提交：上一条悬着的键不能带过来。
+  pending.value = null;
 }
 
 async function submit(): Promise<void> {
   const item = selected.value;
   if (!item) {
+    return;
+  }
+  // 悬着的提交 + 内容已改：这一下不能发——它会变成第二次决定。
+  if (pending.value !== null && pendingPlan.value === "changed") {
     return;
   }
   if (key.value === "") {
@@ -227,6 +283,11 @@ async function submit(): Promise<void> {
     error.value = built.error;
     return;
   }
+  // 钉住「这次提交」：键 + 内容签名。回包丢了以后，只有签名没变的重发才算查询。
+  const attempt: PendingAttempt = {
+    key: key.value,
+    signature: attemptSignature(item, form, key.value),
+  };
 
   busy.value = true;
   error.value = "";
@@ -240,6 +301,7 @@ async function submit(): Promise<void> {
     receipt.value = response;
     // 成功即消费掉这个键：再点一次是「又一次决定」，不是「重试」。
     key.value = "";
+    pending.value = null;
     const refreshed = await load();
     const receiptText = describeDecisionReceipt(response);
     if (refreshed === "stale") {
@@ -254,24 +316,53 @@ async function submit(): Promise<void> {
       }`;
     }
   } catch (err) {
-    if (isRevisionConflict(err)) {
-      // 409 不是「保存失败请重试」：这条待决在打开之后被改过。
-      // 旧修订不能硬写，所以清键、刷新、按新修订重新决定。
-      key.value = "";
-      receipt.value = null;
-      const code = err instanceof ApiError ? err.code : "BOD_REVISION_CONFLICT";
-      const refreshed = await load();
-      conflict.value =
-        `${code}：这条待决在你打开之后被改过。` +
-        (refreshed === "fresh"
-          ? "列表已刷新，请按新摘要重新决定。"
-          : "列表刷新没有落地（期间有更新的刷新，或刷新失败），请手动刷新后再按新摘要决定。");
-      return;
+    switch (classifySubmitFailure(err)) {
+      case "conflict": {
+        // 409 不是「保存失败请重试」：这条待决在打开之后被改过。两个修订号来自宿主，
+        // 界面只负责摆出来，并按新列表**请用户重新决定**——不替你重提。
+        key.value = "";
+        pending.value = null;
+        receipt.value = null;
+        const body = readRevisionConflict(err);
+        const refreshed = await load();
+        conflict.value = describeRevisionConflict(body, refreshed === "fresh");
+        return;
+      }
+      case "denied": {
+        // 权限可能变了：先按当前授权刷新视图，再说「这条还在不在」。
+        // 宿主对「不存在」与「无权」同答，所以文案不写「你被撤权了」。
+        key.value = "";
+        pending.value = null;
+        receipt.value = null;
+        const refreshed = await load();
+        const still =
+          refreshed === "fresh" && items.value.some((entry) => entry.id === item.id);
+        error.value = describeAuthorityLoss(err, still);
+        return;
+      }
+      case "lost-reply": {
+        // 不换键：保留 attempt，按钮变成「查询原提交（同键重发）」。
+        pending.value = attempt;
+        return;
+      }
+      default:
+        error.value = describeError(err);
     }
-    error.value = describeError(err);
   } finally {
     busy.value = false;
   }
+}
+
+/**
+ * 明确放弃悬着的那次提交。
+ *
+ * 这不是撤销：键只活在本页，宿主那边可能已经受理过一次。所以只清本地状态，
+ * 并在界面上说清「不撤销」——用户要确认结果，下一步是同步列表。
+ */
+function abandonAttempt(): void {
+  pending.value = null;
+  key.value = "";
+  notice.value = ABANDON_NOTE;
 }
 
 /** 链接定向的结论：找不到时说清是「不在当前可见列表」，而不是「不存在」。 */
@@ -458,8 +549,14 @@ onUnmounted(() => {
       </p>
 
       <button type="button" :disabled="busy || !canSubmit" @click="submit">
-        {{ busy ? "提交中…" : "提交决定" }}
+        {{ busy ? "提交中…" : submitLabel }}
       </button>
+
+      <p v-if="lostReplyText" class="notice" role="status">{{ lostReplyText }}</p>
+      <template v-if="pending && pendingPlan === 'changed'">
+        <p class="hint">{{ ABANDON_NOTE }}</p>
+        <button type="button" @click="abandonAttempt">{{ ABANDON_LABEL }}</button>
+      </template>
 
       <p v-if="receipt" class="receipt mono">
         {{ describeDecisionReceipt(receipt) }}
