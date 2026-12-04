@@ -1,0 +1,321 @@
+/**
+ * 待决卡的读法：动词首行 + 三个元信息 + 五段展开。
+ *
+ * 这一层只做「把宿主给的事实排成一句话」，不新增断言。凡是宿主没给的
+ * （证据修订、有效期、证明范围），一律输出 `unknown: true` 的**未知**行——
+ * 界面上「没显示」与「显示成正常」是两件完全不同的事，后者会把缺失当成结论。
+ *
+ * 动词不是界面编的：能提交就把宿主放行的第一个动作名当前缀（`observe` → 「补证观察」），
+ * 不能提交但动作码还在，就用第一个动作码的名字；一个动作都没有，才退回按类别写的
+ * 等待语（「等待回复」「等待对账」）。这样首行永远不会承诺一个宿主不受理的动作。
+ */
+
+import type { DecisionItem } from "./generated/api.js";
+import { actionOptions, decisionRow, ownerLabel } from "./screen32.js";
+import type { ActionOption } from "./screen32.js";
+
+/** 一段展开里的一行。`unknown` 为真表示这一行是「不知道」，不是结论。 */
+export interface CardLine {
+  readonly text: string;
+  readonly unknown: boolean;
+}
+
+export type CardSectionKey =
+  | "evidence"
+  | "validity"
+  | "options"
+  | "authority"
+  | "meanwhile";
+
+export interface CardSection {
+  readonly key: CardSectionKey;
+  readonly title: string;
+  readonly lines: readonly CardLine[];
+}
+
+export interface CardMeta {
+  readonly label: string;
+  readonly text: string;
+  readonly unknown: boolean;
+}
+
+/** 一张待决卡的全部文案。组件只照着画，不再做判断。 */
+export interface DecisionCardView {
+  readonly id: string;
+  readonly kind: string;
+  readonly verb: string;
+  readonly object: string;
+  readonly firstLine: string;
+  readonly meta: readonly CardMeta[];
+  readonly canAct: boolean;
+  /** 只读用户看到的等待原因；能动手时为 `null`。 */
+  readonly readOnlyNote: string | null;
+  readonly sections: readonly CardSection[];
+}
+
+/** 一个动作都没有时的等待语。按类别给，不按人名猜。 */
+const WAITING_VERBS: Record<string, string> = {
+  coverage: "等待补证",
+  "send-blocked": "等待重审",
+  "send-unknown": "等待对账",
+  question: "等待答复",
+  case: "等待对账",
+};
+
+const KIND_LABELS: Record<string, string> = {
+  coverage: "覆盖待核实",
+  "send-blocked": "发送被拦",
+  "send-unknown": "回执未知",
+  question: "待澄清",
+  case: "对账案件",
+};
+
+function kindLabel(kind: string): string {
+  return KIND_LABELS[kind] ?? kind;
+}
+
+/** 这一条此刻真正摆在人面前的动作。 */
+function visibleOptions(item: DecisionItem): readonly ActionOption[] {
+  return actionOptions(item);
+}
+
+function visibleSubmittable(item: DecisionItem): readonly ActionOption[] {
+  return visibleOptions(item).filter((option) => option.here);
+}
+
+/**
+ * 首行的动词。
+ *
+ * 优先级：能在本屏提交的动作 > 宿主列出的第一个动作码 > 按类别的等待语。
+ * 第一优先是唯一一种「点了真的会受理」的动作，所以它才配做首行动词。
+ */
+export function cardVerb(item: DecisionItem): string {
+  const submittable = visibleSubmittable(item).at(0);
+  if (submittable) {
+    return submittable.label;
+  }
+  const first = visibleOptions(item).at(0);
+  if (first) {
+    return first.label;
+  }
+  return WAITING_VERBS[item.kind] ?? "等待处理";
+}
+
+/** 首行的对象：客户/环境，没有目标时退回宿主给的标识（比编一个空目标诚实）。 */
+export function cardObject(item: DecisionItem): string {
+  const row = decisionRow(item);
+  const trimmed = row.target.trim();
+  return trimmed === "" ? "（对象未知）" : trimmed;
+}
+
+/** 默认动作：能提交的里面取第一个，否则取宿主列出的第一个，都没有就是 `null`。 */
+export function defaultAction(item: DecisionItem): ActionOption | null {
+  return visibleSubmittable(item).at(0) ?? visibleOptions(item).at(0) ?? null;
+}
+
+function evidenceSection(item: DecisionItem): CardSection {
+  const summary = item.summary.trim();
+  const revision = (item.revision ?? "").trim();
+  return {
+    key: "evidence",
+    title: "证据",
+    lines: [
+      summary === ""
+        ? { text: "阻塞摘要未知（宿主未给）", unknown: true }
+        : { text: `阻塞摘要：${summary}`, unknown: false },
+      revision === ""
+        ? { text: "证据修订未知（宿主未给）", unknown: true }
+        : { text: `证据修订：${revision}`, unknown: false },
+      // 列表 DTO 里没有证明范围（只有目标详情才有缺口明细），所以这里只能报未知。
+      {
+        text: "证明范围未知（列表未给出，需到目标详情核对）",
+        unknown: true,
+      },
+    ],
+  };
+}
+
+function validitySection(): CardSection {
+  // 列表里既没有到期时间也没有委任窗口，界面上不造一个「长期有效」。
+  return {
+    key: "validity",
+    title: "有效期",
+    lines: [{ text: "有效期未知（列表未给出到期时间）", unknown: true }],
+  };
+}
+
+function optionsSection(item: DecisionItem): CardSection {
+  const options = visibleOptions(item);
+  const def = defaultAction(item);
+  if (options.length === 0) {
+    return {
+      key: "options",
+      title: "其他选项",
+      lines: [{ text: "宿主没有列出可采取动作", unknown: true }],
+    };
+  }
+  const rest = options.filter((option) => option.code !== def?.code);
+  if (rest.length === 0) {
+    return {
+      key: "options",
+      title: "其他选项",
+      lines: [
+        {
+          text: `只有「${def?.label ?? options[0]?.label ?? ""}」这一项，没有其它可选动作`,
+          unknown: false,
+        },
+      ],
+    };
+  }
+  return {
+    key: "options",
+    title: "其他选项",
+    lines: rest.map((option) => ({
+      text: `${option.label}（${option.code}）· ${
+        option.here ? "本屏可提交" : "不在本屏受理"
+      }：${option.note}`,
+      unknown: false,
+    })),
+  };
+}
+
+function authoritySection(item: DecisionItem): CardSection {
+  const submittable = visibleSubmittable(item);
+  const lines: CardLine[] = [
+    {
+      text: "动作列表由宿主按当前授权过滤后下发；界面不判定权限，也不自行放行",
+      unknown: false,
+    },
+  ];
+  if (submittable.length > 0) {
+    lines.push({
+      text: `本屏可提交：${submittable.map((option) => option.code).join(" / ")}`,
+      unknown: false,
+    });
+  } else {
+    lines.push({
+      text: "本屏可提交：无（按当前授权只能看，不能在这里动手）",
+      unknown: true,
+    });
+  }
+  return { key: "authority", title: "授权来源", lines };
+}
+
+function meanwhileSection(othersNeedMe: number): CardSection {
+  const count = Math.max(0, Math.trunc(othersNeedMe));
+  return {
+    key: "meanwhile",
+    title: "可继续的工作",
+    lines: [
+      {
+        text:
+          count === 0
+            ? "本屏没有其它需要你动手的事项"
+            : `本屏另有 ${count} 条需要你动手，与这条互不阻塞`,
+        unknown: false,
+      },
+      {
+        text: "这条的其它动作按「其他选项」写明的环节继续，不必等在这里",
+        unknown: false,
+      },
+    ],
+  };
+}
+
+export interface CardContext {
+  /** 同一屏里除本条之外还能动手的条数。 */
+  readonly othersNeedMe: number;
+}
+
+/** 一张卡。判断都在上面几个函数里，这里只做拼装。 */
+export function decisionCard(item: DecisionItem, context: CardContext): DecisionCardView {
+  const object = cardObject(item);
+  const verb = cardVerb(item);
+  const canAct = visibleSubmittable(item).length > 0;
+  const owner = ownerLabel(item.blocking_actor);
+  // 影响目标只认客户/环境：`subject` 是条目标识（意图号、问题号），拿它冒充目标会
+  // 让「影响谁」看起来有答案。首行的对象可以用 `subject`，那是「这条在说哪个东西」。
+  const customer = (item.customer_id ?? "").trim();
+  const environment = (item.environment ?? "").trim();
+  const target = customer !== "" && environment !== "" ? `${customer}/${environment}` : null;
+  const expected = item.expected_revision.trim();
+
+  const meta: CardMeta[] = [
+    { label: "等待者", text: owner, unknown: owner === "未指派" },
+    {
+      label: "影响目标",
+      text: target ?? "未知（该条没有绑定客户/环境）",
+      unknown: target === null,
+    },
+    {
+      label: "提交修订",
+      text: expected === "" ? "未知（该条没有可比对的修订）" : expected,
+      unknown: expected === "",
+    },
+  ];
+
+  return {
+    id: item.id,
+    kind: kindLabel(item.kind),
+    verb,
+    object,
+    firstLine: `${verb} · ${object}`,
+    meta,
+    canAct,
+    readOnlyNote: canAct
+      ? null
+      : `这条不在这里受理：等 ${owner} 处理；当前授权内没有可提交的动作（界面不判定权限，以宿主列表为准）。`,
+    sections: [
+      evidenceSection(item),
+      validitySection(),
+      optionsSection(item),
+      authoritySection(item),
+      meanwhileSection(context.othersNeedMe),
+    ],
+  };
+}
+
+export interface NeedSplit {
+  /** 首屏：有在本屏可提交动作的条目。 */
+  readonly needsMe: readonly DecisionItem[];
+  /** 其余：不在本屏受理（等他人或在别的环节）。 */
+  readonly waitingOnOthers: readonly DecisionItem[];
+}
+
+/**
+ * 首屏只列「需要你动手」的条目。
+ *
+ * 判据不是「宿主有没有给你看」，而是「你有没有这里能提交的动作」——一个动作都没有的
+ * 条目不是不需要处理，而是不需要**你在这里**处理。它们不消失，退到第二组并标出处理人，
+ * 免得「首屏干净」被读成「没有风险」。
+ */
+export function splitByNeed(items: readonly DecisionItem[]): NeedSplit {
+  const needsMe: DecisionItem[] = [];
+  const waitingOnOthers: DecisionItem[] = [];
+  for (const item of items) {
+    // 用「过完处置的动作」判断：对账条目即使宿主列了 send，也不该进首屏——
+    // 它此刻唯一该做的是查证，而查证不是本屏能提交的动作。
+    if (visibleSubmittable(item).length > 0) {
+      needsMe.push(item);
+    } else {
+      waitingOnOthers.push(item);
+    }
+  }
+  return { needsMe, waitingOnOthers };
+}
+
+/** 两组各自的标题。数字由调用方给，避免这里再数一遍列表。 */
+export function groupNotes(
+  needsMeCount: number,
+  waitingCount: number,
+): { readonly primary: string; readonly secondary: string } {
+  const primary =
+    needsMeCount === 0
+      ? "首屏没有需要你动手的待决"
+      : `需要你动手（${needsMeCount} 条）`;
+  const secondary =
+    waitingCount === 0
+      ? ""
+      : `另有 ${waitingCount} 条不在本屏受理：等他人处理，或在别的环节继续`;
+  return { primary, secondary };
+}

@@ -40,6 +40,8 @@ import {
   noActionNote,
   submittableActions,
 } from "../screen32.js";
+import { decisionCard, groupNotes, splitByNeed } from "../card.js";
+import { DecisionCard } from "../cardview.js";
 import type { DecisionForm } from "../screen32.js";
 import {
   ABANDON_LABEL,
@@ -130,10 +132,35 @@ const selected = computed(
   () => items.value.find((item) => item.id === selectedId.value) ?? null,
 );
 
-/** 列表行一次算好：模板里反复调 `decisionRow` 会在每次渲染重建一遍对象。 */
-const viewRows = computed(() =>
-  items.value.map((item) => ({ item, row: decisionRow(item) })),
+/**
+ * 首屏只列「你能在这里动手」的条目；其余退到第二组，保留处理人。
+ *
+ * 分组与卡片文案都在 `card.ts`，模板只负责按组画。这样「首屏该有什么」是可以用
+ * `node --test` 钉住的判断，而不是藏在 `v-if` 里的约定。
+ */
+const split = computed(() => splitByNeed(items.value));
+
+const notes = computed(() =>
+  groupNotes(split.value.needsMe.length, split.value.waitingOnOthers.length),
 );
+
+/**
+ * 两张列表的卡片。`othersNeedMe` 说的是「除本条外还能动手的条数」：
+ * 首屏里的条目要减掉自己，第二组里的条目不用——它们自己本来就动不了。
+ */
+const cards = computed(() => {
+  const total = split.value.needsMe.length;
+  return {
+    needsMe: split.value.needsMe.map((item) => ({
+      item,
+      view: decisionCard(item, { othersNeedMe: total - 1 }),
+    })),
+    waiting: split.value.waitingOnOthers.map((item) => ({
+      item,
+      view: decisionCard(item, { othersNeedMe: total }),
+    })),
+  };
+});
 
 const selectedRow = computed(() => (selected.value ? decisionRow(selected.value) : null));
 
@@ -476,25 +503,31 @@ onUnmounted(() => {
         {{ emptyDecisions(committedProject.length > 0) }}
       </p>
 
-      <ul v-else class="decisions">
-        <li v-for="entry in viewRows" :key="entry.row.id">
-          <button
-            type="button"
-            class="decision-row"
-            :class="{ active: entry.row.id === selectedId }"
-            @click="select(entry.item)"
-          >
-            <span class="badge">{{ entry.row.kind }}</span>
-            <span class="mono">{{ entry.row.project }}</span>
-            <span class="mono">{{ entry.row.target }}</span>
-            <span class="summary">{{ entry.row.summary }}</span>
-            <span class="owner">责任人 {{ entry.row.owner }}</span>
-            <span class="actions mono">
-              {{ entry.row.actions.map((action) => action.code).join(" / ") || "无可采取动作" }}
-            </span>
-          </button>
-        </li>
-      </ul>
+      <template v-else>
+        <p id="decisions-primary" class="hint">{{ notes.primary }}</p>
+        <ul v-if="cards.needsMe.length > 0" class="decisions" aria-labelledby="decisions-primary">
+          <li v-for="entry in cards.needsMe" :key="entry.item.id">
+            <DecisionCard
+              :view="entry.view"
+              :selected="entry.item.id === selectedId"
+              @select="select(entry.item)"
+            />
+          </li>
+        </ul>
+
+        <template v-if="cards.waiting.length > 0">
+          <p id="decisions-waiting" class="hint">{{ notes.secondary }}</p>
+          <ul class="decisions waiting" aria-labelledby="decisions-waiting">
+            <li v-for="entry in cards.waiting" :key="entry.item.id">
+              <DecisionCard
+                :view="entry.view"
+                :selected="entry.item.id === selectedId"
+                @select="select(entry.item)"
+              />
+            </li>
+          </ul>
+        </template>
+      </template>
     </article>
 
     <article v-if="selected && selectedRow" class="card">

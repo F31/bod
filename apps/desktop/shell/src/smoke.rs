@@ -324,6 +324,8 @@ fn sequence(app: &AppHandle<Wry>, deadline: Instant, steps: &mut Vec<Value>) -> 
         .and_then(guard_error)?;
         Ok(json!({
             "rows": snapshot["decisionRows"],
+            "first_lines": snapshot["decisionFirstLines"],
+            "waiting": snapshot["decisionWaiting"],
             "inactive": snapshot["inactive"],
             "headings": snapshot["headings"],
         }))
@@ -566,6 +568,9 @@ const SNAPSHOT: &str = r#"
     notice: t(q('.notice')),
     receipts: qa('.receipt').map(t),
     decisionRows: qa('ul.decisions li').length,
+    // 首行是「动词 · 对象」：真窗口里读一次，比只看 SSR 断言更接近用户看到的东西。
+    decisionFirstLines: qa('[data-role="first-line"]').map(t),
+    decisionWaiting: qa('ul.decisions.waiting li').length,
     deliverableRows: qa('ul.deliverables li').length,
     inactive: qa('.inactive-note').map(t),
     summary: refresh ? t(refresh) : null,

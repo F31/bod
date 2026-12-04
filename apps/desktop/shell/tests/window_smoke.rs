@@ -81,6 +81,28 @@ fn real_window_renders_three_screens_and_imports_an_assignment() {
     let decisions = find("decisions_view");
     assert_eq!(decisions["ok"], json!(true), "{decisions}");
 
+    // 2.1：有行就必须有「动词 · 对象」的首行，且一条行一个首行。
+    // 这条读的是真 WebView 里的 DOM，不是 SSR 出来的字符串。
+    let rows = decisions["detail"]["rows"].as_u64().unwrap_or(0);
+    // 读数入账：`--nocapture` 时把这一屏的真窗口读数打出来，省得「通过」只有一行绿字。
+    eprintln!("decisions_view: {}", decisions["detail"]);
+    let first_lines = decisions["detail"]["first_lines"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        first_lines.len() as u64,
+        rows,
+        "首行数量与列表行数不一致（有行没画画，或画了看不到）：{decisions}"
+    );
+    for line in &first_lines {
+        let text = line.as_str().unwrap_or_default();
+        assert!(
+            text.contains(" · "),
+            "首行不是「动词 · 对象」：{text}（{decisions}）"
+        );
+    }
+
     // CSP 在真窗口里真的挡住了页面里的内联脚本（此前只到「配置被接受」）。
     let csp = find("csp_blocks_inline_script");
     assert_eq!(csp["ok"], json!(true), "{csp}");
@@ -403,6 +425,18 @@ impl Fixture {
                     println!("{}", serde_json::to_string_pretty(&value).unwrap());
                     return value;
                 }
+            }
+            if let Some(status) = shell.try_wait().expect("查询桌面壳退出状态") {
+                // 退出前可能刚写完报告，最后再读取一次。
+                if let Ok(text) = fs::read_to_string(&report)
+                    && let Ok(value) = serde_json::from_str::<Value>(&text)
+                {
+                    return value;
+                }
+                panic!(
+                    "桌面壳已退出（{status}），未写出有效报告：{}",
+                    report.display()
+                );
             }
             std::thread::sleep(Duration::from_millis(200));
         }

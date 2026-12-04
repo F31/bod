@@ -238,6 +238,78 @@ button.ghost {
   opacity: 0.75;
 }
 
+/*
+ * 待决卡：首行「动词 · 对象」，下面三个元信息，再下一个「为什么需要我」。
+ * 卡片本身不是卡片（外面已经有一层），只是列表里的一个条目。
+ */
+.decision-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.25rem 0;
+}
+
+.decision-card .decision-row {
+  grid-template-columns: auto 1fr;
+  gap: 0.5rem;
+  padding: 0.35rem 0.5rem;
+}
+
+.decision-card .first-line {
+  font-size: 0.95rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.decision-card .meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.9rem;
+  margin: 0;
+  font-size: 0.78rem;
+  opacity: 0.88;
+}
+
+/* 未知不是结论：斜体 + 降不透明度，扫一眼能分出「没答」与「答了」。 */
+.decision-card .meta-item.unknown,
+.decision-card .why li.unknown {
+  font-style: italic;
+  opacity: 0.68;
+}
+
+.decision-card .why-toggle {
+  align-self: flex-start;
+  font-size: 0.78rem;
+  padding: 0.2rem 0.55rem;
+}
+
+.decision-card .why {
+  border-top: 1px dashed color-mix(in srgb, currentColor 20%, transparent);
+  padding-top: 0.35rem;
+}
+
+.decision-card .why h3 {
+  margin: 0.35rem 0 0.15rem;
+  font-size: 0.8rem;
+  opacity: 0.8;
+}
+
+.decision-card .why ul {
+  margin: 0;
+  padding-left: 1rem;
+  font-size: 0.8rem;
+}
+
+.decision-card .why li {
+  margin: 0.1rem 0;
+  overflow-wrap: anywhere;
+}
+
+/* 第二组不是「次要信息」而是「不该由你动手」：整组压低一点，别抢首屏。 */
+.decisions.waiting .decision-card {
+  opacity: 0.85;
+}
+
 .actions-pick .action {
   display: grid;
   grid-template-columns: auto 1fr;
