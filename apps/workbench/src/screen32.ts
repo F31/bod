@@ -11,6 +11,7 @@
  */
 
 import { ApiError } from "./api.js";
+import { isResend, readDisposition } from "./disposition.js";
 import type { Built } from "./result.js";
 import type {
   DecisionItem,
@@ -171,6 +172,15 @@ export function buildDecisionSubmission(
     return {
       ok: false,
       error: `「${action}」不在该条待决的可采取动作里（宿主会回 422 DECISION_ACTION_NOT_ALLOWED）`,
+    };
+  }
+  // 对账条目即使被列了 `send` 也不许从这个入口发出去：结果未明时重发就是第二次外发。
+  // 界面把按钮藏掉是呈现，这里才是闸门——两者的判据是同一个处置值。
+  if (isResend(action) && readDisposition(item.disposition) === "reconcile") {
+    return {
+      ok: false,
+      error:
+        "结果未明时不得直接重发：先按条目标识查证，或提交具名证据；重发会变成第二次外发",
     };
   }
   const option = describeAction(action);

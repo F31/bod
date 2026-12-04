@@ -3,7 +3,7 @@
 // 漂移检查：`cargo xtask workbench-dto --check`（`xtask verify --stage P0` 的 [G-1c] 跑同一条）。
 // 字段名保持契约的 snake_case：前端不做驼峰转换，少一层映射就少一处漂移点。
 // 整数统一映射为 number：超过 2^53 的 uint64 会丢精度，不得在界面侧依赖精确相等。
-// 组件数：87。
+// 组件数：88。
 
 export type Applicability =
   | "current"
@@ -73,10 +73,13 @@ export type CoverageVerdictCode =
   | "stale"
   | "unknown";
 
+export type DecisionDisposition = string;
+
 export interface DecisionItem {
   available_actions: Array<string>;
   blocking_actor: string;
   customer_id?: string | null;
+  disposition?: DecisionDisposition | null;
   environment?: string | null;
   expected_revision: string;
   id: string;
@@ -490,6 +493,7 @@ export interface ErrorResponse {
 
 export interface EvidenceStamp {
   observed_at: string;
+  restricted?: boolean;
   revision: string;
   source: string;
 }

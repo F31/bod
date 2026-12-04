@@ -27,10 +27,12 @@ import {
   targetCards,
   timelineRows,
 } from "../screen33.js";
+import { describeEvidenceStamp, evidenceSummary } from "../evidence.js";
 import type {
   DeliverableDetail,
   DeliverableItem,
   DeliverableList,
+  DeliveryTrackingView,
 } from "../generated/api.js";
 
 const props = defineProps<{
@@ -53,10 +55,18 @@ const error = ref("");
 const detailError = ref("");
 const selectedTrackingId = ref<string | null>(null);
 const detail = ref<DeliverableDetail | null>(null);
+/**
+ * 证据时间线。详情 DTO（`/workbench/deliverables/{id}`）里没有这一项，
+ * 要读只能走 `/delivery-tracking/{id}`——那是宿主裁过披露范围的形状：
+ * 客户协作者会拿到 `restricted` 的证据戳，界面照它的说法写，不自己补细节。
+ */
+const evidenceRows = ref<{ key: string; text: string; unknown: boolean }[]>([]);
+const evidenceNote = ref("");
 
 /** 列表与详情各一个作废器：刷新列表不该让「点开某一行」的结果失效，反之亦然。 */
 const latestList = createLatest();
 const latestDetail = createLatest();
+const latestEvidence = createLatest();
 
 const pendingProject = computed(
   () => projectId.value.trim() !== committedProject.value,
@@ -105,6 +115,7 @@ async function load(): Promise<LoadOutcome> {
   if (decision.commit.projectChanged) {
     // 换项目：在途详情请求作废，否则它落回时会写进现在这个视图。
     latestDetail.cancel();
+    latestEvidence.cancel();
     detailLoading.value = false;
   }
   if (decision.commit.projectChanged || decision.commit.selectionGone) {
@@ -126,6 +137,8 @@ async function select(item: DeliverableItem): Promise<void> {
   detail.value = null;
   detailError.value = "";
   detailLoading.value = true;
+  evidenceRows.value = [];
+  evidenceNote.value = "";
 
   const outcome = await latestDetail.run(() =>
     props.client.get<DeliverableDetail>(
@@ -145,6 +158,27 @@ async function select(item: DeliverableItem): Promise<void> {
     return;
   }
   detail.value = outcome.value;
+
+  // 证据单独取一次。取不到就写「读不到」——「没有证据」是结论，「读不到」是可以再试的
+  // 状态，两者混用会让一次网络失败看起来像一次干净的历史。
+  const stamps = await latestEvidence.run(() =>
+    props.client.get<DeliveryTrackingView>(
+      `/api/v1/delivery-tracking/${encodeURIComponent(item.tracking_id)}`,
+    ),
+  );
+  if (stamps.state === "stale") {
+    return;
+  }
+  if (stamps.state === "failed") {
+    evidenceNote.value =
+      "证据时间线读不到（宿主没有返回这份数据）：这不等于没有证据";
+    return;
+  }
+  evidenceRows.value = stamps.value.evidence.map((stamp) => {
+    const line = describeEvidenceStamp(stamp);
+    return { key: stamp.revision, text: line.text, unknown: line.unknown };
+  });
+  evidenceNote.value = evidenceSummary(stamps.value.evidence);
 }
 
 /** 链接定向的结论：找不到时说清是「不在当前可见列表」，而不是「不存在」。 */
@@ -213,6 +247,7 @@ onUnmounted(() => {
   document.removeEventListener("visibilitychange", handleVisibilityChange);
   latestList.cancel();
   latestDetail.cancel();
+  latestEvidence.cancel();
 });
 </script>
 
@@ -309,6 +344,19 @@ onUnmounted(() => {
 
         <p class="claim">{{ card.claimNote }}</p>
       </section>
+
+      <h3>证据时间线</h3>
+      <p class="hint">{{ evidenceNote }}</p>
+      <ul v-if="evidenceRows.length > 0" class="reconciliation">
+        <li
+          v-for="row in evidenceRows"
+          :key="row.key"
+          :class="{ unknown: row.unknown }"
+          :data-unknown="row.unknown ? 'true' : null"
+        >
+          {{ row.text }}
+        </li>
+      </ul>
 
       <h3>更正时间线</h3>
       <p v-if="timeline.length === 0" class="inactive-note">

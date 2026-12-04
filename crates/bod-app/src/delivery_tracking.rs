@@ -500,6 +500,9 @@ pub fn evidence_stamps(observations: &[ObservationRow]) -> Vec<EvidenceStamp> {
             revision: evidence_reference(observation).to_string(),
             source: observation.source_kind.to_string(),
             observed_at: observation.observed_at.clone(),
+            // 读模型产出的是完整事实；是否对某个主体裁剪由调用面决定
+            // （`delivery_api` 在按目标放行时改写 `source` / `observed_at`）。
+            restricted: false,
         })
         .collect()
 }
@@ -1238,6 +1241,7 @@ mod tests {
                 revision: "o1".to_string(),
                 source: "connector".to_string(),
                 observed_at: "2026-11-21T00:01:40Z".to_string(),
+                restricted: false,
             }],
             work_packages: Vec::new(),
             has_sendable_draft: false,

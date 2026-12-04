@@ -39,6 +39,7 @@ function coverage(overrides: Partial<DecisionItem> = {}): DecisionItem {
     customer_id: "customer-a",
     environment: "prod",
     revision: "rev-9",
+    disposition: "manual",
     ...overrides,
   };
 }
@@ -54,6 +55,7 @@ function question(overrides: Partial<DecisionItem> = {}): DecisionItem {
     required_decision: "答复澄清问题后继续",
     available_actions: [],
     expected_revision: "",
+    disposition: "manual",
     ...overrides,
   };
 }
@@ -70,6 +72,24 @@ function sendBlocked(overrides: Partial<DecisionItem> = {}): DecisionItem {
     available_actions: ["observe", "draft"],
     expected_revision: "12",
     revision: "rev-4",
+    disposition: "manual",
+    ...overrides,
+  };
+}
+
+function sendUnknown(overrides: Partial<DecisionItem> = {}): DecisionItem {
+  return {
+    id: "send-unknown:intent-9",
+    kind: "send-unknown",
+    project_id: "project-1",
+    subject: "intent-9",
+    summary: "待对账",
+    blocking_actor: "releaser-1",
+    required_decision: "核对上传结果",
+    available_actions: [],
+    expected_revision: "15",
+    revision: "rev-4",
+    disposition: "reconcile",
     ...overrides,
   };
 }
@@ -148,15 +168,23 @@ test("默认动作一定取自宿主列出的动作，不自己造", () => {
   }
 });
 
-test("五段展开按固定顺序给出：证据 / 有效期 / 其他选项 / 授权来源 / 可继续的工作", () => {
+test("六段展开按固定顺序给出：怎么处理 / 证据 / 有效期 / 其他选项 / 授权来源 / 可继续的工作", () => {
   const card = decisionCard(coverage(), { othersNeedMe: 2 });
   assert.deepEqual(
     card.sections.map((section) => section.key),
-    ["evidence", "validity", "options", "authority", "meanwhile"],
+    [
+      "disposition",
+      "evidence",
+      "validity",
+      "options",
+      "authority",
+      "meanwhile",
+    ],
   );
   assert.deepEqual(
     card.sections.map((section) => section.title),
     [
+      "怎么处理：人工裁定（分列）",
       "证据",
       "有效期",
       "其他选项",
@@ -164,6 +192,134 @@ test("五段展开按固定顺序给出：证据 / 有效期 / 其他选项 / �
       "可继续的工作",
     ],
   );
+});
+
+test("人工裁定把动作按补资料 / 批准动作 / 签署目标分列，空列也说出来", () => {
+  const card = decisionCard(sendBlocked(), { othersNeedMe: 0 });
+  const section = card.sections.find((s) => s.key === "disposition");
+  assert.ok(section);
+  assert.equal(section.title, "怎么处理：人工裁定（分列）");
+  assert.deepEqual(
+    section.lines.map((line) => line.text),
+    [
+      "补资料：补证观察（本屏可提交）",
+      "批准动作：重装草稿（在交办页）",
+      "签署目标：这一条不需要",
+    ],
+  );
+
+  // 三列都返回：空列写「这一条不需要」，而不是消失。消失会让人以为这一类
+  // 不存在，而事实是「这条不要求它」。
+  const bare = decisionCard(question(), { othersNeedMe: 0 });
+  const bareSection = bare.sections.find((s) => s.key === "disposition");
+  assert.equal(bareSection?.lines.length, 3);
+  assert.ok(bareSection?.lines.every((line) => /这一条不需要/.test(line.text)));
+});
+
+test("待决对账：重发从选项里消失，首屏也不收它", () => {
+  // 宿主即使列了 send，界面也不摆出来——「隐藏直接重发」改的是选项集合本身，
+  // 只写一句「不建议重发」而按钮还在，点下去就是第二次外发。
+  const withSend = sendUnknown({ available_actions: ["send", "observe"] });
+  const card = decisionCard(withSend, { othersNeedMe: 0 });
+  assert.equal(card.blocksResend, true);
+  const options = card.sections.find((s) => s.key === "options");
+  assert.ok(options);
+  assert.ok(
+    options.lines.every((line) => !/重新提交/.test(line.text)),
+    `重发不得出现在选项里：${options.lines.map((line) => line.text).join(" | ")}`,
+  );
+  assert.equal(defaultAction(withSend)?.code, "observe", "剩下的动作照旧可选");
+
+  const section = card.sections.find((s) => s.key === "disposition");
+  assert.equal(section?.title, "怎么处理：待决对账");
+  assert.ok(section?.lines.some((line) => /结果待核对/.test(line.text)));
+  assert.ok(section?.lines.some((line) => /不提供直接重发/.test(line.text)));
+
+  // 只有 send 一条时，重发消失后这一条不再进首屏——但它不消失，退到第二组。
+  const sendOnly = sendUnknown({ available_actions: ["send"] });
+  assert.equal(defaultAction(sendOnly), null);
+  const split = splitByNeed([sendOnly]);
+  assert.deepEqual(
+    split.needsMe.map((item) => item.id),
+    [],
+  );
+  assert.deepEqual(
+    split.waitingOnOthers.map((item) => item.id),
+    ["send-unknown:intent-9"],
+  );
+});
+
+test("自动决定只报「已裁定」，策略与结果缺事实时写未知", () => {
+  const card = decisionCard(coverage({ disposition: "auto-decided" }), {
+    othersNeedMe: 0,
+  });
+  const section = card.sections.find((s) => s.key === "disposition");
+  assert.equal(section?.title, "怎么处理：自动决定");
+  assert.equal(
+    section?.lines[0]?.text,
+    "宿主已按策略自动裁定，不需要你在本屏决定",
+  );
+  assert.equal(section?.lines[0]?.unknown, false);
+  assert.match(section?.lines[1]?.text ?? "", /策略与裁定结果未知/);
+  assert.equal(section?.lines[1]?.unknown, true);
+  assert.equal(card.disposition, "自动决定");
+});
+
+test("自动补证只说「确认来源可用」，受限来源的细节不在卡上出现", () => {
+  const card = decisionCard(coverage({ disposition: "auto-evidence" }), {
+    othersNeedMe: 0,
+  });
+  const section = card.sections.find((s) => s.key === "disposition");
+  assert.equal(section?.title, "怎么处理：自动补证");
+  assert.equal(
+    section?.lines[0]?.text,
+    "宿主已自动核对来源，你只需确认来源是否可用",
+  );
+  assert.match(section?.lines[1]?.text ?? "", /受限来源不展示名称、地址与时间/);
+  assert.equal(section?.lines[1]?.unknown, true);
+});
+
+test("宿主没给处置类别时写未知，不按待决类型反推", () => {
+  const card = decisionCard(coverage({ disposition: null }), { othersNeedMe: 0 });
+  const section = card.sections.find((s) => s.key === "disposition");
+  assert.equal(section?.title, "怎么处理");
+  assert.equal(section?.lines[0]?.unknown, true);
+  assert.match(section?.lines[0]?.text ?? "", /处置类别未知/);
+  assert.equal(card.disposition, "处置类别未知");
+  assert.equal(card.blocksResend, false);
+
+  // 不认识的码既不是「人工裁定」，也不是「对账」：猜一个就等于替宿主声称它做过处置。
+  const weird = decisionCard(coverage({ disposition: "semi-auto" }), {
+    othersNeedMe: 0,
+  });
+  assert.equal(weird.disposition, "处置类别未知");
+  assert.equal(weird.blocksResend, false);
+});
+
+test("DOM：人工裁定三列与「不提供直接重发」都落在页面上", async () => {
+  const manual = await renderToString(
+    h(DecisionCard, {
+      view: decisionCard(sendBlocked(), { othersNeedMe: 0 }),
+      initialExpanded: true,
+    }),
+  );
+  assert.match(manual, /data-section="disposition"/);
+  assert.match(manual, /补资料：补证观察（本屏可提交）/);
+  assert.match(manual, /批准动作：重装草稿（在交办页）/);
+  assert.match(manual, /签署目标：这一条不需要/);
+
+  const reconcile = await renderToString(
+    h(DecisionCard, {
+      view: decisionCard(sendUnknown({ available_actions: ["send"] }), {
+        othersNeedMe: 0,
+      }),
+      initialExpanded: true,
+    }),
+  );
+  assert.match(reconcile, /怎么处理：待决对账/);
+  assert.match(reconcile, /界面不提供直接重发/);
+  // 重发按钮不在页面上：宿主列了 send，但这一条的结果还没着落。
+  assert.doesNotMatch(reconcile, /重新提交/);
 });
 
 test("缺事实时写未知，而不是写成一个正常结论", () => {
@@ -289,6 +445,7 @@ test("DOM：展开态把首行、元信息与五段都渲染出来", async () =>
   assert.match(html, /data-meta="影响目标"[^>]*>影响目标 customer-a\/prod</);
   assert.match(html, /data-meta="提交修订"[^>]*>提交修订 7</);
   for (const key of [
+    "disposition",
     "evidence",
     "validity",
     "options",

@@ -77,6 +77,30 @@ test("与宿主 4.2/4.3 同一夹具：装配出的请求体就是仓库里的�
   );
 });
 
+test("对账条目即使列了 send 也提交不出去：闸门与呈现用同一个处置值", () => {
+  const item = coverageItem({
+    id: "send-unknown:si-9",
+    kind: "send-unknown",
+    available_actions: ["send"],
+    disposition: "reconcile",
+  });
+  const built = buildDecisionSubmission(item, form({ action: "send" }), "k-9");
+  assert.equal(built.ok, false);
+  if (built.ok) {
+    return;
+  }
+  assert.match(built.error, /不得直接重发/);
+  assert.match(built.error, /第二次外发/);
+
+  // 这条闸只挡重发：同一条目换成 observe 照旧放行。
+  const observe = buildDecisionSubmission(
+    { ...item, available_actions: ["observe", "send"] },
+    form(),
+    "k-10",
+  );
+  assert.equal(observe.ok, true);
+});
+
 test("没有摘要与制品修订时发 null，不声称版本时 revision 是空串", () => {
   // 两条相反的默认值：`digest` / `artifact_revision` 可空，空串会被当成「摘要就是空」；
   // `revision` 的契约默认值是空串，它正好表示「不声称版本」。

@@ -553,9 +553,9 @@ mod tests {
         );
         assert_eq!(
             drifted.unwrap(),
-            87,
+            88,
             "组件数变了就说明契约换了，读数要一起更新\
-             （87 = 86 + V16-T1 的 DecisionRevisionConflict）"
+             （88 = 86 + V16-T1 的 DecisionRevisionConflict + 2.2 的 DecisionDisposition）"
         );
     }
 

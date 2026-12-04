@@ -11,6 +11,13 @@
  */
 
 import type { DecisionItem } from "./generated/api.js";
+import {
+  dispositionLabel,
+  readDisposition,
+  splitManual,
+  visibleActions,
+} from "./disposition.js";
+import type { Disposition } from "./disposition.js";
 import { actionOptions, decisionRow, ownerLabel } from "./screen32.js";
 import type { ActionOption } from "./screen32.js";
 
@@ -21,6 +28,7 @@ export interface CardLine {
 }
 
 export type CardSectionKey =
+  | "disposition"
   | "evidence"
   | "validity"
   | "options"
@@ -43,6 +51,10 @@ export interface CardMeta {
 export interface DecisionCardView {
   readonly id: string;
   readonly kind: string;
+  /** 处置类别标签；未知时是「处置类别未知」，不是空白。 */
+  readonly disposition: string;
+  /** 对账处置为真：界面不给重发入口，提交闸门也会挡。 */
+  readonly blocksResend: boolean;
   readonly verb: string;
   readonly object: string;
   readonly firstLine: string;
@@ -74,9 +86,14 @@ function kindLabel(kind: string): string {
   return KIND_LABELS[kind] ?? kind;
 }
 
-/** 这一条此刻真正摆在人面前的动作。 */
+/**
+ * 这一条此刻真正摆在人面前的动作。
+ *
+ * 先过处置：对账处置下 `send` 要从集合里消失，否则「隐藏直接重发」就只是一句话，
+ * 按钮还在原地等人点。
+ */
 function visibleOptions(item: DecisionItem): readonly ActionOption[] {
-  return actionOptions(item);
+  return visibleActions(readDisposition(item.disposition), actionOptions(item));
 }
 
 function visibleSubmittable(item: DecisionItem): readonly ActionOption[] {
@@ -111,6 +128,94 @@ export function cardObject(item: DecisionItem): string {
 /** 默认动作：能提交的里面取第一个，否则取宿主列出的第一个，都没有就是 `null`。 */
 export function defaultAction(item: DecisionItem): ActionOption | null {
   return visibleSubmittable(item).at(0) ?? visibleOptions(item).at(0) ?? null;
+}
+
+/**
+ * 处置段：这一条「怎么处理」。
+ *
+ * 排在证据之前，因为它是用户的第一个问题（「这要我做什么吗」），证据是追问。
+ * 四类各按规格给允许的下一步；宿主没给的类别就说未知，不拿 `kind` 顶替。
+ */
+function dispositionSection(
+  item: DecisionItem,
+  disposition: Disposition | null,
+): CardSection {
+  if (disposition === null) {
+    return {
+      key: "disposition",
+      title: "怎么处理",
+      lines: [
+        {
+          text: "处置类别未知（宿主未给出，或给的是界面不认识的码）；界面不按待决类型反推，请按「所需决定」处理",
+          unknown: true,
+        },
+      ],
+    };
+  }
+  switch (disposition) {
+    case "auto-decided":
+      return {
+        key: "disposition",
+        title: "怎么处理：自动决定",
+        lines: [
+          { text: "宿主已按策略自动裁定，不需要你在本屏决定", unknown: false },
+          {
+            text: "适用的策略与裁定结果未知（列表未给出；需到目标详情核对依据）",
+            unknown: true,
+          },
+        ],
+      };
+    case "auto-evidence":
+      return {
+        key: "disposition",
+        title: "怎么处理：自动补证",
+        lines: [
+          { text: "宿主已自动核对来源，你只需确认来源是否可用", unknown: false },
+          {
+            text: "核对来源与更新时间未知（列表未给出；受限来源不展示名称、地址与时间）",
+            unknown: true,
+          },
+        ],
+      };
+    case "manual": {
+      const split = splitManual(visibleOptions(item));
+      return {
+        key: "disposition",
+        title: "怎么处理：人工裁定（分列）",
+        lines: split.map((part) => ({
+          text:
+            part.actions.length === 0
+              ? `${part.title}：这一条不需要`
+              : `${part.title}：${part.actions
+                  .map(
+                    (option) =>
+                      `${option.label}（${option.here ? "本屏可提交" : "在交办页"}）`,
+                  )
+                  .join(" / ")}`,
+          unknown: false,
+        })),
+      };
+    }
+    case "reconcile":
+      return {
+        key: "disposition",
+        title: "怎么处理：待决对账",
+        lines: [
+          {
+            text: "发送后失联，结果待核对：这既不代表没发出去，也不代表已送达",
+            unknown: false,
+          },
+          {
+            text: "界面不提供直接重发：结果未明时重发就是第二次外发",
+            unknown: false,
+          },
+          {
+            text: "可以做的：按条目标识查证、提交具名证据、或移交给能查证的人",
+            unknown: false,
+          },
+        ],
+      };
+  }
 }
 
 function evidenceSection(item: DecisionItem): CardSection {
@@ -231,6 +336,7 @@ export interface CardContext {
 export function decisionCard(item: DecisionItem, context: CardContext): DecisionCardView {
   const object = cardObject(item);
   const verb = cardVerb(item);
+  const disposition = readDisposition(item.disposition);
   const canAct = visibleSubmittable(item).length > 0;
   const owner = ownerLabel(item.blocking_actor);
   // 影响目标只认客户/环境：`subject` 是条目标识（意图号、问题号），拿它冒充目标会
@@ -257,6 +363,8 @@ export function decisionCard(item: DecisionItem, context: CardContext): Decision
   return {
     id: item.id,
     kind: kindLabel(item.kind),
+    disposition: dispositionLabel(disposition),
+    blocksResend: disposition === "reconcile",
     verb,
     object,
     firstLine: `${verb} · ${object}`,
@@ -266,6 +374,7 @@ export function decisionCard(item: DecisionItem, context: CardContext): Decision
       ? null
       : `这条不在这里受理：等 ${owner} 处理；当前授权内没有可提交的动作（界面不判定权限，以宿主列表为准）。`,
     sections: [
+      dispositionSection(item, disposition),
       evidenceSection(item),
       validitySection(),
       optionsSection(item),

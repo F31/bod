@@ -198,6 +198,31 @@
         ],
         "type": "string"
       },
+      "DecisionDisposition": {
+        "description": "宿主对一条待决的处置类别（规格 §二之五·1、§3.2）。\n\n四类里前两类是「不需要人在本屏裁定」：`auto-decided` 是宿主按策略已经定完，界面只\n展示策略与结果；`auto-evidence` 是宿主自己核对了来源，人只需确认来源可用。后两类\n要人：`manual` 分补资料 / 批准动作 / 签署目标，`reconcile` 是发出去就失联、结果未明。\n\n**本切片的产出点只有后两类**：待决队列收的是「缺证据 / 发送被拦 / 回执未知 / 待澄清\n/ 对账案件」，自动决定与自动补证在没有委任自动裁决与自动核对通道时不会产生条目，\n所以这两种值前端能渲染、宿主产不出，如实记在报告里，不用构造值凑满四格。",
+        "oneOf": [
+          {
+            "const": "auto-decided",
+            "description": "宿主已按策略裁定，不需要人再决定。",
+            "type": "string"
+          },
+          {
+            "const": "auto-evidence",
+            "description": "宿主已自动核对来源，人只需确认来源（按权限裁剪）。",
+            "type": "string"
+          },
+          {
+            "const": "manual",
+            "description": "必须由人裁定：补资料 / 批准动作 / 签署目标。",
+            "type": "string"
+          },
+          {
+            "const": "reconcile",
+            "description": "发送后失联，结果未明：只查证，不重发。",
+            "type": "string"
+          }
+        ]
+      },
       "DecisionItem": {
         "additionalProperties": false,
         "description": "待决条目。身份由 `id` 去重：同一目标/意图/问题/案件只出现一次。",
@@ -216,6 +241,17 @@
               "string",
               "null"
             ]
+          },
+          "disposition": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DecisionDisposition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "宿主对这条待决的处置类别。缺省即「宿主没给」，界面显示未知，不据类别反推。\n\n它是**处置**，不是类型：同一种 `kind` 在不同事实下处置不同（发送被拦可以靠补证、\n也可以靠重装草稿），而客户关心的是「这件事是自动办完了、还是得我动手、还是结果\n还没着落」。所以这一格由产生条目的那处按事实填，不从 `kind` 推导。"
           },
           "environment": {
             "type": [
@@ -2071,13 +2107,18 @@
         "description": "一条证据的时间戳与来源。GET 用它说明「结论是按哪一版证据得出的」。",
         "properties": {
           "observed_at": {
+            "description": "该证据的观察时间（RFC 3339）。受限时为空串：时间能被拿来反推是哪次外部动作。",
             "type": "string"
+          },
+          "restricted": {
+            "description": "来源与时间是否被披露策略裁掉了。\n\n不加这一格的话，前端看到空串只能写「未知」——而「不知道」与「被挡住」是两件事，\n前者可能只是数据没采到，后者是可以去要权限的。",
+            "type": "boolean"
           },
           "revision": {
             "type": "string"
           },
           "source": {
-            "description": "来源类别：`connector` / `manual` / `internal`。",
+            "description": "来源类别：`connector` / `manual` / `internal`。\n\n对只能按目标读的客户协作者，这一格是 `restricted`：类别本身就指向「有个外部\n连接实例在给这条供货」，属于来源信息，不是结论。`revision` 照旧给——结论要靠\n它对上证据，少给它就等于让人无法核对。",
             "type": "string"
           }
         },

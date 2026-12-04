@@ -1262,6 +1262,16 @@ fn evaluate_read(
         view.evidence
             .retain(|stamp| kept.contains(stamp.revision.as_str()));
 
+        // 保留下来的那几条仍然带着来源类别与观察时间：类别指向「哪个外部通道在供货」，
+        // 时间能被拿来对上是哪一次外部动作。客户协作者只需要核对「结论对上的是哪一版
+        // 证据」，所以按 `revision` 保留、把另外两格裁掉。裁掉这件事本身要留痕
+        // （`restricted=true`）——空串会被读成「没采到」，那是另一个意思。
+        for stamp in view.evidence.iter_mut() {
+            stamp.source = RESTRICTED_EVIDENCE_SOURCE.to_string();
+            stamp.observed_at = String::new();
+            stamp.restricted = true;
+        }
+
         // 一条都看不到时必须与「文档不存在」同答。回 200 空 targets 会泄漏
         // 「这条记录确实存在，只是里面没有你的目标」。
         if view.targets.is_empty() {
@@ -3783,9 +3793,23 @@ pub struct TargetCoverage {
 pub struct EvidenceStamp {
     pub revision: String,
     /// 来源类别：`connector` / `manual` / `internal`。
+    ///
+    /// 对只能按目标读的客户协作者，这一格是 `restricted`：类别本身就指向「有个外部
+    /// 连接实例在给这条供货」，属于来源信息，不是结论。`revision` 照旧给——结论要靠
+    /// 它对上证据，少给它就等于让人无法核对。
     pub source: String,
+    /// 该证据的观察时间（RFC 3339）。受限时为空串：时间能被拿来反推是哪次外部动作。
     pub observed_at: String,
+    /// 来源与时间是否被披露策略裁掉了。
+    ///
+    /// 不加这一格的话，前端看到空串只能写「未知」——而「不知道」与「被挡住」是两件事，
+    /// 前者可能只是数据没采到，后者是可以去要权限的。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restricted: bool,
 }
+
+/// 受限证据的 `source` 取值。与三个真实类别同形，客户端按值判断，不按「有没有」猜。
+pub const RESTRICTED_EVIDENCE_SOURCE: &str = "restricted";
 
 // ---------------------------------------------------------------------------
 // POST /api/v1/delivery-tracking/imports
@@ -5311,6 +5335,47 @@ mod tests {
             view.evidence.iter().all(|stamp| stamp.revision != "rev-b"),
             "别的客户的证据修订不得随视图送出去：{:?}",
             view.evidence
+        );
+    }
+
+    /// 2.2 判据：受限来源对无权者不泄露类别与更新时间。
+    ///
+    /// 客户协作者能核对「结论对上的是哪一版证据」（`revision` 保留），但来源类别与观察
+    /// 时间这两格要裁掉：类别指向「哪个外部通道在供货」，时间能被拿来对上是哪一次外部
+    /// 动作。裁剪本身留痕（`restricted`），否则空串会被读成「没采到」——那会让人去查一个
+    /// 不存在的数据缺口，而不是去要权限。
+    #[test]
+    fn a_customer_collaborator_gets_redacted_evidence_stamps() {
+        let view = read_as("user-cust-a", "tracking-1").expect("有本客户目标时应可读取");
+        assert_eq!(view.targets.len(), 1, "只见本客户");
+        assert!(
+            !view.evidence.is_empty(),
+            "要证明「留下来的证据被裁掉」，先得有一条留下来：{:?}",
+            view.evidence
+        );
+        for stamp in &view.evidence {
+            assert_eq!(stamp.source, RESTRICTED_EVIDENCE_SOURCE, "{stamp:?}");
+            assert_eq!(stamp.observed_at, "", "观察时间会泄漏是哪一次外部动作");
+            assert!(stamp.restricted, "裁掉这件事要留痕：{stamp:?}");
+            assert!(
+                !stamp.revision.trim().is_empty(),
+                "结论要靠 revision 对上证据：{stamp:?}"
+            );
+        }
+
+        // 项目成员拿到的仍是完整来源与时间：裁剪只针对「按目标放行」的读者。
+        let full = read_as("user-dev", "tracking-1").expect("成员应可读取");
+        assert!(
+            full.evidence
+                .iter()
+                .any(|stamp| stamp.source == "connector" && !stamp.observed_at.is_empty()),
+            "成员要看到真实来源类别与时间：{:?}",
+            full.evidence
+        );
+        assert!(
+            full.evidence.iter().all(|stamp| !stamp.restricted),
+            "成员读到的不是受限形态：{:?}",
+            full.evidence
         );
     }
 

@@ -94,6 +94,13 @@ pub struct DecisionItem {
     pub environment: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    /// 宿主对这条待决的处置类别。缺省即「宿主没给」，界面显示未知，不据类别反推。
+    ///
+    /// 它是**处置**，不是类型：同一种 `kind` 在不同事实下处置不同（发送被拦可以靠补证、
+    /// 也可以靠重装草稿），而客户关心的是「这件事是自动办完了、还是得我动手、还是结果
+    /// 还没着落」。所以这一格由产生条目的那处按事实填，不从 `kind` 推导。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<DecisionDisposition>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -104,6 +111,28 @@ pub enum DecisionKind {
     SendUnknown,
     Question,
     Case,
+}
+
+/// 宿主对一条待决的处置类别（规格 §二之五·1、§3.2）。
+///
+/// 四类里前两类是「不需要人在本屏裁定」：`auto-decided` 是宿主按策略已经定完，界面只
+/// 展示策略与结果；`auto-evidence` 是宿主自己核对了来源，人只需确认来源可用。后两类
+/// 要人：`manual` 分补资料 / 批准动作 / 签署目标，`reconcile` 是发出去就失联、结果未明。
+///
+/// **本切片的产出点只有后两类**：待决队列收的是「缺证据 / 发送被拦 / 回执未知 / 待澄清
+/// / 对账案件」，自动决定与自动补证在没有委任自动裁决与自动核对通道时不会产生条目，
+/// 所以这两种值前端能渲染、宿主产不出，如实记在报告里，不用构造值凑满四格。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecisionDisposition {
+    /// 宿主已按策略裁定，不需要人再决定。
+    AutoDecided,
+    /// 宿主已自动核对来源，人只需确认来源（按权限裁剪）。
+    AutoEvidence,
+    /// 必须由人裁定：补资料 / 批准动作 / 签署目标。
+    Manual,
+    /// 发送后失联，结果未明：只查证，不重发。
+    Reconcile,
 }
 
 /// 交付物条目：一个可见目标一行。
@@ -415,6 +444,8 @@ fn coverage_decision(
         customer_id: Some(target.target.customer_id.clone()),
         environment: Some(target.target.environment.clone()),
         revision: target.evidence_revision.clone(),
+        // 覆盖缺口要人补一条观察才算数：宿主不会替人「看见」客户环境。
+        disposition: Some(DecisionDisposition::Manual),
     }
 }
 
@@ -442,6 +473,8 @@ fn send_decision(
             customer_id: None,
             environment: None,
             revision: nonempty(&intent.evidence_revision),
+            // 被拦的发送要人按阻断原因补证或重装草稿：这一条等的就是人的动作。
+            disposition: Some(DecisionDisposition::Manual),
         });
     }
     let unknown =
@@ -464,6 +497,8 @@ fn send_decision(
         customer_id: None,
         environment: None,
         revision: nonempty(&intent.evidence_revision),
+        // 发出去就失联：结果是「待核对」，不是「等人批」。界面据此隐藏直接重发。
+        disposition: Some(DecisionDisposition::Reconcile),
     })
 }
 
@@ -483,6 +518,8 @@ fn case_decision(case: &ReconciliationCase, action_open: impl Fn(&str) -> bool) 
         customer_id: None,
         environment: None,
         revision: None,
+        // 对账案件的下一步是「查证」，不是「再发一次」。
+        disposition: Some(DecisionDisposition::Reconcile),
     }
 }
 
@@ -522,6 +559,8 @@ fn question_decision(
         customer_id: None,
         environment: None,
         revision: None,
+        // 澄清问题只能由人答复：没有任何自动通道能替答「这个发布窗口是哪天」。
+        disposition: Some(DecisionDisposition::Manual),
     }
 }
 
@@ -874,6 +913,121 @@ mod tests {
             "回执未知要按意图标识可定位"
         );
         assert_eq!(unknown.tracking_id.as_deref(), Some("trk-a"));
+    }
+
+    /// 2.2 判据：四类处置在待决项上可区分，且「自动」两类不由投影自己编。
+    ///
+    /// 待决队列收的全是「要人做」或「要人对账」的条目：覆盖缺口要人补一条观察、被拦的
+    /// 发送要人按阻断原因处理、澄清问题只能人答——这三类都是 `manual`。回执未知与对账
+    /// 案件的结果还没着落，是 `reconcile`。
+    ///
+    /// `auto-decided` / `auto-evidence` 需要委任自动裁决与自动核对通道，本切片没有这两条
+    /// 通道，所以它们**不得出现**。这一条断言是防「为了四格都有，让投影自报一个没有事实
+    /// 支撑的处置」——那种值前端会照画，用户会读成「宿主已经自动办完了」。
+    #[test]
+    fn dispositions_separate_manual_from_reconcile_and_never_claim_auto() {
+        let facts = facts_member_of("project-1");
+        let view = view_with_pending("trk-a", "project-1", "customer-a");
+
+        let blocked = SendIntentSnapshot {
+            send_intent_id: "si-blocked".to_string(),
+            tracking_id: "trk-a".to_string(),
+            project_id: "project-1".to_string(),
+            target_id: "t-customer-a".to_string(),
+            status: "pending-review".to_string(),
+            block_reason: "缺客户侧部署证据".to_string(),
+            reconcile_note: String::new(),
+            evidence_revision: "rev-a".to_string(),
+            accepted_by: "user-dev".to_string(),
+            outbox_status: None,
+        };
+        let unknown = SendIntentSnapshot {
+            send_intent_id: "si-unknown".to_string(),
+            tracking_id: "trk-a".to_string(),
+            project_id: "project-1".to_string(),
+            target_id: "t-customer-a".to_string(),
+            status: "reconciling".to_string(),
+            block_reason: String::new(),
+            reconcile_note: "渠道已停止".to_string(),
+            evidence_revision: "rev-a".to_string(),
+            accepted_by: "user-dev".to_string(),
+            outbox_status: Some("unknown".to_string()),
+        };
+        let case = ReconciliationCase {
+            case_id: "case-1".to_string(),
+            company_id: DomainId::new("company-1"),
+            invocation_id: None,
+            logical_action_key: "upload".to_string(),
+            impact_scope: "project-1".to_string(),
+            risk_reservation_refs: Vec::new(),
+            known_evidence: "待核对".to_string(),
+            assignee: "user-dev".to_string(),
+            next_step: "核对上传结果".to_string(),
+            state: crate::recovery_models::CaseState::Open,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+        let question = QuestionFact {
+            question_id: "q-1".to_string(),
+            attempt_id: "a-1".to_string(),
+            answerers: vec!["user-dev".to_string()],
+            blocked_scope: "project-1".to_string(),
+            required_decision: "答复发布窗口".to_string(),
+            since: "2026-12-04T00:00:00Z".to_string(),
+        };
+
+        let list = project_decisions(
+            &facts,
+            &member(),
+            DecisionSources {
+                views: &[view],
+                intents: &[blocked, unknown],
+                cases: &[case],
+                questions: &[question],
+            },
+            None,
+            all_open,
+        );
+        assert_eq!(list.total, 5, "五类各一条：{:?}", list.items);
+
+        let of = |kind: DecisionKind| -> Option<DecisionDisposition> {
+            list.items
+                .iter()
+                .find(|item| item.kind == kind)
+                .unwrap_or_else(|| panic!("缺 {kind:?} 这一类：{:?}", list.items))
+                .disposition
+        };
+        assert_eq!(
+            of(DecisionKind::Coverage),
+            Some(DecisionDisposition::Manual)
+        );
+        assert_eq!(
+            of(DecisionKind::SendBlocked),
+            Some(DecisionDisposition::Manual)
+        );
+        assert_eq!(
+            of(DecisionKind::Question),
+            Some(DecisionDisposition::Manual)
+        );
+        assert_eq!(
+            of(DecisionKind::SendUnknown),
+            Some(DecisionDisposition::Reconcile)
+        );
+        assert_eq!(of(DecisionKind::Case), Some(DecisionDisposition::Reconcile));
+
+        assert!(
+            list.items.iter().all(|item| item.disposition.is_some()),
+            "每条都要有处置类别；缺省是「宿主没给」，不该在本切片出现：{:?}",
+            list.items
+        );
+        assert!(
+            list.items.iter().all(|item| !matches!(
+                item.disposition,
+                Some(DecisionDisposition::AutoDecided | DecisionDisposition::AutoEvidence)
+            )),
+            "没有自动裁决/自动核对通道时不得自报自动处置：{:?}",
+            list.items
+        );
     }
 
     /// 未开放入口不出现在可采取动作里。

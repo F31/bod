@@ -434,6 +434,7 @@ fn product_schemas_match_what_the_types_serialize() {
                 revision: "rev-9".to_string(),
                 source: "connector".to_string(),
                 observed_at: "2026-11-21T00:00:00Z".to_string(),
+                restricted: false,
             }],
             gaps: Vec::new(),
             allowed_actions: vec!["link-source".to_string(), "draft".to_string()],
@@ -569,8 +570,8 @@ fn product_schemas_match_what_the_types_serialize() {
     );
 
     use bod_app::workbench_ia::{
-        AssignmentItem, AssignmentKind, AssignmentList, DecisionItem, DecisionKind, DecisionList,
-        DeliverableItem, DeliverableList, DeliverableVerdict,
+        AssignmentItem, AssignmentKind, AssignmentList, DecisionDisposition, DecisionItem,
+        DecisionKind, DecisionList, DeliverableItem, DeliverableList, DeliverableVerdict,
     };
     assert_shape_matches(
         "AssignmentList",
@@ -603,6 +604,7 @@ fn product_schemas_match_what_the_types_serialize() {
                 customer_id: Some("cust-a".to_string()),
                 environment: Some("prod".to_string()),
                 revision: None,
+                disposition: Some(DecisionDisposition::Manual),
             }],
             total: 1,
         }),
