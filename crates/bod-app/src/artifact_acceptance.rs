@@ -757,15 +757,9 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            // 用进程内计数器而不是只拿时间戳：`SystemTime` 在 Windows 上的粒度可能粗到毫秒，
-            // 并行测试里两次 `Fixture::new()` 会拿到同一个 `seq`，落进同一个临时目录，
-            // 第二个夹具随即撞上第一个的主键（2026-11-25 全量并行跑真实撞到过一次：
-            // `g_9::waiver_is_recorded_but_never_accepts` 单独跑绿、全量跑红）。
-            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let root =
-                std::env::temp_dir().join(format!("bod-accept-{}-{seq}", std::process::id()));
-            std::fs::create_dir_all(&root).unwrap();
+            // 目录独占创建：PID 会被系统回收，只靠 `create_dir_all` 会静默复用
+            // 上一次运行留下的库，随后撞上业务主键（见 `test_support` 的说明）。
+            let root = crate::test_support::fresh_dir("accept");
             let db = root.join("bod.sqlite");
             let store = SqliteStore::open(&db, &BodConfig::default()).unwrap();
             let cas = CasStore::open(root.join("cas")).unwrap();

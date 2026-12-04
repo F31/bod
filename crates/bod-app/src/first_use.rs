@@ -537,11 +537,9 @@ mod tests {
     use crate::domain::artifact::AcceptanceDecision;
     use crate::workspace_safety::gate_diff;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     const COMPANY: &str = "company-first-use";
     const NOW: i64 = 1_763_700_000_000;
-    static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     struct Fixture {
         _root: PathBuf,
@@ -552,9 +550,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let seq = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let root =
-                std::env::temp_dir().join(format!("bod-first-use-{}-{seq}", std::process::id()));
+            let root = crate::test_support::fresh_dir("first-use");
             let repo = root.join("repo");
             fs::create_dir_all(repo.join("src")).unwrap();
             fs::create_dir_all(repo.join("tests")).unwrap();

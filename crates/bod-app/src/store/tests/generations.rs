@@ -16,7 +16,6 @@ use crate::store::generations::{
 };
 use rusqlite::params;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const COMPANY: &str = "company-default";
 const PROJECT: &str = "project-alpha";
@@ -24,11 +23,9 @@ const PROJECT: &str = "project-alpha";
 /// 夹具都得先给它一行 `Dispatch`——这不是装饰，缺了它提交就该被拒。
 const ACTOR: &str = "user-dispatcher";
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
 fn temp_db() -> PathBuf {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("bod-gen-test-{}-{n}.db", std::process::id()))
+    // 独占目录 + 尚不存在的库文件：PID 复用不会打开上一次运行留下的库。
+    crate::test_support::fresh_db("gen-test")
 }
 
 fn store() -> SqliteStore {

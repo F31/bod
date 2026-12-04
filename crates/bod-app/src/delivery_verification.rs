@@ -769,11 +769,9 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command as StdCommand;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     const COMPANY: &str = "company-verification";
     const NOW: i64 = 1_763_800_000_000;
-    static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     struct Fixture {
         _root: PathBuf,
@@ -785,9 +783,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let seq = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let root =
-                std::env::temp_dir().join(format!("bod-verification-{}-{seq}", std::process::id()));
+            let root = crate::test_support::fresh_dir("verification");
             let repo = root.join("repo");
             fs::create_dir_all(repo.join("src")).unwrap();
             fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();

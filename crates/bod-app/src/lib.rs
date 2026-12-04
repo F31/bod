@@ -124,6 +124,9 @@ pub mod store;
 pub mod takeover_intent;
 pub mod takeover_review;
 pub mod telemetry;
+/// 测试夹具的临时目录：独占创建，避免 PID 复用时打开上一次运行留下的库。
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod verification_registry;
 pub mod wakeup;
 pub mod workbench_ia;

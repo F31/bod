@@ -5,11 +5,8 @@ use super::*;
 use crate::domain::model::{Phase, Principal, ResourceMeta, ResourceStatus, WriterKind};
 use crate::domain::rules::assign_issue;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
 fn historical_cross_company_verification_cannot_override_scoped_state() {
@@ -209,8 +206,8 @@ fn verification_order_backfills_existing_rows_in_observed_database_order() {
 }
 
 fn temp_db() -> PathBuf {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("bod-store-test-{}-{n}.db", std::process::id()))
+    // 独占目录 + 尚不存在的库文件：PID 复用不会打开上一次运行留下的库。
+    crate::test_support::fresh_db("store-test")
 }
 
 fn issue() -> Issue {

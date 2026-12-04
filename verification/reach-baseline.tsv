@@ -116,6 +116,7 @@ store	live
 takeover_intent	live
 takeover_review	live
 telemetry	live
+test_support	live
 verification_registry	live
 wakeup	live
 workbench_ia	live

@@ -818,8 +818,6 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     const NOW: i64 = 1_763_600_000_000;
 
@@ -832,9 +830,8 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let seq = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let root =
-                std::env::temp_dir().join(format!("bod-coding-{}-{seq}", std::process::id()));
+            // 独占创建：PID 复用时会撞上上一次运行的同名目录，旧库里有同名主键。
+            let root = crate::test_support::fresh_dir("coding");
             let repo = root.join("repo");
             fs::create_dir_all(&repo).unwrap();
             git(&repo, &["init", "-q"]);
