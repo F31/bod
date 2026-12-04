@@ -986,6 +986,46 @@ mod tests {
         assert_eq!(missing.reply(), CoverageReply::ProvidedPendingVerification);
     }
 
+    /// V16-T4：执行器完成、CI 通过、客户 A 仍运行旧版。
+    ///
+    /// 交付侧三条事实分别成立时，对外只能说「已提供，客户环境待核实」：
+    /// 制品在（执行器完成）、验证通过（CI）都不等于客户现场生效，也不等于客户签收。
+    #[test]
+    fn v16_t4_executor_and_ci_do_not_word_a_fixed_claim() {
+        let mut record = record();
+        // 事实一：制品已提供。事实三：现场仍是旧版（回滚算「不是当前生效」）。
+        record.deployment = DeploymentObservation::RolledBack {
+            at: "2026-12-01T09:00:00Z".to_string(),
+        };
+        // 没有客户已使用的验收回执。
+        assert_eq!(record.acceptance, AcceptanceEvidence::Missing);
+        assert_eq!(record.stage(), DeliveryStage::ArtifactOnly);
+        assert_eq!(record.reply(), CoverageReply::ProvidedPendingVerification);
+        assert!(!record.reply().is_fixed_claim());
+
+        // 事实二：CI 通过。它进的是判定输入，不是回执——验证通过不会把阶段推过部署。
+        let mut input = covered_input("unit-a");
+        input.deployment = DeploymentObservation::RolledBack {
+            at: "2026-12-01T09:00:00Z".to_string(),
+        };
+        assert_eq!(input.verification, VerificationConclusion::Passed);
+        let verdict = judge_coverage(&input);
+        assert!(!verdict.is_covered());
+        assert!(
+            matches!(&verdict, CoverageVerdict::PendingVerification { reason } if reason.contains("回滚")),
+            "应停在「现场已回滚」，实际 {verdict:?}"
+        );
+
+        // 现场观察到之后也只是「已交付等确认」：缺客户验收回执，仍不是已修复。
+        record.deployment = DeploymentObservation::Observed {
+            revision: "build-42".to_string(),
+            at: "2026-12-02T09:00:00Z".to_string(),
+        };
+        assert_eq!(record.stage(), DeliveryStage::DeploymentObserved);
+        assert_eq!(record.reply(), CoverageReply::AwaitingCustomer);
+        assert!(!record.reply().is_fixed_claim());
+    }
+
     /// 4.1：已修复要求部署已观察 + 验收通过 + 客户确认三件齐。
     #[test]
     fn fixed_reply_requires_deployment_observation_and_acceptance() {

@@ -54,10 +54,19 @@
 - [ ] 1.6 固化 V16-T1 命名出口用例：手机答复窗口开放时桌面并发修改目标修订。
   - 判据：回执绑定旧问题；出现新旧差异提示；发布动作数为零；旧批准不能随草稿自动提交。
   - 出口：`cargo test` 按 `v16_t1` 可检索的用例 + 报告读数；反证（旧修订答复被拒）必须入账。
+  - 落地进度（2026-12-04，未勾选）：先补出口缺的那半截——`409` 原先只回一个码，客户端拿不到「哪一版过期了」，所以「新旧差异提示」当时没有可断言的字段。现在 `DECISION_REVISION_CONFLICT` 带响应体 `{error, decision_id, expected_revision, current_revision}`（`DecisionRevisionConflict`）；不带摘要、客户名、材料标识。因为 `RouteError` 是 `Copy` + 全静态字段，改走 `Reply::Json` + 新增 `json_status` 助手，传输层仍按状态码记 `failed`。契约与生成物同步：`verification/openapi.json` 重生成并声明 409 体，`apps/workbench/src/generated/api.ts` 重生成（87 个组件）。
+  - 用例 `v16_t1_mobile_reply_survives_desktop_revision_change`：手机记住修订 → 桌面推进 `delivery_tracking.resource_version` → 手机按旧修订提交。四条判据分别断言：`decision_id` 绑回原待决；`expected_revision` / `current_revision` 同时在场且不等；`delivery_observations` / `delivery_send_intents` / `delivery_drafts` / `delivery_command_receipts` 四表计数不变；待决 `id` 与 `summary` 未变、同一把幂等键未被占用（刷新后同键提交受理、`replayed=false`、时间线只多一条）。反证即第三组断言：旧修订 409 且零写入。
+  - 实测：`cargo test -p bod-app --lib v16_t1` → **1 passed**；`--lib workbench_decision` → **5 passed**（含改造后的 4.3，原来只看 `err.code`，现在必须读响应体）；`--test openapi_contract` 11 passed；`workbench-dto --check` PASS（87）；前端 typecheck 0 / `npm test` 81 passed。门禁 fmt / clippy / self-test / verify P0 / migration-check / reach / verify-index 全 0，openspec 27 passed。
+  - **未闭环**：①「发布动作数为零」的边界是四张表，不含真实外发通道计数（本切片不发外网）；②「旧批准不随草稿自动提交」是间接表达，没跑「旧批准塞进草稿再 `send`」的端到端路径（`send` 侧另有 `text_revision` / `evidence_revision` 校验，但不能拿它当本条读数）；③「并发」是顺序模拟，未做两进程同时提交的压力复现；前端尚未读取该 409 体（属 1.9 / 1.11）。
 
 - [ ] 1.7 固化 V16-T4 命名出口用例：执行器完成、CI 通过、客户 A 仍运行旧版。
   - 判据：三条事实分别呈现且互不推导；客户目标保持未满足；没有客户已使用的验收回执；部署命令专项仅对声明该能力者适用（本切片为不适用）。
   - 出口：按 `v16_t4` 可检索的用例 + 三事实读数；复用 `target-facts` 的「当前事实 vs 观察」口径。
+  - 落地进度（2026-12-04，未勾选）：三条用例同前缀可检索——`delivery_api::tests::v16_t4_executor_done_ci_passed_customer_still_on_old_version`（三格读数 + 结论 + 回执缺席 + 无 deploy 动作）、`v16_t4_facts_do_not_derive_from_each_other`（反例：只动现场 → `covered`；只动验证 → `pending-verification`；另一格逐字不变）、`coverage_receipt::tests::v16_t4_executor_and_ci_do_not_word_a_fixed_claim`（纯逻辑：制品已提供 + 现场回滚 ⇒ `ProvidedPendingVerification`，现场观察到也只是 `AwaitingCustomer`，缺客户验收回执就不出 `Fixed`）。
+  - 「客户仍运行旧版」的落库形态：本仓观察只有 `deployment` / `rollback` / `manual-evidence` 三种，没有「制品已产出但客户没装」这一种，所以这一格写成**回滚观察**（`rev-old`），结论 `pending-verification`、原因含「回滚」。夹具 `store_v16_t4(rollback, verification_state)` 一个函数摆出三组事实：分发 `disp-t4`（执行器完成，`rev-1`）、验证记录（CI，按制品修订归属）、部署/回滚观察（现场）。
+  - 部署命令专项：本切片的动作码只有 `link-source` / `draft` / `send` / `observe` / `target-facts` / `correct`，没有 `deploy-*`；CLI 的 `deploy-correct` 需部署授予（另一个主体）。用例读**跟踪项视图**的 `allowed_actions`（详情视图没有该字段）断言无 `deploy` 前缀，把「不适用」变成可断言的读数。
+  - 实测：`cargo test -p bod-app --lib v16_t4` → **3 passed**；库全量 `cargo test -p bod-app --lib -- --test-threads=4` → **1780 passed / 0 failed / 2 ignored**（391.28s，比上一轮 1776 多 4 条，正好是 1.6 一条 + 本条三条）；全量工作区 `cargo test --workspace --no-fail-fast` → **2352 passed / 0 failed / 4 ignored**（66 套件，13m52s）；`cargo test -p xtask workbench_dto` 7 passed（顺带修掉组件数 86→87 的漏项）。
+  - **未闭环**：① 覆盖判定**不比较**部署观察的制品修订与交付修订——同一目标只要有一条 `deployment` 观察就视为现场生效，若「仍运行旧版」被记成一条旧版部署观察，会判成 `covered`；修它要把分发的 `artifact_revision` 带进 `coverage_input` 的输入面，属独立变更；② 客户从未装过时判定停在「缺少制品对应关系」，不是「未观察到部署」，两者对读者的含义不同；③ 客户验收回执只有纯逻辑投影（`CoverageReply`），HTTP 面不输出该来源。判据四条有读数，缺口①②与规格「现场仍运行旧版」直接相关，故不勾选。
 
 - [ ] 1.8 固化 V16-T5 命名出口用例：零 Agent 人工作业，移动 Web 补证签署后更正一个目标。
   - 判据：无会话依赖；签署绑定修订与历史；仅受影响目标待重验，另一目标判定与回执不变。

@@ -1102,7 +1102,18 @@ fn submit_workbench_decision(
     }
     let current = decision_revision(item, &loaded.views);
     if body.expected_revision != current {
-        return Err(RouteError::new(409, "DECISION_REVISION_CONFLICT"));
+        // 409 走 `Reply::Json` 而不是 `RouteError`：后者只有静态字段，
+        // 装不下两个运行期修订值，而「差在哪」正是这一端继续办下去所需的全部信息。
+        // 传输层按状态码记 `failed` 日志（`outcome_for_json_status`），观测口径不变。
+        return json_status(
+            409,
+            &DecisionRevisionConflict {
+                error: "DECISION_REVISION_CONFLICT",
+                decision_id: decision_id.to_string(),
+                expected_revision: body.expected_revision.clone(),
+                current_revision: current,
+            },
+        );
     }
     match body.action.as_str() {
         "observe" => {
@@ -1304,6 +1315,14 @@ fn json_ok<T: serde::Serialize>(value: &T) -> Result<Reply, RouteError> {
     let value =
         serde_json::to_value(value).map_err(|_| RouteError::new(500, "BOD_TRACKING_UNREADABLE"))?;
     Ok(Reply::ok(value))
+}
+
+/// 非 200 的普通响应。给「错误码之外还要说清细节」的拒绝用（例如修订冲突）：
+/// `RouteError` 只带静态字段，放不下运行期值。
+fn json_status<T: serde::Serialize>(status: u16, value: &T) -> Result<Reply, RouteError> {
+    let value =
+        serde_json::to_value(value).map_err(|_| RouteError::new(500, "BOD_TRACKING_UNREADABLE"))?;
+    Ok(Reply::json(status, value))
 }
 
 fn now_ms() -> i64 {
@@ -2867,7 +2886,14 @@ static ROUTES: &[Route<HostServer>] = &[
                         crate::openapi::schema_of::<WorkbenchDecisionResponse>,
                     )),
                 ),
-                ContractResponse::new(409, "预期修订与当前不一致，原决定与业务行未改", None),
+                ContractResponse::new(
+                    409,
+                    "预期修订与当前不一致：回 `expected_revision` 与 `current_revision` 供界面提示差异；原决定与业务行未改",
+                    Some(ContractBody::json(
+                        "DecisionRevisionConflict",
+                        crate::openapi::schema_of::<DecisionRevisionConflict>,
+                    )),
+                ),
             ],
             status: crate::http_router::Implementation::Served,
         },
@@ -4387,6 +4413,27 @@ pub struct PrincipalChangeResponse {
     /// 本次受理的审计关联 ID（宿主生成）。命令层没变时也照样回一个，
     /// 免得调用方以为「没写审计行 = 没被受理」。
     pub correlation_id: String,
+}
+
+/// 待决提交 409 的响应体：说清「差在哪」，而不只是「冲突了」。
+///
+/// 为什么不塞进 `RouteError`：那个结构只有 `&'static str` 字段（为了保 `Copy`，
+/// 它在 `map_err(|_| deny(..))` 里到处用），而两个修订值都是运行期字符串。
+/// 规格（`decision-continuity` 双端并发办理）要求另一端「展示最新修订及差异」，
+/// 只回一个码等于让客户端自己猜哪一版过期了。
+///
+/// 字段取舍：只放判定必需的三项。不放开摘要、客户名、材料标识——
+/// 这条响应发给「刚被抢走这一次」的一端，不该顺便透露它无权知道的变更内容。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionRevisionConflict {
+    /// 与错误信封同名同值：按码分支的既有客户端不必改解析路径。
+    pub error: &'static str,
+    /// 被提交的那条待决。回执要能绑回「我打开的是哪一问题」。
+    pub decision_id: String,
+    /// 客户端提交时声称的修订（它打开待决时看到的那个）。
+    pub expected_revision: String,
+    /// 宿主受理时刻的有效修订。界面据此重新拉取并要求重新选择。
+    pub current_revision: String,
 }
 
 /// 待决提交。动作必须是该条目当前 `available_actions` 里已 served 的码。
@@ -7494,20 +7541,133 @@ mod tests {
             .expect("应有待决")
             .to_string();
         let observations = count_rows(&port, "delivery_observations");
-        let err = match post_decision(
+        let (status, conflict) = match post_decision(
             &server,
             &decision_id,
             observe_decision_body("0", "k-stale-rev"),
         ) {
-            Err(err) => err,
-            Ok((_, value)) => panic!("过期修订不得受理：{value}"),
+            // 409 带响应体（说清差在哪），因此是 `Ok` 而不是 `Err`：
+            // `RouteError` 只有静态字段，装不下两个修订值。
+            Ok(reply) => reply,
+            Err(err) => panic!("过期修订应回 409 体而不是纯错误码：{}", err.code),
         };
-        assert_eq!(err.status, 409);
-        assert_eq!(err.code, "DECISION_REVISION_CONFLICT");
+        assert_eq!(status, 409);
+        assert_eq!(conflict["error"], "DECISION_REVISION_CONFLICT");
+        assert!(
+            !conflict["current_revision"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty(),
+            "冲突体必须给出当前修订：{conflict}"
+        );
         assert_eq!(count_rows(&port, "delivery_observations"), observations);
         let after = get_list(&server, "/api/v1/workbench/decisions");
         assert_eq!(after["items"][0]["id"], decision_id);
         assert_eq!(after["items"][0]["summary"], before["items"][0]["summary"]);
+    }
+
+    /// 1.6 / V16-T1：手机答复窗口开放时，桌面并发改了目标修订。
+    ///
+    /// 时序是可复现的，不靠两个线程抢：手机打开待决（记住修订）→ 桌面改目标 →
+    /// 手机按旧修订提交。宿主按**受理时刻的有效修订**判，不按客户端声称的判。
+    ///
+    /// 四条判据各有对应断言：回执绑旧问题（`decision_id`）、新旧差异提示
+    /// （`expected_revision` / `current_revision` 同时在场且不等）、发布动作数为零
+    /// （观察 / 发送意图 / 草稿 / 幂等回执四张表计数不变）、旧批准不随草稿自动提交
+    /// （待决摘要不动、同一把幂等键没被占用，刷新修订后才受理且只落一条）。
+    #[test]
+    fn v16_t1_mobile_reply_survives_desktop_revision_change() {
+        let (server, port) = writable_list_mount("user-dev");
+        let opened = get_list(&server, "/api/v1/workbench/decisions");
+        assert_eq!(opened["total"], 1, "夹具应有且只有一条待决：{opened}");
+        let decision_id = opened["items"][0]["id"]
+            .as_str()
+            .expect("应有待决")
+            .to_string();
+        let seen = opened["items"][0]["expected_revision"]
+            .as_str()
+            .expect("待决应带 expected_revision")
+            .to_string();
+        assert_eq!(seen, "1", "夹具变了：这条待决的起始修订是 1");
+
+        // 桌面这一端改了目标：跟踪项版本推进一格。
+        // 直接推进而不是再造一条观察，因为要复现的是「修订被别人改掉了」，
+        // 不是「又收到一条证据」。
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "UPDATE delivery_tracking SET resource_version = resource_version + 1
+                 WHERE company_id = 'company-1' AND tracking_id = 'trk-a';",
+            )
+        })
+        .expect("目标修订应可推进");
+
+        let after = get_list(&server, "/api/v1/workbench/decisions");
+        let current = after["items"][0]["expected_revision"]
+            .as_str()
+            .expect("待决应带 expected_revision")
+            .to_string();
+        assert_ne!(current, seen, "列表里的最新修订必须已经变了：{current}");
+
+        let observations = count_rows(&port, "delivery_observations");
+        let send_intents = count_rows(&port, "delivery_send_intents");
+        let drafts = count_rows(&port, "delivery_drafts");
+        let receipts = count_rows(&port, "delivery_command_receipts");
+
+        // 手机端仍拿着打开时看到的 `seen` 提交：界面保留未发文字，不替人改修订。
+        let (status, conflict) = post_decision(
+            &server,
+            &decision_id,
+            observe_decision_body(&seen, "k-phone-1"),
+        )
+        .expect("冲突应回响应体，而不是让调用方只拿到一个码");
+        assert_eq!(status, 409, "旧修订必须被拒：{conflict}");
+        assert_eq!(conflict["error"], "DECISION_REVISION_CONFLICT");
+        assert_eq!(
+            conflict["decision_id"], decision_id,
+            "回执要绑回手机打开的那条待决"
+        );
+        assert_eq!(
+            conflict["expected_revision"], seen,
+            "要让手机知道它手上是哪一版"
+        );
+        assert_eq!(
+            conflict["current_revision"], current,
+            "要让手机知道现在是哪一版"
+        );
+        assert_ne!(
+            conflict["expected_revision"], conflict["current_revision"],
+            "差异提示的两个值不能相同"
+        );
+
+        // 发布动作数为零：冲突不写观察、不建发送意图、不落草稿、不占幂等键。
+        assert_eq!(count_rows(&port, "delivery_observations"), observations);
+        assert_eq!(count_rows(&port, "delivery_send_intents"), send_intents);
+        assert_eq!(count_rows(&port, "delivery_drafts"), drafts);
+        assert_eq!(count_rows(&port, "delivery_command_receipts"), receipts);
+
+        // 旧批准没有随草稿自动提交：待决仍在原处、摘要未变。
+        let still = get_list(&server, "/api/v1/workbench/decisions");
+        assert_eq!(still["items"][0]["id"], decision_id);
+        assert_eq!(
+            still["items"][0]["summary"], opened["items"][0]["summary"],
+            "被拒的旧答复不得改动待决内容"
+        );
+
+        // 重新选择之后才受理：同一把幂等键换新修订提交，只落一条观察。
+        let (status, accepted) = post_decision(
+            &server,
+            &decision_id,
+            observe_decision_body(&current, "k-phone-1"),
+        )
+        .expect("刷新修订后应受理");
+        assert_eq!(status, 200);
+        assert_eq!(accepted["decision_id"], decision_id);
+        assert_eq!(accepted["replayed"], false, "旧键没有被上一次拒绝占用");
+        assert_eq!(
+            count_rows(&port, "delivery_observations"),
+            observations + 1,
+            "同一决定在时间线上只留一条"
+        );
     }
 
     /// 4.3：撤权后提交被拒，零写入。
@@ -8031,6 +8191,217 @@ mod tests {
             params: vec![("id", tracking_id.to_string())],
         };
         read_workbench_deliverable_detail(server, endpoint).map(|reply| json_of(reply).1)
+    }
+
+    // -----------------------------------------------------------------------
+    // V16-T4：执行器完成、CI 通过、客户 A 仍运行旧版
+    // -----------------------------------------------------------------------
+
+    /// 一个客户目标，三条事实可独立摆放。
+    ///
+    /// - 分发 `disp-t4`：执行器已受理，交付的是 `rev-1`（事实一）；
+    /// - 验证记录按 `rev-1` 归属，状态由 `verification_state` 给（事实二）；
+    /// - 部署观察 `rev-1` 在 T1，`rollback` 为真时再追加一条回到 `rev-old` 的回滚观察（事实三）。
+    ///
+    /// 刻意只造一条目标：V16-T4 说的是「对同一个客户，三件事同时成立」，两个客户会引入
+    /// 「谁借了谁的分发」这种与本案无关的变量。
+    fn store_v16_t4(rollback: bool, verification_state: &str) -> crate::store::SqliteStore {
+        let store = crate::store::SqliteStore::in_memory(&config()).expect("内存库应可打开");
+        let rollback_sql = if rollback {
+            "INSERT INTO delivery_observations (
+                 observation_id, company_id, tracking_id, target_id, kind, source_kind,
+                 source_ref, revision, digest, artifact_revision, actor_id, authorized,
+                 observed_at, observed_at_ms, recorded_at_ms)
+             VALUES ('obs-t4-old', 'company-1', 'trk-t4', 'target-t4', 'rollback', 'connector',
+                     'conn-t4', 'rev-old', 'sha256:old', 'rev-1', 'user-dev', 1,
+                     '2026-12-01T09:00:00Z', 2000, 2000);"
+        } else {
+            ""
+        };
+        store
+            .execute_batch_for_test(&format!(
+                "INSERT INTO delivery_tracking (
+                     tracking_id, company_id, project_id, title, resource_version,
+                     created_at_ms, updated_at_ms)
+                 VALUES ('trk-t4', 'company-1', 'project-1', '执行器完成但客户仍在旧版', 1, 1000, 1000);
+                 INSERT INTO delivery_targets (
+                     target_id, company_id, tracking_id, customer_id, environment,
+                     acceptance, switch_state, population_known, created_at_ms, updated_at_ms)
+                 VALUES ('target-t4', 'company-1', 'trk-t4', 'customer-a', 'prod',
+                         '验收条款：现场可用', 'synced', 1, 1000, 1000);
+                 INSERT INTO delivery_observations (
+                     observation_id, company_id, tracking_id, target_id, kind, source_kind,
+                     source_ref, revision, digest, artifact_revision, actor_id, authorized,
+                     observed_at, observed_at_ms, recorded_at_ms)
+                 VALUES ('obs-t4-new', 'company-1', 'trk-t4', 'target-t4', 'deployment', 'connector',
+                         'conn-t4', 'rev-1', 'sha256:new', 'rev-1', 'user-dev', 1,
+                         '2026-11-30T09:00:00Z', 1000, 1000);
+                 {rollback_sql}
+                 INSERT INTO verification_records (record_id, company_id, revision_id, state,
+                     actor_id, reason, evidence_refs, verification_rules, environment, observed_at_ms)
+                 VALUES ('vr-t4', 'company-1', 'rev-1', '{verification_state}', 'ci', '', '[]',
+                         'smoke', 'prod', 1001);
+                 INSERT INTO delivery_dispatches (
+                     dispatch_id, company_id, project_id, tracking_id, target_id,
+                     artifact_revision, verdict, verdict_evidence_revision, channel,
+                     dest_environment, dest_identity, accepted_by, created_at_ms)
+                 VALUES ('disp-t4', 'company-1', 'project-1', 'trk-t4', 'target-t4',
+                         'rev-1', 'covered', 'rev-1', 'deploy', 'prod', 'deploy-bot',
+                         'user-dev', 2000);
+                 INSERT INTO project_members (
+                     company_id, project_id, principal_id, kind, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'project-1', 'user-dev', 'user', 1, 1, 1000);",
+            ))
+            .expect("V16-T4 夹具应写入");
+        store
+    }
+
+    fn v16_t4_mount(rollback: bool, verification_state: &str) -> HostServer {
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(
+            store_v16_t4(rollback, verification_state),
+        ));
+        bind_host("v16-t4").with_delivery(port, actor("user-dev"))
+    }
+
+    fn only_target(body: &serde_json::Value) -> &serde_json::Value {
+        let targets = body["targets"].as_array().expect("targets 是数组");
+        assert_eq!(targets.len(), 1, "只应有一个客户目标：{body}");
+        &targets[0]
+    }
+
+    /// V16-T4：执行器完成 + CI 通过 + 客户 A 仍运行旧版。
+    ///
+    /// 三条事实各占一格，谁也不从谁推出来——合成一个状态码时，这句话根本说不出来，
+    /// 而「还不能说已修复」的全部理由就是这句话同时成立。
+    ///
+    /// 出口读数：分发 `rev-1` / 验证 `passed` / 现场 `rolled-back` 到 `rev-old`；
+    /// 结论 `pending-verification` 且原因指向现场回滚；没有客户已使用的验收回执；
+    /// 允许动作里没有 `deploy-*`（本切片未声明部署能力，专项不适用）。
+    #[test]
+    fn v16_t4_executor_done_ci_passed_customer_still_on_old_version() {
+        let server = v16_t4_mount(true, "verified");
+        let body = get_detail(&server, "trk-t4").expect("成员应可读详情");
+        let target = only_target(&body);
+
+        // 事实一：执行器完成——分发已受理，交付的是 rev-1。
+        assert_eq!(
+            target["distribution"]["artifact_revision"], "rev-1",
+            "执行器完成这一格应由分发承载：{target}"
+        );
+        // 事实二：CI 通过——验证结论按制品修订归属。
+        assert_eq!(
+            target["verification"]["conclusion"], "passed",
+            "CI 通过这一格不得被现场改写：{target}"
+        );
+        // 事实三：客户现场仍是旧版——回滚观察晚于部署观察。
+        assert_eq!(
+            target["field"]["deployment"], "rolled-back",
+            "客户仍在旧版这一格必须如实呈现：{target}"
+        );
+        assert_eq!(
+            target["field"]["revision"], "rev-old",
+            "现场那一版是旧版，不是新交付的 rev-1：{target}"
+        );
+        // 三条事实互不推导的第一层：验证通过没有把现场写成 observed。
+        assert_ne!(
+            target["verification"]["conclusion"], target["field"]["deployment"],
+            "两格是不同的维度，取值不应相同"
+        );
+
+        // 客户目标保持未满足。
+        assert_eq!(
+            target["verdict"], "pending-verification",
+            "现场在旧版时不得声称已覆盖：{target}"
+        );
+        let reason = target["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("回滚"),
+            "原因要说明现场退回旧版，而不是笼统的「待核实」：{reason}"
+        );
+
+        // 没有客户已使用的验收回执：本仓没有这个来源，字段不能凭空出现——
+        // 一个恒 false 的字段会被读成「查过了，没有」。
+        assert!(
+            target.get("customer_used_receipt").is_none()
+                && body.get("customer_used_receipt").is_none()
+                && target.get("customer_used").is_none(),
+            "不得凭空输出验收回执：{body}"
+        );
+
+        // 部署命令专项仅对声明该能力者适用；本切片没有声明，允许动作里就不该有它。
+        // 动作码只出现在跟踪项视图（详情视图没有这个字段），所以这里读另一条读面。
+        let view = get_json(&server, "trk-t4");
+        let actions = view["allowed_actions"]
+            .as_array()
+            .expect("allowed_actions 必有");
+        assert!(
+            actions
+                .iter()
+                .all(|action| !action.as_str().unwrap_or("").starts_with("deploy")),
+            "未声明部署能力却给出部署动作：{actions:?}"
+        );
+    }
+
+    /// V16-T4 反例：三条事实互不推导——只动一条，另外两条不动，结论跟着动的那一条走。
+    ///
+    /// 若任何一条能从另一条推出来，下面三组读数不可能同时成立：
+    /// 甲（现场旧版 + CI 通过）→ 待核实；乙（现场已装 rev-1 + CI 通过）→ 已覆盖；
+    /// 丙（现场已装 rev-1 + CI 未通过）→ 待核实。乙、丙之间只差验证，甲、乙之间只差现场。
+    #[test]
+    fn v16_t4_facts_do_not_derive_from_each_other() {
+        let old = v16_t4_mount(true, "verified");
+        let old_body = get_detail(&old, "trk-t4").expect("成员应可读详情");
+        let old_target = only_target(&old_body);
+        assert_eq!(
+            old_target["verdict"], "pending-verification",
+            "{old_target}"
+        );
+        assert_eq!(old_target["verification"]["conclusion"], "passed");
+
+        let shipped = v16_t4_mount(false, "verified");
+        let shipped_body = get_detail(&shipped, "trk-t4").expect("成员应可读详情");
+        let shipped_target = only_target(&shipped_body);
+        assert_eq!(
+            shipped_target["field"]["deployment"], "observed",
+            "现场已装上 rev-1：{shipped_target}"
+        );
+        assert_eq!(
+            shipped_target["verdict"], "covered",
+            "现场观察 + CI 通过 + 开关与人群齐备才算覆盖：{shipped_target}"
+        );
+        // 只动了现场：分发那一格逐字未变，验证结论也未变。
+        // 不比整格：`evidence_revision` 指的是「判定所依据的那条证据」，现场变了它就该跟着变
+        // ——把它也比进来，等于要求系统在换了依据之后仍指着旧证据。
+        assert_eq!(
+            shipped_target["distribution"], old_target["distribution"],
+            "现场变化不得改写分发事实"
+        );
+        assert_eq!(
+            shipped_target["verification"]["conclusion"], old_target["verification"]["conclusion"],
+            "现场变化不得改写验证结论"
+        );
+
+        let failing = v16_t4_mount(false, "rejected");
+        let failing_body = get_detail(&failing, "trk-t4").expect("成员应可读详情");
+        let failing_target = only_target(&failing_body);
+        assert_eq!(
+            failing_target["field"]["deployment"], "observed",
+            "验证失败不得把现场改写成未观察：{failing_target}"
+        );
+        assert_eq!(
+            failing_target["verdict"], "pending-verification",
+            "CI 未通过时不得因为现场已装就说已覆盖：{failing_target}"
+        );
+        let reason = failing_target["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("failed"),
+            "原因要指向验证结论，而不是现场：{reason}"
+        );
+        // 只动了验证：现场那一格与乙逐字相同。
+        assert_eq!(
+            failing_target["field"], shipped_target["field"],
+            "验证结论不得改写现场事实"
+        );
     }
 
     /// 6.5 判据一：同一制品被两个目标引用，三件事各自独立呈现。

@@ -305,6 +305,35 @@
         "title": "DecisionList",
         "type": "object"
       },
+      "DecisionRevisionConflict": {
+        "description": "待决提交 409 的响应体：说清「差在哪」，而不只是「冲突了」。\n\n为什么不塞进 `RouteError`：那个结构只有 `&'static str` 字段（为了保 `Copy`，\n它在 `map_err(|_| deny(..))` 里到处用），而两个修订值都是运行期字符串。\n规格（`decision-continuity` 双端并发办理）要求另一端「展示最新修订及差异」，\n只回一个码等于让客户端自己猜哪一版过期了。\n\n字段取舍：只放判定必需的三项。不放开摘要、客户名、材料标识——\n这条响应发给「刚被抢走这一次」的一端，不该顺便透露它无权知道的变更内容。",
+        "properties": {
+          "current_revision": {
+            "description": "宿主受理时刻的有效修订。界面据此重新拉取并要求重新选择。",
+            "type": "string"
+          },
+          "decision_id": {
+            "description": "被提交的那条待决。回执要能绑回「我打开的是哪一问题」。",
+            "type": "string"
+          },
+          "error": {
+            "description": "与错误信封同名同值：按码分支的既有客户端不必改解析路径。",
+            "type": "string"
+          },
+          "expected_revision": {
+            "description": "客户端提交时声称的修订（它打开待决时看到的那个）。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "decision_id",
+          "expected_revision",
+          "current_revision"
+        ],
+        "title": "DecisionRevisionConflict",
+        "type": "object"
+      },
       "DelegationCreateRequest": {
         "additionalProperties": false,
         "description": "`POST /api/v1/delivery-tracking/{id}/delegations` 的请求。\n\n`tracking_id` 走路径而不是请求体：委任挂在一条具体跟踪项上，路径里写清楚，\n请求体就不用再重复一遍、也不会出现「路径一个 ID、体里另一个」的歧义。",
@@ -5095,7 +5124,14 @@
             "description": "路径不存在或方法不匹配；两者对外同答 404"
           },
           "409": {
-            "description": "预期修订与当前不一致，原决定与业务行未改"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionRevisionConflict"
+                }
+              }
+            },
+            "description": "预期修订与当前不一致：回 `expected_revision` 与 `current_revision` 供界面提示差异；原决定与业务行未改"
           }
         },
         "security": [
