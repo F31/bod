@@ -17,6 +17,8 @@ import type { HostClient } from "../api.js";
 import { createLatest } from "../latest.js";
 import { decideListLoad } from "../listview.js";
 import { locateTarget } from "../route.js";
+import { planResync, toVisibility } from "../pull.js";
+import type { Visibility } from "../pull.js";
 import type { LoadOutcome } from "../listview.js";
 import {
   deliverableRow,
@@ -170,7 +172,28 @@ function applyTarget(): void {
   }
 }
 
+/**
+ * 上一次看到的可见性。与待决页同一条规则：只在 `hidden → visible` 时同步，
+ * 切走时不发请求。
+ */
+let visibility: Visibility = "visible";
+
+/**
+ * 回前台同步。列表重新请求、详情**不**自动重取：详情是用户点开的某一条，
+ * 不是「当前授权下应该看到什么」的投影，重取它会让界面在用户回来时突然换一份内容。
+ */
+function handleVisibilityChange(): void {
+  const next = toVisibility(document.visibilityState);
+  const plan = planResync(visibility, next);
+  visibility = next;
+  if (plan === "reload") {
+    void load();
+  }
+}
+
 onMounted(async () => {
+  visibility = toVisibility(document.visibilityState);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
   await load();
   applyTarget();
 });
@@ -187,6 +210,7 @@ watch(
 
 // 切走这一屏后落回的响应没有读者：作废它们。
 onUnmounted(() => {
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
   latestList.cancel();
   latestDetail.cancel();
 });
@@ -208,7 +232,7 @@ onUnmounted(() => {
         </label>
         <div class="refresh">
           <button type="button" :disabled="loading" @click="load">
-            {{ loading ? "读取中…" : "刷新列表" }}
+            {{ loading ? "读取中…" : "同步列表" }}
           </button>
           <span class="hint">共 {{ total }} 行</span>
           <span id="committed-project" class="hint">

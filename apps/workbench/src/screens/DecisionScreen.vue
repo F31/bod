@@ -17,6 +17,15 @@ import type { HostClient } from "../api.js";
 import { createLatest } from "../latest.js";
 import { decideListLoad } from "../listview.js";
 import { locateTarget } from "../route.js";
+import {
+  REMOVED_NOTE,
+  describeLastSync,
+  describeSync,
+  diffRows,
+  planResync,
+  toVisibility,
+} from "../pull.js";
+import type { Visibility } from "../pull.js";
 import type { LoadOutcome } from "../listview.js";
 import {
   actionOptions,
@@ -69,6 +78,20 @@ const pendingProject = computed(
 const selectedId = ref<string | null>(null);
 const receipt = ref<WorkbenchDecisionResponse | null>(null);
 const key = ref("");
+
+/**
+ * 拉模式的同步状态。
+ *
+ * `lastSyncedAt` 为 `null` 表示还没同步过；`syncReport` 只在**第二次及以后**的
+ * 同步里给，首次载入报「新增 N 条」会让用户以为队列刚才长出了东西。
+ */
+const lastSyncedAt = ref<number | null>(null);
+const syncedAtLabel = ref("尚未同步");
+const syncReport = ref("");
+const syncNote = ref("");
+
+/** 上一次看到的可见性。回前台同步靠它区分「回到本页」与「离开本页」。 */
+let visibility: Visibility = "visible";
 
 const form = reactive<DecisionForm>({
   action: "observe",
@@ -144,6 +167,25 @@ async function load(): Promise<LoadOutcome> {
   }
 
   error.value = "";
+  // 先比再写：diff 的「前一份」只能是这份数据被替换之前的列表。
+  const diff = diffRows(
+    items.value,
+    decision.commit.items,
+    (item) => item.id,
+    (item) =>
+      [
+        item.expected_revision,
+        item.summary,
+        item.revision ?? "",
+        item.required_decision,
+      ].join("\u0000"),
+  );
+  const firstSync = lastSyncedAt.value === null;
+  lastSyncedAt.value = Date.now();
+  syncedAtLabel.value = describeLastSync(lastSyncedAt.value, lastSyncedAt.value);
+  // 首次是「载入」不是「同步」：这时报「新增 N 条」会让人以为队列刚才长出了东西。
+  syncReport.value = firstSync ? "" : describeSync(diff);
+  syncNote.value = diff.removed.length > 0 ? REMOVED_NOTE : "";
   // 「当前视图」描述的是**数据**，不是意图：只有数据真的落回才改它。
   committedProject.value = decision.commit.committedProject;
   items.value = decision.commit.items;
@@ -256,7 +298,28 @@ function applyTarget(): void {
   }
 }
 
+/**
+ * 回前台同步。
+ *
+ * 只在 `hidden → visible` 时拉一次：切走时不发请求（用户看不见，取了也没人读，还
+ * 会让「关闭后没有后台触达」这句承诺变可疑）。同步走同一个 `load()`，于是它和手动
+ * 刷新共用一套作废规则——回前台刚好撞上一次慢请求，旧响应照样落不成。
+ *
+ * 同步一定会重新请求宿主，不在本地过滤：撤权、项目成员变化、别人刚处理的待决都发生在
+ * 宿主侧，本地那份列表只代表「上一次授权下的样子」。
+ */
+function handleVisibilityChange(): void {
+  const next = toVisibility(document.visibilityState);
+  const plan = planResync(visibility, next);
+  visibility = next;
+  if (plan === "reload") {
+    void load();
+  }
+}
+
 onMounted(async () => {
+  visibility = toVisibility(document.visibilityState);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
   await load();
   applyTarget();
 });
@@ -273,6 +336,7 @@ watch(
 
 // 切走这一屏之后落回的响应没有读者：作废它们，免得旧项目的数据写进已卸载的视图。
 onUnmounted(() => {
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
   latestList.cancel();
 });
 </script>
@@ -286,6 +350,10 @@ onUnmounted(() => {
         本屏只受理补证（<span class="mono">observe</span>）——决策入口不派发其它动作码，
         那些动作写明了该去哪个环节。
       </p>
+      <p class="hint">
+        拉模式：只在打开、点同步、回到本页时取数据，没有轮询也没有推送。
+        关闭或切走本页后不会有后台同步与提醒——队列在你回来之前不会自己变新。
+      </p>
 
       <div class="grid">
         <label>
@@ -294,9 +362,9 @@ onUnmounted(() => {
         </label>
         <div class="refresh">
           <button type="button" :disabled="loading" @click="load">
-            {{ loading ? "读取中…" : "刷新列表" }}
+            {{ loading ? "读取中…" : "同步列表" }}
           </button>
-          <span class="hint">共 {{ total }} 条</span>
+          <span class="hint">共 {{ total }} 条 · {{ syncedAtLabel }}</span>
           <span id="committed-project" class="hint">
             当前视图：{{ committedProject || "全部可见项目" }}
             <template v-if="pendingProject">
@@ -309,6 +377,9 @@ onUnmounted(() => {
       </div>
 
       <p v-if="targetNotice" class="notice" role="status">{{ targetNotice }}</p>
+
+      <p v-if="syncReport" class="notice" role="status">{{ syncReport }}</p>
+      <p v-if="syncNote" class="hint">{{ syncNote }}</p>
 
       <p v-if="!loading && items.length === 0" class="inactive-note">
         {{ emptyDecisions(committedProject.length > 0) }}

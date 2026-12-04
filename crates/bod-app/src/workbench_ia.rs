@@ -748,6 +748,78 @@ mod tests {
         assert_eq!(twice.items[0].available_actions, vec!["observe"]);
     }
 
+    /// 1.10 判据：关闭页面后新增待决，再打开只出现一次。
+    ///
+    /// 队列不是内存里累加出来的：每次「打开」都是对**当次授权下事实**的一次投影。
+    /// 于是关页面期间宿主新增的待决会在下次打开出现一次，而原来那条的标识逐字不变。
+    /// 反过来，如果投影有内部状态（例如把上次列表留下来再合并），这里就会读到三条。
+    #[test]
+    fn reopening_the_queue_shows_each_decision_exactly_once() {
+        let facts = facts_member_of("project-1");
+        let a = view_with_pending("trk-a", "project-1", "customer-a");
+
+        // 第一次打开：一条。
+        let first = project_decisions(
+            &facts,
+            &member(),
+            DecisionSources {
+                views: std::slice::from_ref(&a),
+                intents: &[],
+                cases: &[],
+                questions: &[],
+            },
+            None,
+            all_open,
+        );
+        assert_eq!(first.total, 1);
+        let first_id = first.items[0].id.clone();
+
+        // 页面关着的时候，宿主那边多了一个待决（另一条跟踪项）。
+        let b = view_with_pending("trk-b", "project-1", "customer-a");
+        let views = [a.clone(), b];
+        let reopened = project_decisions(
+            &facts,
+            &member(),
+            DecisionSources {
+                views: &views,
+                intents: &[],
+                cases: &[],
+                questions: &[],
+            },
+            None,
+            all_open,
+        );
+        assert_eq!(reopened.total, 2, "关页面期间新增的那条要在下次打开时出现");
+        let ids: Vec<&str> = reopened.items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "两条各出现一次：{ids:?}");
+        assert!(
+            ids.contains(&first_id.as_str()),
+            "原来那条的标识不该被重建：{ids:?}"
+        );
+        assert!(
+            ids.iter().any(|id| id.starts_with("coverage:trk-b:")),
+            "新增那条要带自己的跟踪项前缀：{ids:?}"
+        );
+
+        // 再打开一次（事实没变）：不累加，读数逐字相同。
+        let again = project_decisions(
+            &facts,
+            &member(),
+            DecisionSources {
+                views: &views,
+                intents: &[],
+                cases: &[],
+                questions: &[],
+            },
+            None,
+            all_open,
+        );
+        assert_eq!(
+            again, reopened,
+            "投影没有内部状态：同样的事实读两次必须一样"
+        );
+    }
+
     /// 未知外发显示待对账，不写已停止，也不列未开放动作。
     #[test]
     fn unknown_send_is_pending_reconciliation_not_stopped() {
@@ -794,6 +866,14 @@ mod tests {
             unknown.available_actions
         );
         assert!(unknown.available_actions.is_empty());
+
+        // 1.10 判据：超时回包可查——队列里按意图标识能定位到它，并带着可继续查的跟踪项。
+        // 只有「待对账」这句话而没有把手，用户仍然不知道该拿什么去问。
+        assert_eq!(
+            unknown.id, "send-unknown:si-1",
+            "回执未知要按意图标识可定位"
+        );
+        assert_eq!(unknown.tracking_id.as_deref(), Some("trk-a"));
     }
 
     /// 未开放入口不出现在可采取动作里。

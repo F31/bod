@@ -419,6 +419,37 @@ pub fn pattern_parameters(pattern: &'static str) -> Vec<&'static str> {
         .collect()
 }
 
+/// 路径参数里的 percent-encoding 解码（`%3A` → `:`）。
+///
+/// 浏览器侧必须编码：待决标识形如 `coverage:{跟踪项}:{目标}`，而 `encodeURIComponent`
+/// 会把 `:` 写成 `%3A`。宿主若不解码，参数就与投影里的标识再也比不相等，界面得到的是
+/// `BOD_NOT_FOUND`——一条**存在却查不到**的记录，比「有点奇怪」难查得多。
+///
+/// 只处理路径段：`+` 在路径里不是空格（那是 `application/x-www-form-urlencoded`
+/// 的 query 规则），这里保持原样。非法转义（`%zz`、尾随 `%`）也原样保留：与其猜，
+/// 不如让调用方拿到自己写下的那串东西。
+fn percent_decode(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = |byte: u8| (byte as char).to_digit(16);
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// 尝试把路径匹配到某条模式上，成功则返回按出现顺序的参数值。
 fn match_pattern(pattern: &'static str, path: &str) -> Option<Vec<(&'static str, String)>> {
     let pattern_parts = pattern_segments(pattern);
@@ -439,7 +470,7 @@ fn match_pattern(pattern: &'static str, path: &str) -> Option<Vec<(&'static str,
                 if value.is_empty() {
                     return None;
                 }
-                params.push((*name, (*value).to_string()));
+                params.push((*name, percent_decode(value)));
             }
         }
     }
@@ -676,6 +707,39 @@ mod tests {
             Match::Found { route, params } => {
                 assert_eq!(route.pattern, "/api/v1/feedback-receipts/{id}/responses");
                 assert_eq!(params, vec![("id", "rcpt-42".to_string())]);
+            }
+            _ => panic!("应命中参数路由"),
+        }
+    }
+
+    /// 路径参数里的 percent-encoding 必须解码。
+    ///
+    /// 反例就在眼前：待决标识是 `coverage:{跟踪项}:{目标}`，前端按规范写成
+    /// `coverage%3A...`。宿主不解码时，参数与投影里的标识永远比不相等，界面收到
+    /// `BOD_NOT_FOUND`——记录明明在列表里，点下去却说找不到。实机留证时踩到过。
+    #[test]
+    fn path_parameters_are_percent_decoded() {
+        let routes = routes();
+        let request = Request::new(
+            "POST",
+            "/api/v1/feedback-receipts/coverage%3Atrk-a%3At-1/responses",
+        );
+        match match_route(&routes, &request) {
+            Match::Found { params, .. } => {
+                assert_eq!(params, vec![("id", "coverage:trk-a:t-1".to_string())]);
+            }
+            _ => panic!("应命中参数路由"),
+        }
+    }
+
+    /// 非法转义原样保留：`+` 在路径里不是空格，`%zz` 也不是一条可猜的转义。
+    #[test]
+    fn path_parameters_keep_unparseable_escapes() {
+        let routes = routes();
+        let request = Request::new("POST", "/api/v1/feedback-receipts/a+b%zz/responses");
+        match match_route(&routes, &request) {
+            Match::Found { params, .. } => {
+                assert_eq!(params, vec![("id", "a+b%zz".to_string())]);
             }
             _ => panic!("应命中参数路由"),
         }

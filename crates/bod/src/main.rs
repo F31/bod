@@ -262,6 +262,7 @@ pub(crate) const USAGE: &str = "\
   bod serve --company <id>         产品接口使用的公司（默认 company-default）
   bod serve --config <path>        读取 TOML 配置（未给时用内置默认；文件不合法则拒绝启动）
   bod serve --bootstrap-admin      把公司范围 ManageScope 授给本机账户（只成功一次；不接受主体参数）
+  bod serve --allow-origin <o>     放行一个浏览器来源（如 http://127.0.0.1:4173），可重复；发布产物不应使用
   bod serve --json                 就绪后输出机器可读的一行（不含任何令牌）
   bod --help                       显示本帮助
 ";
@@ -2005,6 +2006,8 @@ fn serve(flags: &[String]) -> Result<String, String> {
     let mut json = false;
     let mut readonly = false;
     let mut bootstrap_admin = false;
+    // 浏览器来源白名单：默认只放行 Tauri 的两种来源，本地开发/实机留证要显式追加。
+    let mut allow_origins: Vec<String> = Vec::new();
     let mut index = 0;
     while index < flags.len() {
         match flags[index].as_str() {
@@ -2050,6 +2053,13 @@ fn serve(flags: &[String]) -> Result<String, String> {
             "--readonly" => {
                 readonly = true;
                 index += 1;
+            }
+            "--allow-origin" => {
+                let value = flags
+                    .get(index + 1)
+                    .ok_or_else(|| "--allow-origin 需要一个来源".to_string())?;
+                allow_origins.push(value.clone());
+                index += 2;
             }
             "--bootstrap-admin" => {
                 // 刻意不吃值：授权对象只能是本机账户。允许写主体就等于把
@@ -2116,6 +2126,10 @@ fn serve(flags: &[String]) -> Result<String, String> {
     let feed = std::sync::Arc::new(bod_app::event_stream::MemoryFeed::with_capacity(1024));
     let mut server = HostServer::bind_with_feed(&listen, &descriptor_path, now_ms(), feed.clone())
         .map_err(|err| format!("宿主启动失败：{err}"))?;
+    // 来源白名单必须在 `run` 之前定：它决定浏览器能不能读到跨源响应。
+    for origin in &allow_origins {
+        server.allow_origin(origin);
+    }
     server = server.with_privacy(&config.privacy);
     // 描述文件是**就绪凭证**：写出之后任何启动步骤失败，都必须把它撤掉。
     // 留在盘上就等于对外声称「这个地址在服务」，而实际连接会被拒（Windows 上是 10061）——

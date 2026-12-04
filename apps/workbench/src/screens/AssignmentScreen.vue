@@ -380,6 +380,8 @@ async function submitDraft() {
       <h2>3 · 答复草稿</h2>
       <p class="hint">
         草稿挂在刚导入的跟踪项上。保存草稿不产生任何出站：发送意图与 outbox 都不动。
+        草稿也不会被自动批准或自动发出——要发就得在这里按下方的「提交」，
+        而提交只登记意图，送达由宿主对账。
       </p>
 
       <div class="grid">
@@ -417,7 +419,7 @@ async function submitDraft() {
       </button>
       <p v-if="savedDraft" class="receipt mono">
         草稿 {{ savedDraft.draft_id }} · 修订 {{ savedDraft.revision }} · 状态
-        {{ savedDraft.status }} · 未提交
+        {{ savedDraft.status }} · 未提交（不会自动批准，也不会自动发出）
       </p>
     </article>
 
