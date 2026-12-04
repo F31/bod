@@ -182,6 +182,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/057_host_runtime.sql"),
     include_str!("../migrations/058_analytics_privacy.sql"),
     include_str!("../migrations/059_material_disposal.sql"),
+    include_str!("../migrations/060_material_disposal_receipt.sql"),
 ];
 
 /// 与 `MIGRATIONS` 一一对应的文件名，供迁移登记与 checksum 校验使用。
@@ -257,6 +258,8 @@ pub const MIGRATION_NAMES: &[&str] = &[
     "058_analytics_privacy.sql",
     // 059 是切片 1 / PRIV-T2：材料处置三分开的台账与追加式约束。
     "059_material_disposal.sql",
+    // 060 是任务 1.5：处置回执（逐项四态 + 待核对）与恢复批水位。
+    "060_material_disposal_receipt.sql",
 ];
 
 /// 已编译进二进制的迁移脚本（文件名 → SQL 正文）。

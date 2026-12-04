@@ -43,6 +43,13 @@
 - [ ] 1.5 实现处置回执与恢复顺序：逐项列出已清理 / 待清理 / 到期处理 / 无法撤回；恢复流程先重放撤销与删除记录再开放读取，水位不可确认时限制对外读取。
   - 判据：回执四态与观测一致；恢复后撤销记录先生效，甲仍不可读、乙仍可核验；进度未明的条目保留待核对。
   - 出口：PRIV-T2 恢复路径测试 + `cargo test -p bod-app` 命名用例；审计日志只留主体、决定、时间与受控引用。
+  - 落地进度（2026-12-03，未勾选）：迁移 `060_material_disposal_receipt.sql` 建三表——`material_disposal_receipts`（一次处置一条回执，`disposal_id` UNIQUE）、`material_receipt_items`（逐项：`area` / `state` / `due_at_ms` / `detail` / `redacted` / `position`）、`material_recovery_runs`（水位、重放到的位置、`reads_state`）；三表都禁 UPDATE/DELETE。
+  - 回执在**处置写入时冻结**，不做事后重算：重算会随环境漂移（备份到期、缓存被清），同一次处置前后能读出两种结果，而规格要的是「重连后读回与首次一致」。`receipt_id` 由 `disposal_id` 派生，重放与重试都写不出第二条。
+  - 五态映射：`Cleared`（已清理）/ `Pending`（待清理，被拒绝的处置整份停在这一态）/ `Scheduled{due_at_ms}`（到期处理，来自 `PendingWindow`）/ `Irreversible`（无法撤回，来自 `Uncontrolled`，即「知道有、管不到」）/ `Unconfirmed`（待核对，来自 `Unknown`，进度未明时保持）。观测优先于预览推导：预览说「会清掉」而实际只排了队，回执记排队。
+  - 恢复：`replay_material_disposals` 在同一个 SAVEPOINT 里**全量重放**台账（幂等），再按水位决定 `reads_state`。重放不看水位——少放一条就是让撤销的读权悄悄复活；水位只决定能不能开读。水位判定保守：备份报不出水位、或台账最早一条晚于备份点，都算不可信 ⇒ `restricted`。
+  - 受限是全局闸门：`ReadFacts.reads_open = false` 时三读面对所有人一律 `Denied(RecoveryUnverified)`，先于「已删除 / 引用已移除」这些个体判据——否则读者会以为恢复已完成、只是这份没了。`reads_open` 只认最近一次恢复批，旧批次的 `open` 不能覆盖后来一次水位不明的恢复。
+  - 实测：`cargo test -p bod-app --lib material_disposal` → **27 passed / 0 failed**（纯逻辑 14 条 + 库层 13 条，本轮新增 11 条）；全量库 `cargo test -p bod-app --lib -- --test-threads=4` → **1774 passed / 0 failed / 2 ignored**（925.43s）。
+  - **未闭环**：① 出口要求的「PRIV-T2 恢复路径测试」目前是**库层模拟恢复**（用一条 SQL 把引用写回 `active = 1` 代表备份回滚），不是真备份/真恢复流程；② 仍无 HTTP 端点与设置页入口，回执与恢复只能从库层 API 发起；③ 「到期处理」的到期时刻来自预览推导，系统没有到期后的自动复核，`scheduled` 不会自己变成 `cleared`。判据三条有读数，出口件不满足，不勾选。
 
 - [ ] 1.6 固化 V16-T1 命名出口用例：手机答复窗口开放时桌面并发修改目标修订。
   - 判据：回执绑定旧问题；出现新旧差异提示；发布动作数为零；旧批准不能随草稿自动提交。

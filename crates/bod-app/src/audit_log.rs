@@ -179,6 +179,10 @@ pub enum AuditAction {
     RevokeMaterialAccess,
     /// 删除源材料本体：只在无有效引用且保留期已过时发生，被门禁拒绝时也留一行。
     DeleteMaterial,
+    /// 恢复后重放处置台账。与三个处置动作分开：重放**不是**一次新的处置决定，
+    /// 它只是把已被备份抹掉的既有决定重新落回库里，混进 dispose-* 会让人以为
+    /// 恢复动作本身又撤了一次权。
+    ReplayMaterialDisposals,
 }
 
 impl AuditAction {
@@ -240,6 +244,7 @@ impl AuditAction {
             Self::RemoveMaterialReference => "remove-material-reference",
             Self::RevokeMaterialAccess => "revoke-material-access",
             Self::DeleteMaterial => "delete-material",
+            Self::ReplayMaterialDisposals => "replay-material-disposals",
         }
     }
 
@@ -301,6 +306,7 @@ impl AuditAction {
             "remove-material-reference" => Some(Self::RemoveMaterialReference),
             "revoke-material-access" => Some(Self::RevokeMaterialAccess),
             "delete-material" => Some(Self::DeleteMaterial),
+            "replay-material-disposals" => Some(Self::ReplayMaterialDisposals),
             _ => None,
         }
     }

@@ -45,6 +45,16 @@ impl DisposalAction {
             Self::DeleteMaterial => "删除源材料",
         }
     }
+
+    /// 从库里读回。回执与台账都存 `as_str()` 的稳定标识，改文案不会读不回来。
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "remove-reference" => Self::RemoveReference,
+            "revoke-access" => Self::RevokeAccess,
+            "delete-material" => Self::DeleteMaterial,
+            _ => return None,
+        })
+    }
 }
 
 /// 三种读面。三者由同一组事实决定，不各判一套：任何一处放行而另一处关门，
@@ -81,6 +91,12 @@ pub struct ReadFacts {
     pub reference_active: bool,
     /// 该主体能看到该目标（项目成员，或绑定该目标客户的客户协作者）。
     pub target_visible: bool,
+    /// 恢复后的对外读取是否已开放。水位不可确认时为 `false`，此时三面一律关。
+    ///
+    /// 它与上面三条不是同一类事实：上面回答「这个人能不能读这份材料」，
+    /// 这一条回答「系统现在允不允许对外读」。合成进 `material_present` 会
+    /// 让「已删除」与「暂时受限」长得一模一样。
+    pub reads_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +107,8 @@ pub enum DenyCause {
     ReferenceRemoved,
     /// 引用还在，但这个主体看不到这个目标。
     NoTargetAccess,
+    /// 恢复尚未确认水位：对外读取整体受限，与具体材料无关。
+    RecoveryUnverified,
 }
 
 impl DenyCause {
@@ -99,6 +117,7 @@ impl DenyCause {
             Self::MaterialDeleted => "源材料已删除",
             Self::ReferenceRemoved => "该目标的引用已移除，且无共享访问",
             Self::NoTargetAccess => "无该目标的访问权",
+            Self::RecoveryUnverified => "恢复水位未确认，对外读取受限",
         }
     }
 }
@@ -117,10 +136,15 @@ impl ReadVerdict {
 
 /// 读权判定。顺序本身就是约定：
 ///
-/// 1. 材料删了就是删了，后面几条都不必看；
-/// 2. 共享访问先于引用——它是独立路径，移除引用不该顺手把它关掉；
-/// 3. 引用没了且没有共享访问，才轮到「看不到这个目标」。
+/// 1. 恢复水位没确认就先关全局闸门——此时「已删除 / 引用已移除」这些个体结论
+///    即使算得出来也不该对外呈现，否则读者会以为恢复已经完成、只是这份没了；
+/// 2. 材料删了就是删了，后面几条都不必看；
+/// 3. 共享访问先于引用——它是独立路径，移除引用不该顺手把它关掉；
+/// 4. 引用没了且没有共享访问，才轮到「看不到这个目标」。
 pub fn read_verdict(facts: &ReadFacts) -> ReadVerdict {
+    if !facts.reads_open {
+        return ReadVerdict::Denied(DenyCause::RecoveryUnverified);
+    }
     if !facts.material_present {
         return ReadVerdict::Denied(DenyCause::MaterialDeleted);
     }
@@ -156,6 +180,33 @@ pub enum ImpactArea {
 }
 
 impl ImpactArea {
+    /// 落库用的稳定标识。与 `label()` 分开：标签会随文案调整，
+    /// 而库里存的值一旦变了，历史回执就读不回来。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OtherTargets => "other-targets",
+            Self::SharedAccess => "shared-access",
+            Self::Cache => "cache",
+            Self::Index => "index",
+            Self::Backups => "backups",
+            Self::ExportedCopies => "exported-copies",
+            Self::Retention => "retention",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "other-targets" => Self::OtherTargets,
+            "shared-access" => Self::SharedAccess,
+            "cache" => Self::Cache,
+            "index" => Self::Index,
+            "backups" => Self::Backups,
+            "exported-copies" => Self::ExportedCopies,
+            "retention" => Self::Retention,
+            _ => return None,
+        })
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::OtherTargets => "其他目标的引用",
@@ -583,6 +634,230 @@ pub fn preview(action: DisposalAction, facts: &DisposalFacts) -> DisposalPreview
     }
 }
 
+/// 处置是否真的执行了。回执要能分开「做完了、部分做完」与「根本没做」——
+/// 被门禁拒绝的处置同样有回执，只是逐项结论都是「待清理」，不是「已清理」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptOutcome {
+    Applied,
+    Refused,
+}
+
+impl ReceiptOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Refused => "refused",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Applied => "已执行",
+            Self::Refused => "被拒绝，未执行",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "applied" => Self::Applied,
+            "refused" => Self::Refused,
+            _ => return None,
+        })
+    }
+}
+
+/// 回执条目状态：规格的四态（已清理 / 待清理 / 到期处理 / 无法撤回）加一个
+/// 「待核对」。`Unknown` 只能落到 `Unconfirmed`——把它塞进四态里任何一种都是
+/// 替观测做决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptState {
+    /// 已清理：确认过，本系统内没有残留。
+    Cleared,
+    /// 待清理：还没做。做法明确，只是尚未执行（被拒绝的处置整份都停在这一态）。
+    Pending,
+    /// 到期处理：有确定的到期时刻，到期后才消失。
+    Scheduled { due_at_ms: i64 },
+    /// 无法撤回：已经离开本系统控制范围（导出副本、第三方留存）。
+    Irreversible,
+    /// 待核对：没有登记、无法确认，进度未明时保持在这一态。
+    Unconfirmed,
+}
+
+impl ReceiptState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cleared => "cleared",
+            Self::Pending => "pending",
+            Self::Scheduled { .. } => "scheduled",
+            Self::Irreversible => "irreversible",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cleared => "已清理",
+            Self::Pending => "待清理",
+            Self::Scheduled { .. } => "到期处理",
+            Self::Irreversible => "无法撤回",
+            Self::Unconfirmed => "待核对",
+        }
+    }
+
+    /// 预览结论 → 回执状态。两条边界：`Uncontrolled` 是「知道有、管不到」，
+    /// 记成无法撤回而不是待清理；`Unknown` 记成待核对而不是已清理。
+    pub fn from_clearance(clearance: ImpactClearance, outcome: ReceiptOutcome) -> Self {
+        match clearance {
+            // 被拒绝的处置什么都没做：预览里的「会清掉」不能写进回执。
+            ImpactClearance::Cleared if outcome == ReceiptOutcome::Refused => Self::Pending,
+            ImpactClearance::Cleared => Self::Cleared,
+            ImpactClearance::PendingWindow { until_ms } => Self::Scheduled {
+                due_at_ms: until_ms,
+            },
+            ImpactClearance::Uncontrolled => Self::Irreversible,
+            ImpactClearance::Unknown => Self::Unconfirmed,
+        }
+    }
+
+    pub fn is_cleared(self) -> bool {
+        matches!(self, Self::Cleared)
+    }
+
+    /// 从库里读回。`due_at_ms` 只在 `scheduled` 时有意义。
+    pub fn parse(raw: &str, due_at_ms: i64) -> Option<Self> {
+        Some(match raw {
+            "cleared" => Self::Cleared,
+            "pending" => Self::Pending,
+            "scheduled" => Self::Scheduled { due_at_ms },
+            "irreversible" => Self::Irreversible,
+            "unconfirmed" => Self::Unconfirmed,
+            _ => return None,
+        })
+    }
+
+    pub fn due_at_ms(self) -> Option<i64> {
+        match self {
+            Self::Scheduled { due_at_ms } => Some(due_at_ms),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptItem {
+    pub area: ImpactArea,
+    pub state: ReceiptState,
+    pub detail: String,
+    pub redacted: bool,
+}
+
+/// 执行后的观测。有观测就以观测为准，预览只是推导——预览说「会清掉」、
+/// 实际清不掉时，回执必须记后者，否则回执就成了预览的复读机。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedItem {
+    pub area: ImpactArea,
+    pub state: ReceiptState,
+    /// 不给就沿用预览里的说明。
+    pub detail: Option<String>,
+}
+
+/// 处置回执。追加式记录，一旦写下不再改动（§3.9「重连后读回与首次一致」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub action: DisposalAction,
+    pub outcome: ReceiptOutcome,
+    pub items: Vec<ReceiptItem>,
+    /// 观测时刻。与决定时刻分开，异步清理晚到时要能说出差多久。
+    pub observed_at_ms: i64,
+}
+
+impl Receipt {
+    /// 全量完成：真的执行了，且每一项都拿到「已清理」。
+    ///
+    /// 空清单不算完成——没有结论不等于结论是干净。
+    pub fn is_complete(&self) -> bool {
+        self.outcome == ReceiptOutcome::Applied
+            && !self.items.is_empty()
+            && self.items.iter().all(|item| item.state.is_cleared())
+    }
+
+    pub fn summary(&self) -> ReceiptSummary {
+        let mut s = ReceiptSummary::default();
+        for item in &self.items {
+            match item.state {
+                ReceiptState::Cleared => s.cleared += 1,
+                ReceiptState::Pending => s.pending += 1,
+                ReceiptState::Scheduled { .. } => s.scheduled += 1,
+                ReceiptState::Irreversible => s.irreversible += 1,
+                ReceiptState::Unconfirmed => s.unconfirmed += 1,
+            }
+        }
+        s
+    }
+
+    pub fn item(&self, area: ImpactArea) -> Option<&ReceiptItem> {
+        self.items.iter().find(|item| item.area == area)
+    }
+
+    /// 进度未明的条目：照规格留在「待核对」，不并进任何确定结论。
+    pub fn unconfirmed(&self) -> Vec<&ReceiptItem> {
+        self.items
+            .iter()
+            .filter(|item| item.state == ReceiptState::Unconfirmed)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReceiptSummary {
+    pub cleared: usize,
+    pub pending: usize,
+    pub scheduled: usize,
+    pub irreversible: usize,
+    pub unconfirmed: usize,
+}
+
+/// 由预览与观测生成回执。
+///
+/// 预览的每一项按 [`ReceiptState::from_clearance`] 推导，再用同一 area 的观测覆盖。
+/// 「按 area 覆盖」而不是「按顺序合并」：影响项本来就是一个 area 一条，
+/// 顺序合并会在漏传一项时把后面所有项错位。
+pub fn receipt(
+    preview: &DisposalPreview,
+    outcome: ReceiptOutcome,
+    observed: &[ObservedItem],
+    observed_at_ms: i64,
+) -> Receipt {
+    let items = preview
+        .items
+        .iter()
+        .map(|item| {
+            let derived = ReceiptState::from_clearance(item.clearance, outcome);
+            match observed.iter().find(|o| o.area == item.area) {
+                Some(obs) => ReceiptItem {
+                    area: item.area,
+                    state: obs.state,
+                    detail: obs.detail.clone().unwrap_or_else(|| item.detail.clone()),
+                    redacted: item.redacted,
+                },
+                None => ReceiptItem {
+                    area: item.area,
+                    state: derived,
+                    detail: item.detail.clone(),
+                    redacted: item.redacted,
+                },
+            }
+        })
+        .collect();
+
+    Receipt {
+        action: preview.action,
+        outcome,
+        items,
+        observed_at_ms,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,6 +887,7 @@ mod tests {
             shared_access: false,
             reference_active: true,
             target_visible: true,
+            reads_open: true,
         };
         assert!(read_verdict(&before).is_allowed());
 
@@ -634,6 +910,7 @@ mod tests {
             shared_access: false,
             reference_active: true,
             target_visible: true,
+            reads_open: true,
         };
         assert!(read_verdict(&other).is_allowed());
     }
@@ -647,6 +924,7 @@ mod tests {
             shared_access: true,
             reference_active: false,
             target_visible: true,
+            reads_open: true,
         };
         assert!(
             read_verdict(&facts).is_allowed(),
@@ -671,6 +949,7 @@ mod tests {
             shared_access: true,
             reference_active: true,
             target_visible: true,
+            reads_open: true,
         };
         assert_eq!(
             read_verdict(&facts),
@@ -752,6 +1031,16 @@ mod tests {
             p.item(ImpactArea::Backups).expect("备份项").clearance,
             ImpactClearance::Uncontrolled
         );
+
+        // 「知道有备份、管不到哪些」在回执里是「无法撤回」，不是「待清理」：
+        // 待清理意味着还有一步可做，而这里已经没有可做的动作了。
+        let r = receipt(&p, ReceiptOutcome::Applied, &[], 1_200);
+        assert_eq!(
+            r.item(ImpactArea::Backups).unwrap().state,
+            ReceiptState::Irreversible
+        );
+        assert_eq!(r.summary().irreversible, 1);
+        assert!(!r.is_complete());
     }
 
     /// 预览对无权客户只给条数，不给名称地址。
@@ -807,5 +1096,177 @@ mod tests {
         let p = preview(DisposalAction::DeleteMaterial, &f);
         assert!(!p.blockers.is_empty());
         assert!(p.blockers[0].contains("2 条生效引用"), "{:?}", p.blockers);
+    }
+
+    /// 恢复水位没确认时，三种读面整体关门——包括本该「允许」的那条路径。
+    #[test]
+    fn unverified_recovery_restriction_closes_every_surface_even_when_allowed() {
+        let facts = ReadFacts {
+            material_present: true,
+            shared_access: true,
+            reference_active: true,
+            target_visible: true,
+            reads_open: false,
+        };
+        for surface in ReadSurface::ALL {
+            assert_eq!(
+                read_verdict(&facts),
+                ReadVerdict::Denied(DenyCause::RecoveryUnverified),
+                "{} 在受限期间必须关门，不能因为个体判据成立就放行",
+                surface.as_str()
+            );
+        }
+
+        let opened = ReadFacts {
+            reads_open: true,
+            ..facts
+        };
+        assert!(read_verdict(&opened).is_allowed(), "水位确认后恢复正常判定");
+    }
+
+    /// 部分清理的回执：三类结果分列，且不得被算成全量完成。
+    #[test]
+    fn receipt_lists_partial_cleanup_without_claiming_completion() {
+        let mut f = facts();
+        f.active_references = 0;
+        f.backups = vec![BackupWindow {
+            retain_until_ms: Some(9_000),
+        }];
+        let p = preview(DisposalAction::DeleteMaterial, &f);
+        // 缓存与索引由执行侧观测为已清；备份与已导出副本仍维持推导结论。
+        let observed = vec![
+            ObservedItem {
+                area: ImpactArea::Cache,
+                state: ReceiptState::Cleared,
+                detail: None,
+            },
+            ObservedItem {
+                area: ImpactArea::Index,
+                state: ReceiptState::Cleared,
+                detail: None,
+            },
+        ];
+        let r = receipt(&p, ReceiptOutcome::Applied, &observed, 1_200);
+
+        assert_eq!(
+            r.item(ImpactArea::Cache).unwrap().state,
+            ReceiptState::Cleared
+        );
+        assert_eq!(
+            r.item(ImpactArea::Index).unwrap().state,
+            ReceiptState::Cleared
+        );
+        assert_eq!(
+            r.item(ImpactArea::Backups).unwrap().state,
+            ReceiptState::Scheduled { due_at_ms: 9_000 }
+        );
+        assert_eq!(
+            r.item(ImpactArea::ExportedCopies).unwrap().state,
+            ReceiptState::Unconfirmed,
+            "已导出副本在预览里是「不明」，回执只能记待核对"
+        );
+
+        let s = r.summary();
+        assert_eq!(
+            s.cleared, 5,
+            "其他目标 / 共享访问 / 缓存 / 索引 / 保留期各一条已清理"
+        );
+        assert_eq!(s.scheduled, 1, "备份走到期处理");
+        assert_eq!(s.unconfirmed, 1, "已导出副本待核对");
+        assert_eq!(s.irreversible, 0, "本次没有「知道有、管不到」的项");
+        assert!(!r.is_complete(), "有到期处理与待核对项时不得算完成");
+        assert_eq!(r.observed_at_ms, 1_200);
+    }
+
+    /// 「不明」在回执里只能是待核对，不能被观测悄悄升级成已清理。
+    #[test]
+    fn receipt_keeps_unknown_as_unconfirmed() {
+        let mut f = facts();
+        f.active_references = 0;
+        let p = preview(DisposalAction::DeleteMaterial, &f);
+        let r = receipt(&p, ReceiptOutcome::Applied, &[], 1_100);
+
+        // 没有备份登记 ⇒ 备份项本来就不明。
+        for area in [
+            ImpactArea::Cache,
+            ImpactArea::Index,
+            ImpactArea::ExportedCopies,
+        ] {
+            assert_eq!(
+                r.item(area).unwrap().state,
+                ReceiptState::Unconfirmed,
+                "{} 没有观测支撑，只能是待核对",
+                area.label()
+            );
+        }
+        assert_eq!(r.unconfirmed().len(), 4, "含备份项");
+        assert!(!r.is_complete());
+        let cleared_areas: Vec<ImpactArea> = r
+            .items
+            .iter()
+            .filter(|i| i.state.is_cleared())
+            .map(|i| i.area)
+            .collect();
+        assert_eq!(
+            cleared_areas,
+            vec![
+                ImpactArea::OtherTargets,
+                ImpactArea::SharedAccess,
+                ImpactArea::Retention
+            ],
+            "只有本系统内确有动作的项可以写已清理"
+        );
+    }
+
+    /// 观测优先于预览推导：预览说会清、实际只排了队，回执必须记排队。
+    #[test]
+    fn observation_overrides_the_preview_derivation() {
+        let mut f = facts();
+        f.active_shared_access = 0;
+        let p = preview(DisposalAction::RemoveReference, &f);
+        assert_eq!(
+            p.item(ImpactArea::SharedAccess).unwrap().clearance,
+            ImpactClearance::Cleared
+        );
+
+        let observed = vec![ObservedItem {
+            area: ImpactArea::SharedAccess,
+            state: ReceiptState::Pending,
+            detail: Some("撤销命令已入队，尚未提交".to_string()),
+        }];
+        let r = receipt(&p, ReceiptOutcome::Applied, &observed, 2_000);
+        let item = r.item(ImpactArea::SharedAccess).unwrap();
+        assert_eq!(item.state, ReceiptState::Pending);
+        assert!(
+            item.detail.contains("已入队"),
+            "观测自带的说明要压过预览措辞：{}",
+            item.detail
+        );
+        assert!(!r.is_complete(), "还有待清理项时不算完成");
+    }
+
+    /// 被拒绝的处置整份停在「待清理」：什么都没做，不能记成已清理。
+    #[test]
+    fn refused_receipt_never_claims_cleanup() {
+        let f = facts(); // active_references = 2 ⇒ 删除必被拒
+        let p = preview(DisposalAction::DeleteMaterial, &f);
+        assert!(!p.blockers.is_empty());
+        let r = receipt(&p, ReceiptOutcome::Refused, &[], 1_500);
+
+        assert_eq!(r.outcome, ReceiptOutcome::Refused);
+        assert_eq!(
+            r.item(ImpactArea::OtherTargets).unwrap().state,
+            ReceiptState::Pending
+        );
+        // 原本标「不明」的项在拒绝情形下仍然是待核对：没有执行不等于查清楚了。
+        assert_eq!(
+            r.item(ImpactArea::ExportedCopies).unwrap().state,
+            ReceiptState::Unconfirmed
+        );
+        assert!(
+            r.items.iter().all(|item| !item.state.is_cleared()),
+            "被拒绝的处置不得有任何一项写成已清理"
+        );
+        assert!(!r.is_complete());
     }
 }

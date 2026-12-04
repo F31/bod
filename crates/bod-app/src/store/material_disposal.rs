@@ -19,8 +19,8 @@ use super::{SqliteStore, StoreError, UnitOfWork};
 use crate::audit_log::{AuditAction, AuditEvent};
 use crate::domain::{DomainId, Scope};
 use crate::material_disposal::{
-    self, BackupWindow, DisposalAction, DisposalFacts, DisposalPreview, OtherTargetRef, ReadFacts,
-    ReadVerdict, ViewerScope,
+    self, BackupWindow, DisposalAction, DisposalFacts, DisposalPreview, ImpactArea, OtherTargetRef,
+    ReadFacts, ReadVerdict, Receipt, ReceiptItem, ReceiptOutcome, ReceiptState, ViewerScope,
 };
 
 /// 登记一份材料。重复登记不覆盖已有行：保留期与归属改口径要另立事实，
@@ -118,6 +118,11 @@ pub enum DisposalError {
     /// 要移除的引用不存在：可能是目标标识写错，也可能是这条引用从来没挂过。
     ReferenceNotFound,
     AccessGrantNotFound,
+    /// 库里出现了本版本不认识的动作名。重放遇到它必须整批失败：
+    /// 跳过一条未知动作，等于漏撤一次权。
+    UnknownAction(String),
+    /// 库里的枚举值不合法（回执状态、影响项类别等）。
+    InvalidField(&'static str, &'static str),
 }
 
 impl DisposalError {
@@ -129,6 +134,8 @@ impl DisposalError {
             Self::MaterialNotFound => "material-not-found",
             Self::ReferenceNotFound => "material-reference-not-found",
             Self::AccessGrantNotFound => "material-access-not-found",
+            Self::UnknownAction(_) => "material-disposal-unknown-action",
+            Self::InvalidField(_, _) => "material-disposal-invalid-field",
         }
     }
 
@@ -140,6 +147,8 @@ impl DisposalError {
             Self::MaterialNotFound => "材料不存在".to_string(),
             Self::ReferenceNotFound => "该目标没有这条材料引用".to_string(),
             Self::AccessGrantNotFound => "该主体没有这条共享访问".to_string(),
+            Self::UnknownAction(action) => format!("未知的处置动作：{action}"),
+            Self::InvalidField(field, why) => format!("{field} 不合法：{why}"),
         }
     }
 }
@@ -472,7 +481,29 @@ impl SqliteStore {
             shared_access: shared_access != 0,
             reference_active: reference_active != 0,
             target_visible: target_visible != 0,
+            reads_open: self.reads_open(query.company_id)?,
         }))
+    }
+
+    /// 对外读取是否已开放。只认**最近一次**恢复批：旧批次的 open 不能覆盖
+    /// 后来一次水位不明的恢复——那正是「用旧结论放行新风险」。
+    ///
+    /// 从未恢复过的库视为开放：不在恢复流程里的库没有被水位问题波及。
+    pub fn reads_open(&self, company_id: &str) -> Result<bool, StoreError> {
+        let state: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT reads_state FROM material_recovery_runs \
+                 WHERE company_id = ?1 ORDER BY opened_at_ms DESC, run_id DESC LIMIT 1",
+                params![company_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match state.as_deref() {
+            None => true,
+            Some("open") => true,
+            Some(_) => false,
+        })
     }
 
     /// 处置台账（按时间升序）。1.5 的恢复路径按这个顺序重放。
@@ -787,6 +818,79 @@ impl UnitOfWork<'_> {
                 now_ms,
             ],
         )?;
+        self.record_receipt(command, action, outcome, now_ms)?;
+        Ok(())
+    }
+
+    /// 回执随处置一起落库，不做事后重算。
+    ///
+    /// 重算会随环境漂移（备份到期了、缓存被清了），同一次处置前后能读出两种结果；
+    /// 规格要的是「重连后读回与首次一致」，所以结论在写的那一刻冻结。
+    /// `receipt_id` 由 `disposal_id` 派生，重放/重试都不会写出第二条。
+    fn record_receipt(
+        &self,
+        command: &DisposalCommand<'_>,
+        action: DisposalAction,
+        outcome: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        // 移除引用针对某个目标，其余两种不排除任何目标（与写入时的装配口径一致）。
+        let focus = match action {
+            DisposalAction::RemoveReference => command.target_id,
+            _ => "",
+        };
+        let facts = disposal_facts(
+            self.conn,
+            command.company_id,
+            command.material_id,
+            command.actor_id,
+            focus,
+            now_ms,
+        )?;
+        let preview = material_disposal::preview(action, &facts);
+        let outcome = if outcome == "applied" {
+            ReceiptOutcome::Applied
+        } else {
+            ReceiptOutcome::Refused
+        };
+        let receipt = material_disposal::receipt(&preview, outcome, &[], now_ms);
+        let receipt_id = format!("rc-{}", command.disposal_id);
+
+        self.conn.execute(
+            "INSERT INTO material_disposal_receipts \
+             (receipt_id, disposal_id, company_id, action, outcome, complete, \
+              decided_at_ms, observed_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(disposal_id) DO NOTHING",
+            params![
+                receipt_id,
+                command.disposal_id,
+                command.company_id,
+                action.as_str(),
+                receipt.outcome.as_str(),
+                i64::from(receipt.is_complete()),
+                command.decided_at,
+                now_ms,
+            ],
+        )?;
+
+        for (position, item) in receipt.items.iter().enumerate() {
+            self.conn.execute(
+                "INSERT INTO material_receipt_items \
+                 (receipt_id, area, state, due_at_ms, detail, redacted, position) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT(receipt_id, area) DO NOTHING",
+                params![
+                    receipt_id,
+                    item.area.as_str(),
+                    item.state.as_str(),
+                    item.state.due_at_ms().unwrap_or(0),
+                    item.detail,
+                    i64::from(item.redacted),
+                    position as i64,
+                ],
+            )?;
+        }
         Ok(())
     }
 
@@ -815,6 +919,347 @@ impl UnitOfWork<'_> {
         .map_err(StoreError::Audit)?;
         self.append_audit_event(&event, now_ms)?;
         Ok(())
+    }
+}
+
+/// 恢复批命令。`backup_through_ms = None` 表示备份自报不出水位。
+pub struct RecoveryCommand<'a> {
+    pub run_id: &'a str,
+    pub company_id: &'a str,
+    pub backup_through_ms: Option<i64>,
+    pub actor_id: &'a str,
+    pub correlation_id: &'a str,
+    /// 决定时刻（RFC3339 字符串，与审计同一口径）。
+    pub decided_at: &'a str,
+}
+
+/// 恢复到什么程度、能不能开放读取。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryOutcome {
+    pub run_id: String,
+    /// 水位是否可信。为假时 `reads_open` 必为假。
+    pub watermark_known: bool,
+    pub replayed_count: usize,
+    pub replayed_through_ms: i64,
+    pub reads_open: bool,
+    pub note: String,
+}
+
+/// 恢复批的历史行（追加式，按时间升序）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryRunRow {
+    pub run_id: String,
+    pub opened_at_ms: i64,
+    pub backup_through_ms: i64,
+    pub replayed_through_ms: i64,
+    pub replayed_count: i64,
+    pub watermark_known: bool,
+    pub reads_state: String,
+    pub actor_id: String,
+}
+
+impl UnitOfWork<'_> {
+    /// 恢复备份后的第一件事：重放台账，再决定能不能开放读取。
+    ///
+    /// 顺序不能反。恢复会把后续事务日志抹掉，先开读等于让「已撤销」的读权
+    /// 无声复活；而重放本身是幂等的，重复执行只是再写一条恢复批历史。
+    ///
+    /// 重放总是全量，水位只决定**能否开放读取**（保守判定）：
+    /// - 备份自报不出水位 ⇒ 不可信；
+    /// - 台账最早一条晚于备份水位 ⇒ 台账覆盖不到备份点，可能漏过记录，不可信；
+    /// - 台账为空、水位有效 ⇒ 没有可重放的记录，可信。
+    pub fn replay_material_disposals(
+        &mut self,
+        command: &RecoveryCommand<'_>,
+        now_ms: i64,
+    ) -> Result<RecoveryOutcome, StoreError> {
+        for (value, name) in [
+            (command.run_id, "run_id"),
+            (command.company_id, "company_id"),
+            (command.actor_id, "actor_id"),
+        ] {
+            if value.trim().is_empty() {
+                return Err(StoreError::Disposal(DisposalError::EmptyField(name)));
+            }
+        }
+
+        let savepoint = "replay_material_disposals";
+        self.conn.execute_batch(&format!("SAVEPOINT {savepoint}"))?;
+
+        let outcome = (|| -> Result<RecoveryOutcome, StoreError> {
+            let bounds: (Option<i64>, Option<i64>) = self.conn.query_row(
+                "SELECT MIN(created_at_ms), MAX(created_at_ms) FROM material_disposals \
+                 WHERE company_id = ?1",
+                params![command.company_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+
+            let watermark_known = match (command.backup_through_ms, bounds.0) {
+                (Some(through), _) if through <= 0 => false,
+                (Some(through), None) => through > 0,
+                (Some(through), Some(first)) => first <= through,
+                (None, _) => false,
+            };
+
+            // 重放**总是全量**，不看水位：重放是幂等的，多放一遍只是把已生效的
+            // 再写一次；少放一条就是让撤销的读权悄悄复活。水位只决定能不能开读。
+            let mut replayed_count = 0usize;
+            let mut replayed_through_ms = 0i64;
+            {
+                let mut stmt = self.conn.prepare(
+                    "SELECT action, material_id, target_id, principal_id, created_at_ms \
+                     FROM material_disposals \
+                     WHERE company_id = ?1 AND outcome = 'applied' \
+                     ORDER BY created_at_ms, disposal_id",
+                )?;
+                let mut rows = stmt.query(params![command.company_id])?;
+                let mut pending: Vec<(String, String, String, String, i64)> = Vec::new();
+                while let Some(row) = rows.next()? {
+                    pending.push((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ));
+                }
+                drop(rows);
+                drop(stmt);
+
+                for (action, material_id, target_id, principal_id, created_at_ms) in pending {
+                    self.apply_replayed_disposal(
+                        command,
+                        &action,
+                        &material_id,
+                        &target_id,
+                        &principal_id,
+                        now_ms,
+                    )?;
+                    replayed_count += 1;
+                    replayed_through_ms = replayed_through_ms.max(created_at_ms);
+                }
+            }
+
+            let reads_state = if watermark_known {
+                "open"
+            } else {
+                "restricted"
+            };
+            self.conn.execute(
+                "INSERT INTO material_recovery_runs \
+                 (run_id, company_id, opened_at_ms, closed_at_ms, backup_through_ms, \
+                  replayed_through_ms, replayed_count, watermark_known, reads_state, actor_id, note) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    command.run_id,
+                    command.company_id,
+                    now_ms,
+                    now_ms,
+                    command.backup_through_ms.unwrap_or(0),
+                    replayed_through_ms,
+                    replayed_count as i64,
+                    i64::from(watermark_known),
+                    reads_state,
+                    command.actor_id,
+                    "restore-replay",
+                ],
+            )?;
+
+            // 审计只留主体、决定、时间与受控引用：水位数字进证据串，
+            // 材料/目标标识一律不进（它们可能含外部可控字符串）。
+            let event = AuditEvent::for_write(
+                command.company_id,
+                command.correlation_id,
+                DomainId::new(command.actor_id),
+                AuditAction::ReplayMaterialDisposals,
+                disposal_scope(command.company_id, None),
+                if watermark_known {
+                    "replayed-after-restore:watermark-known"
+                } else {
+                    "replayed-after-restore:watermark-unknown"
+                },
+                command.decided_at,
+            )
+            .map_err(StoreError::Audit)?;
+            self.append_audit_event(&event, now_ms)?;
+
+            Ok(RecoveryOutcome {
+                run_id: command.run_id.to_string(),
+                watermark_known,
+                replayed_count,
+                replayed_through_ms,
+                reads_open: watermark_known,
+                note: if watermark_known {
+                    format!("重放 {replayed_count} 条处置记录，对外读取已开放")
+                } else {
+                    format!("重放 {replayed_count} 条处置记录，但水位不可确认：对外读取保持受限")
+                },
+            })
+        })();
+
+        finish_savepoint(self.conn, savepoint, outcome)
+    }
+
+    /// 把一条台账记录重新落到当前库上。幂等：已经生效的再写一次结果不变。
+    fn apply_replayed_disposal(
+        &self,
+        command: &RecoveryCommand<'_>,
+        action: &str,
+        material_id: &str,
+        target_id: &str,
+        principal_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        match action {
+            "remove-reference" => {
+                self.conn.execute(
+                    "UPDATE material_references \
+                     SET active = 0, \
+                         removed_by = CASE WHEN trim(removed_by) = '' THEN ?4 ELSE removed_by END, \
+                         removed_at_ms = CASE WHEN removed_at_ms = 0 THEN ?5 ELSE removed_at_ms END \
+                     WHERE company_id = ?1 AND target_id = ?2 AND material_id = ?3",
+                    params![
+                        command.company_id,
+                        target_id,
+                        material_id,
+                        command.actor_id,
+                        now_ms,
+                    ],
+                )?;
+            }
+            "revoke-access" => {
+                self.conn.execute(
+                    "UPDATE material_access_grants \
+                     SET active = 0, \
+                         revoked_by = CASE WHEN trim(revoked_by) = '' THEN ?4 ELSE revoked_by END, \
+                         revoked_at_ms = CASE WHEN revoked_at_ms = 0 THEN ?5 ELSE revoked_at_ms END \
+                     WHERE company_id = ?1 AND material_id = ?2 AND principal_id = ?3",
+                    params![
+                        command.company_id,
+                        material_id,
+                        principal_id,
+                        command.actor_id,
+                        now_ms,
+                    ],
+                )?;
+            }
+            "delete-material" => {
+                self.conn.execute(
+                    "UPDATE materials \
+                     SET state = 'deleted', \
+                         deleted_at_ms = CASE WHEN deleted_at_ms = 0 THEN ?3 ELSE deleted_at_ms END \
+                     WHERE company_id = ?1 AND material_id = ?2",
+                    params![command.company_id, material_id, now_ms],
+                )?;
+            }
+            other => {
+                // 未知动作不静默跳过：重放漏一条就是漏撤权，宁可整批回滚。
+                return Err(StoreError::Disposal(DisposalError::UnknownAction(
+                    other.to_string(),
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SqliteStore {
+    /// 读回处置回执。重连后再读必须是同一份——回执是当时写下的记录。
+    pub fn material_disposal_receipt(
+        &self,
+        company_id: &str,
+        disposal_id: &str,
+    ) -> Result<Option<Receipt>, StoreError> {
+        let header: Option<(String, String, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT action, outcome, receipt_id, observed_at_ms \
+                 FROM material_disposal_receipts \
+                 WHERE company_id = ?1 AND disposal_id = ?2",
+                params![company_id, disposal_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((action, outcome, receipt_id, observed_at_ms)) = header else {
+            return Ok(None);
+        };
+
+        let action = DisposalAction::parse(&action)
+            .ok_or_else(|| StoreError::Disposal(DisposalError::UnknownAction(action.clone())))?;
+        let outcome = ReceiptOutcome::parse(&outcome).ok_or_else(|| {
+            StoreError::Disposal(DisposalError::InvalidField(
+                "outcome",
+                "回执结果既不是 applied 也不是 refused",
+            ))
+        })?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT area, state, due_at_ms, detail, redacted FROM material_receipt_items \
+             WHERE receipt_id = ?1 ORDER BY position, area",
+        )?;
+        let rows = stmt.query_map(params![receipt_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            let (area, state, due_at_ms, detail, redacted) = row?;
+            let area = ImpactArea::parse(&area).ok_or_else(|| {
+                StoreError::Disposal(DisposalError::InvalidField("area", "未知的影响项类别"))
+            })?;
+            let state = ReceiptState::parse(&state, due_at_ms).ok_or_else(|| {
+                StoreError::Disposal(DisposalError::InvalidField("state", "未知的回执状态"))
+            })?;
+            items.push(ReceiptItem {
+                area,
+                state,
+                detail,
+                redacted: redacted != 0,
+            });
+        }
+
+        Ok(Some(Receipt {
+            action,
+            outcome,
+            items,
+            observed_at_ms,
+        }))
+    }
+
+    /// 恢复批历史（升序）。用来回答「当时为什么放行」。
+    pub fn material_recovery_runs(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<RecoveryRunRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT run_id, opened_at_ms, backup_through_ms, replayed_through_ms, \
+                    replayed_count, watermark_known, reads_state, actor_id \
+             FROM material_recovery_runs WHERE company_id = ?1 \
+             ORDER BY opened_at_ms, run_id",
+        )?;
+        let rows = stmt.query_map(params![company_id], |row| {
+            Ok(RecoveryRunRow {
+                run_id: row.get(0)?,
+                opened_at_ms: row.get(1)?,
+                backup_through_ms: row.get(2)?,
+                replayed_through_ms: row.get(3)?,
+                replayed_count: row.get(4)?,
+                watermark_known: row.get::<_, i64>(5)? != 0,
+                reads_state: row.get(6)?,
+                actor_id: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }
 
@@ -850,11 +1295,11 @@ fn check_command(command: &DisposalCommand<'_>) -> Result<(), StoreError> {
 
 /// SAVEPOINT 收尾：成功就释放，失败就回滚到保存点再释放。
 /// 用保存点而不是直接写当前事务，回滚粒度只到这一次处置，不连累调用方先前写入。
-fn finish_savepoint(
+fn finish_savepoint<T>(
     conn: &Connection,
     name: &str,
-    outcome: Result<DisposalOutcome, StoreError>,
-) -> Result<DisposalOutcome, StoreError> {
+    outcome: Result<T, StoreError>,
+) -> Result<T, StoreError> {
     match outcome {
         Ok(value) => {
             conn.execute_batch(&format!("RELEASE {name}"))?;
@@ -1261,5 +1706,265 @@ mod tests {
             0,
             "拒绝路径不得留下台账行"
         );
+    }
+
+    fn scalar(store: &SqliteStore, sql: &str) -> i64 {
+        store
+            .conn
+            .query_row(sql, [], |row| row.get(0))
+            .expect("标量查询应成功")
+    }
+
+    fn recovery<'a>(id: &'a str, through: Option<i64>) -> RecoveryCommand<'a> {
+        RecoveryCommand {
+            run_id: id,
+            company_id: COMPANY,
+            backup_through_ms: through,
+            actor_id: "user-staff",
+            correlation_id: "req-recovery-1",
+            decided_at: "2026-12-03T10:30:00Z",
+        }
+    }
+
+    /// 回执随处置落库，读回与写入时是同一份（规格：重连后读回与首次一致）。
+    #[test]
+    fn receipt_is_frozen_at_disposal_time_and_reads_back_identically() {
+        let mut store = store();
+        seed_shared_material(&store);
+
+        let mut uow = store.transaction().expect("应能开始事务");
+        uow.remove_material_reference(&command("d-1", DisposalAction::RemoveReference), NOW)
+            .expect("移除引用");
+        uow.commit().expect("提交");
+
+        let first = store
+            .material_disposal_receipt(COMPANY, "d-1")
+            .expect("查回执")
+            .expect("应有回执");
+        assert_eq!(first.action, DisposalAction::RemoveReference);
+        assert_eq!(first.outcome, ReceiptOutcome::Applied);
+        assert_eq!(first.observed_at_ms, NOW);
+        // 移除引用不动源材料，也不声称清掉了别的东西。
+        assert_eq!(
+            first
+                .item(ImpactArea::OtherTargets)
+                .expect("其他目标项")
+                .state,
+            ReceiptState::Cleared
+        );
+        assert_eq!(
+            first.item(ImpactArea::Retention).expect("保留期项").state,
+            ReceiptState::Cleared
+        );
+        assert!(
+            first.item(ImpactArea::Backups).is_none(),
+            "移除引用不该给备份项：影响面本来就不同"
+        );
+
+        // 再读一次：不重算，必须逐项相同。
+        let second = store
+            .material_disposal_receipt(COMPANY, "d-1")
+            .expect("再查回执")
+            .expect("仍应有回执");
+        assert_eq!(first, second, "回执不得随环境变化");
+    }
+
+    /// 被门禁拒绝的删除也有回执，但一项都不许写成已清理。
+    #[test]
+    fn refused_deletion_receipt_claims_no_cleanup() {
+        let mut store = store();
+        seed_shared_material(&store);
+
+        let mut uow = store.transaction().expect("应能开始事务");
+        let outcome = uow
+            .delete_material(&command("d-2", DisposalAction::DeleteMaterial), NOW)
+            .expect("删除应返回结果而不是错误");
+        assert!(!outcome.applied);
+        uow.commit().expect("提交");
+
+        let receipt = store
+            .material_disposal_receipt(COMPANY, "d-2")
+            .expect("查回执")
+            .expect("被拒绝也要有回执");
+        assert_eq!(receipt.outcome, ReceiptOutcome::Refused);
+        assert!(
+            receipt.items.iter().all(|item| !item.state.is_cleared()),
+            "被拒绝的处置不得出现已清理项"
+        );
+        assert!(!receipt.is_complete());
+    }
+
+    /// 水位可信时开放读取，并把台账全量重放（幂等，多放一遍不会出错）。
+    #[test]
+    fn restore_replays_every_disposal_and_reopens_reads_when_watermark_is_known() {
+        let mut store = store();
+        seed_shared_material(&store);
+
+        // d-old 在备份点之前（备份里已含），d-new 在备份点之后（恢复会把它抹掉）。
+        // 两条动作必须不同：同一条引用再移除一次是 no-op，不会写台账。
+        store
+            .grant_material_access(&AccessGrantRow {
+                grant_id: "grant-a",
+                company_id: COMPANY,
+                material_id: "mat-1",
+                principal_id: "user-a",
+                granted_at_ms: NOW,
+            })
+            .expect("授予共享访问");
+
+        let mut uow = store.transaction().expect("应能开始事务");
+        uow.revoke_material_access(&command("d-old", DisposalAction::RevokeAccess), NOW)
+            .expect("撤销甲的共享访问");
+        uow.commit().expect("提交");
+
+        let mut uow = store.transaction().expect("应能开始事务");
+        uow.remove_material_reference(
+            &DisposalCommand {
+                target_id: "target-a",
+                ..command("d-new", DisposalAction::RemoveReference)
+            },
+            NOW + 1_000,
+        )
+        .expect("移除甲的引用");
+        uow.commit().expect("提交");
+
+        // 模拟恢复：备份把甲的引用带回 active = 1（乙那条没恢复，因为备份点在 d-old 之后）。
+        store
+            .execute_batch_for_test(
+                "UPDATE material_references SET active = 1, removed_by = '', removed_at_ms = 0 \
+                 WHERE target_id = 'target-a';",
+            )
+            .expect("模拟恢复");
+        assert!(
+            read_as(&store, "user-a", "target-a").is_allowed(),
+            "恢复后确实回到了未撤销状态，否则用例证明不了重放"
+        );
+
+        let mut uow = store.transaction().expect("应能开始事务");
+        let outcome = uow
+            .replay_material_disposals(&recovery("run-1", Some(NOW + 500)), NOW + 2_000)
+            .expect("重放");
+        uow.commit().expect("提交");
+
+        assert!(outcome.watermark_known, "台账从备份点之前就有记录");
+        assert!(outcome.reads_open);
+        assert_eq!(outcome.replayed_count, 2, "全量重放两条记录");
+        assert_eq!(outcome.replayed_through_ms, NOW + 1_000);
+        assert_eq!(
+            read_as(&store, "user-a", "target-a"),
+            ReadVerdict::Denied(crate::material_disposal::DenyCause::ReferenceRemoved),
+            "甲仍不可读"
+        );
+        assert!(
+            read_as(&store, "user-b", "target-b").is_allowed(),
+            "乙仍可核验"
+        );
+    }
+
+    /// 水位不可确认：全量重放，且对外读取保持受限而不是默认放行。
+    #[test]
+    fn restore_with_unknown_watermark_keeps_reads_restricted() {
+        let mut store = store();
+        seed_shared_material(&store);
+
+        let mut uow = store.transaction().expect("应能开始事务");
+        uow.remove_material_reference(&command("d-1", DisposalAction::RemoveReference), NOW)
+            .expect("移除引用");
+        uow.commit().expect("提交");
+
+        assert!(
+            store.reads_open(COMPANY).expect("读状态"),
+            "没恢复过的库视为开放"
+        );
+
+        let mut uow = store.transaction().expect("应能开始事务");
+        let outcome = uow
+            .replay_material_disposals(&recovery("run-x", None), NOW + 500)
+            .expect("重放");
+        uow.commit().expect("提交");
+
+        assert!(!outcome.watermark_known);
+        assert!(!outcome.reads_open);
+        assert!(!store.reads_open(COMPANY).expect("读状态"));
+
+        // 受限是全局闸门：连本该可读的乙也必须关门。
+        for (principal, target) in [("user-a", "target-a"), ("user-b", "target-b")] {
+            assert_eq!(
+                read_as(&store, principal, target),
+                ReadVerdict::Denied(crate::material_disposal::DenyCause::RecoveryUnverified),
+                "{principal} 在受限期间不得读到"
+            );
+        }
+    }
+
+    /// 重放是幂等的：第二次不改变读权，也不写出第二份回执。
+    #[test]
+    fn replay_twice_is_idempotent_and_writes_no_second_receipt() {
+        let mut store = store();
+        seed_shared_material(&store);
+
+        let mut uow = store.transaction().expect("应能开始事务");
+        uow.remove_material_reference(&command("d-1", DisposalAction::RemoveReference), NOW)
+            .expect("移除引用");
+        uow.commit().expect("提交");
+
+        store
+            .execute_batch_for_test(
+                "UPDATE material_references SET active = 1 WHERE target_id = 'target-a';",
+            )
+            .expect("模拟恢复");
+
+        for run in ["run-1", "run-2"] {
+            let mut uow = store.transaction().expect("应能开始事务");
+            uow.replay_material_disposals(&recovery(run, Some(NOW)), NOW + 1_000)
+                .expect("重放");
+            uow.commit().expect("提交");
+        }
+
+        assert_eq!(
+            read_as(&store, "user-a", "target-a"),
+            ReadVerdict::Denied(crate::material_disposal::DenyCause::ReferenceRemoved)
+        );
+        assert_eq!(
+            scalar(
+                &store,
+                "SELECT COUNT(*) FROM material_disposal_receipts WHERE disposal_id = 'd-1'"
+            ),
+            1,
+            "重放不得再写一份回执"
+        );
+        assert_eq!(
+            store.material_recovery_runs(COMPANY).expect("恢复批").len(),
+            2,
+            "两次恢复是两段历史，不是一次"
+        );
+    }
+
+    /// 审计只留主体、决定、时间与受控引用：材料与目标标识不进审计。
+    #[test]
+    fn recovery_audit_keeps_only_subject_decision_and_time() {
+        let mut store = store();
+        seed_shared_material(&store);
+
+        let mut uow = store.transaction().expect("应能开始事务");
+        uow.replay_material_disposals(&recovery("run-1", None), NOW)
+            .expect("重放");
+        uow.commit().expect("提交");
+
+        let (action, basis): (String, String) = store
+            .conn
+            .query_row(
+                "SELECT action, basis FROM audit_events \
+                 WHERE action = 'replay-material-disposals' ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("应有审计行");
+        assert_eq!(action, "replay-material-disposals");
+        assert!(
+            !basis.contains("mat-1") && !basis.contains("target-a"),
+            "审计里不得出现材料或目标标识：{basis}"
+        );
+        assert!(basis.contains("watermark-unknown"), "{basis}");
     }
 }
