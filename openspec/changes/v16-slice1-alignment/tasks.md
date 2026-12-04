@@ -71,6 +71,13 @@
 - [ ] 1.8 固化 V16-T5 命名出口用例：零 Agent 人工作业，移动 Web 补证签署后更正一个目标。
   - 判据：无会话依赖；签署绑定修订与历史；仅受影响目标待重验，另一目标判定与回执不变。
   - 出口：按 `v16_t5` 可检索的用例 + 两目标对照读数；不硬编码判定词，从读路径取 verdict 与证据版本。
+  - 落地进度（2026-12-04，未勾选）：先纠正一处口径——`delivery_corrections` **不参与** `judge_coverage`（只进时间线与详情页的更正列表），拿 `withdraw` 演「制品更正」是错的；能驱动判定的只有「新制品的观察 + 该制品没有验证结论」。判定侧结论来自 `verification_records.revision_id = observations.artifact_revision`。
+  - 用例 `delivery_api::tests::v16_t5_mobile_signoff_survives_a_later_artifact_correction`：夹具 `v16_t5_mount` 给甲、乙各补一条带 `artifact_revision` 的部署观察与验证记录（既有夹具没有这一列，结论恒 `Unknown`，两目标先到 `covered`）；手机用 `DeviceSignature` 绑甲那份制品的摘要与跟踪项修订号，经 `accept_from_device`（配对 → 移动通道 → 交办权 → 验签）拿到回执 `rcpt-t5-a`；随后只给甲追加 `rev-a2` / `sha256:aaa2` 的部署观察且不给验证记录；最后**换一个宿主实例**读回（同一份 store、新的 bind、不带上一实例的会话状态）。
+  - 三条判据的读数：换实例后甲 `pending-verification`、原因「验证结论为 unknown」、决定性证据指向 `obs-t5-a2`；乙 `target` 整格与 `send_intent` 状态（`prepared`）逐字未变；旧签名对 `{sha256:aaa2, 同一修订号}` 返回 `RejectedDigestChanged`，旧回执仍是 `sha256:aaa`，重新签署才生成 `rcpt-t5-a2`。
+  - 用例先红，红得对：第一版实跑甲仍是 `covered`（新观察被选成决定性证据，结论却沿用了旧制品的验证）。根因在 `store::delivery::delivery_verification_conclusions` 的「JOIN 后按时间取第一条」——最新制品没有验证记录时整行被过滤，退回到更早制品的 `verified`。第一版改成「按 target 取最新观察」，全量库立刻红两条（C03 的 `passed → unknown`；撤回用例原因从「回滚」变「验证未知」）：回滚观察不带 `artifact_revision`，它说的是「现场退回哪一版」，不声称「这次交付哪份制品」。最终规则：在 `artifact_revision` 非空的观察里取最近一条，再 `LEFT JOIN` 该制品的验证，没有就是 `Unknown`，不往更早回落。
+  - 顺带修 `recheck_prompt`：原来只看修订号，制品更正不推进修订号时会回「无需重新核对」，而验签结论是拒绝；改成摘要与修订号任一变都要重新核对并区分两种文案（`const fn` 降为 `fn`）。新增 `mobile_control::tests::v16_t5_recheck_prompt_notices_a_changed_digest`，同一条用例里同时断言「两样都没变」仍回「无需重新核对」。
+  - 实测：`cargo test -p bod-app --lib v16_t5` → **2 passed**；库全量 → **1782 passed / 0 failed / 2 ignored**（222.47s，比上轮 1780 多 2 条）；全量工作区 → **2354 passed / 0 failed / 4 ignored**（66 套件，12m52s，比上轮 2352 多 2 条）；fmt / clippy / openspec（27 passed）全 0。
+  - **未闭环**：① 签署没有落库——`mobile_control` 是纯值判断，回执只在内存，`delivery_manifests.signature_ref` 没被写入，「签署绑定历史」只做到回执对象带修订与摘要，HTTP 面与库表都查不到这次签署；② 制品更正靠「追加观察」模拟，真实路径应由新分发（`delivery_dispatches.artifact_revision`）驱动，但分发不进判定输入；③ 没有真正的「重验」动作，`pending-verification` 是「缺结论」而非「已排入重验队列」；④「无会话依赖」只证到同进程内换宿主实例，不是跨进程/跨设备，HTTP 面也没有移动端签署端点；⑤ `reach` 基线把 `mobile_control` 从 `test_only` 改成 `live`，是 `delivery_api.rs` 内联测试模块引用造成的（工具不区分 `#[cfg(test)]`），生产路径仍未接线。判据三条有读数，出口件与判据①的「历史」部分不满足，不勾选。
 
 - [ ] 1.9 建立移动 Web 响应式三入口与限域链接路由（交办 / 待我决定 / 交付物），复用 Vue 组件与宿主 API，按当前授权过滤列表、计数、附件与事件。
   - 判据：切换项目时重新装配上下文，旧异步响应被丢弃；越权列表 / 计数 / 详情 / 附件不泄露；桌面三屏回归通过。

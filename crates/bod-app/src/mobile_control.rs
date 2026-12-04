@@ -202,15 +202,19 @@ pub fn verify_signature(
     SignatureVerdict::Valid
 }
 
-/// 修订变化后的提示：必须点名"看到的是哪一版、现在是哪一版"。
-pub const fn recheck_prompt(
-    signature: &DeviceSignature,
-    target: &AcceptanceTarget,
-) -> &'static str {
-    if signature.revision == target.revision {
+/// 变化后的提示：**成果摘要与修订号任一变**都要重新核对。
+///
+/// 只看修订号会漏掉一类真实情况：制品被替换而修订号没动（本仓的制品更正不推进
+/// 跟踪项修订号），此时旧签名已经不能接受新成果，提示却还说「无需重新核对」——
+/// 提示与验签结论互相矛盾，读的人只会信那句更省事的。
+pub fn recheck_prompt(signature: &DeviceSignature, target: &AcceptanceTarget) -> &'static str {
+    if signature.revision == target.revision && signature.artifact_digest == target.artifact_digest
+    {
         "无需重新核对"
-    } else {
+    } else if signature.revision != target.revision {
         "修订已变化，需重新核对并签署"
+    } else {
+        "成果摘要已变化，需重新核对并签署"
     }
 }
 
@@ -817,6 +821,32 @@ mod tests {
         assert_eq!(receipt.revision, 2);
         assert_eq!(receipt.artifact_digest, "sha256:r2");
         assert!(issue_receipt(&signature(), &new_target, "receipt-x").is_err());
+    }
+
+    /// V16-T5：制品更正换掉了摘要、修订号却没动——旧签名同样不能再接受。
+    ///
+    /// 这条是本仓「签署绑定修订」的真实边界：制品更正不推进跟踪项修订号，
+    /// 所以「同一修订号」不等于「同一份成果」。若提示只看修订号，会给出
+    /// 「无需重新核对」，而验签结论是拒绝——两句话互相矛盾，读的人只会信更省事的那句。
+    #[test]
+    fn v16_t5_recheck_prompt_notices_a_changed_digest() {
+        let same_revision_new_digest = AcceptanceTarget {
+            artifact_digest: "sha256:r2".to_string(),
+            revision: 1,
+        };
+        assert_eq!(
+            verify_signature(&signature(), &same_revision_new_digest),
+            SignatureVerdict::RejectedDigestChanged {
+                signed: "sha256:r1".to_string(),
+                current: "sha256:r2".to_string()
+            }
+        );
+        assert_eq!(
+            recheck_prompt(&signature(), &same_revision_new_digest),
+            "成果摘要已变化，需重新核对并签署"
+        );
+        // 两样都没变时才说无需核对：这一条防止把提示改成恒「要重新核对」也过。
+        assert_eq!(recheck_prompt(&signature(), &target()), "无需重新核对");
     }
 
     /// 4.2：密钥撤销或生物识别取消即阻断生效。

@@ -88,7 +88,7 @@ material_disposal	live
 membership	live
 merge_queue	live
 migration_safety	live
-mobile_control	test_only
+mobile_control	live
 notification_channel	test_only
 observability	live
 observation_redaction	live

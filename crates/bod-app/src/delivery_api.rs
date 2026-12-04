@@ -8404,6 +8404,209 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------------
+    // V16-T5：零 Agent 人工作业——手机补证签收，之后制品更正
+    // -----------------------------------------------------------------------
+
+    /// 甲、乙都先到「已覆盖」，再只改甲的那份制品。
+    ///
+    /// 为什么要补两条带 `artifact_revision` 的观察：判定侧的验证结论是
+    /// `verification_records.revision_id = observations.artifact_revision` 关联出来的，
+    /// 既有夹具的观察没有这一列，结论恒为 Unknown、两目标都是待核实——那样
+    /// 「仅甲待重验」根本无从观察。
+    fn v16_t5_mount() -> (
+        HostServer,
+        std::sync::Arc<crate::store::read_port::StoreTrackingRead>,
+    ) {
+        let (server, port) = writable_correction_mount();
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "INSERT INTO verification_records (record_id, company_id, revision_id, state,
+                     actor_id, reason, evidence_refs, verification_rules, environment, observed_at_ms)
+                 VALUES ('vr-t5-a', 'company-1', 'rev-a', 'verified', 'ci', '', '[]', 'smoke', 'prod', 4000),
+                        ('vr-t5-b', 'company-1', 'rev-b', 'verified', 'ci', '', '[]', 'smoke', 'prod', 4000);
+                 INSERT INTO delivery_observations (
+                     observation_id, company_id, tracking_id, target_id, kind, source_kind,
+                     source_ref, revision, digest, artifact_revision, actor_id, authorized,
+                     observed_at, observed_at_ms, recorded_at_ms)
+                 VALUES ('obs-t5-a', 'company-1', 'tracking-1', 'target-a', 'deployment', 'connector',
+                         'conn-t5-a', 'rev-a', 'sha256:aaa', 'rev-a', 'user-dev', 1,
+                         '2026-12-01T00:00:00Z', 5000, 5000),
+                        ('obs-t5-b', 'company-1', 'tracking-1', 'target-b', 'deployment', 'connector',
+                         'conn-t5-b', 'rev-b', 'sha256:bbb', 'rev-b', 'user-dev', 1,
+                         '2026-12-01T00:00:00Z', 5000, 5000);",
+            )
+        })
+        .expect("V16-T5 夹具应写入");
+        (server, port)
+    }
+
+    /// 手机版的签署授权：配对、移动通道开着、查看与交办都授予。
+    fn v16_t5_device() -> crate::remote_delegation::DeviceGrant {
+        use crate::remote_delegation::{Channel, DeviceAction, DeviceGrant};
+        DeviceGrant::new("device-mobile-1", "user-dev", "project-1")
+            .with_device(&[DeviceAction::View, DeviceAction::Dispatch])
+            .with_user(&[DeviceAction::View, DeviceAction::Dispatch])
+            .with_channels(&[Channel::Mobile])
+    }
+
+    /// 换一个宿主实例读同一份数据：不带上一个实例的任何会话状态。
+    fn v16_t5_remount(
+        port: &std::sync::Arc<crate::store::read_port::StoreTrackingRead>,
+    ) -> HostServer {
+        bind_host("v16-t5-reconnect").with_writable_delivery(
+            port.clone(),
+            port.clone(),
+            actor("user-dev"),
+        )
+    }
+
+    /// V16-T5：手机补证签收之后，制品被更正——只有那个目标回到待重验。
+    ///
+    /// 三条判据各自的读法：签署绑定成果（同一份签名对新摘要被拒，回执不被改写）；
+    /// 无会话依赖（换一个宿主实例读回同一结论）；仅受影响目标待重验（甲的结论变了，
+    /// 乙整格逐字未变、乙的发送意图状态不变）。
+    #[test]
+    fn v16_t5_mobile_signoff_survives_a_later_artifact_correction() {
+        use crate::mobile_control::{
+            AcceptanceTarget, DeviceAcceptance, DeviceSignature, SignatureVerdict, issue_receipt,
+            recheck_prompt, verify_signature,
+        };
+
+        let (server, port) = v16_t5_mount();
+        let (_draft_a, _intent_a) =
+            draft_then_send_for(&server, "customer-a", "答复甲原文", "k-send-t5-a");
+        let (_draft_b, intent_b) =
+            draft_then_send_for(&server, "customer-b", "答复乙原文", "k-send-t5-b");
+
+        let before = get_json(&server, "tracking-1");
+        let a_before = target_of(&before, "customer-a");
+        let b_before = target_of(&before, "customer-b");
+        assert_eq!(a_before["verdict"], "covered", "签收前甲应已覆盖：{before}");
+        assert_eq!(b_before["verdict"], "covered", "签收前乙应已覆盖：{before}");
+
+        // 手机补证：签的是「此刻这一版」——摘要取甲现场那份制品，修订号取跟踪项当前修订。
+        let signed_digest = "sha256:aaa".to_string();
+        let signed_revision = u32::try_from(before["version"].as_u64().expect("视图带修订号"))
+            .expect("修订号在 u32 内");
+        let signature = DeviceSignature {
+            device_id: "device-mobile-1".to_string(),
+            key_id: "key-t5".to_string(),
+            artifact_digest: signed_digest.clone(),
+            revision: signed_revision,
+            signed_at_ms: 6_000,
+            biometric_confirmed: true,
+            key_revoked: false,
+        };
+        let signed_target = AcceptanceTarget {
+            artifact_digest: signed_digest.clone(),
+            revision: signed_revision,
+        };
+        let acceptance = crate::mobile_control::accept_from_device(
+            &v16_t5_device(),
+            &signature,
+            &signed_target,
+            "rcpt-t5-a",
+        );
+        let receipt = match acceptance {
+            DeviceAcceptance::Accepted { receipt } => receipt,
+            other => panic!("签署应成立：{other:?}"),
+        };
+        assert_eq!(receipt.revision, signed_revision);
+        assert_eq!(receipt.artifact_digest, signed_digest);
+
+        // 制品更正：甲那份被换成 rev-a2，且新制品还没有验证结论。
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "INSERT INTO delivery_observations (
+                     observation_id, company_id, tracking_id, target_id, kind, source_kind,
+                     source_ref, revision, digest, artifact_revision, actor_id, authorized,
+                     observed_at, observed_at_ms, recorded_at_ms)
+                 VALUES ('obs-t5-a2', 'company-1', 'tracking-1', 'target-a', 'deployment',
+                         'connector', 'conn-t5-a', 'rev-a2', 'sha256:aaa2', 'rev-a2',
+                         'user-dev', 1, '2026-12-02T00:00:00Z', 6000, 6000);",
+            )
+        })
+        .expect("制品更正应可追加");
+
+        // 无会话依赖：换一个宿主实例读回。
+        let reconnected = v16_t5_remount(&port);
+        let after = get_json(&reconnected, "tracking-1");
+
+        // 仅受影响目标待重验：甲回到待核实，结论落在新制品上。
+        let a_after = target_of(&after, "customer-a");
+        assert_eq!(
+            a_after["verdict"], "pending-verification",
+            "被更正的制品不得沿用旧验证结论：{a_after}"
+        );
+        assert_eq!(
+            a_after["evidence_revision"], "obs-t5-a2",
+            "甲的结论应落在新观察上（该观察没有制品来源修订，引用按规则回落到观察标识）：{a_after}"
+        );
+        assert_eq!(
+            a_after["observed_at"], "2026-12-02T00:00:00Z",
+            "决定性证据应是更正后的那次观察：{a_after}"
+        );
+        assert!(
+            a_after["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("unknown"),
+            "原因要指向新制品缺验证结论，而不是笼统的待核实：{a_after}"
+        );
+        // 另一目标的判定与证据逐字未变；它的发送意图也没被动过。
+        assert_eq!(
+            target_of(&after, "customer-b"),
+            b_before,
+            "乙不得因甲的制品更正被重验：{after}"
+        );
+        assert_eq!(
+            query_text(
+                &port,
+                &format!(
+                    "SELECT status FROM delivery_send_intents WHERE send_intent_id = '{intent_b}'"
+                ),
+            ),
+            "prepared",
+            "乙的发送意图状态不得被甲的重验改写"
+        );
+
+        // 签署绑定成果：摘要变了，旧签名就不再成立——即便修订号没动。
+        let current_revision = u32::try_from(after["version"].as_u64().expect("视图带修订号"))
+            .expect("修订号在 u32 内");
+        let corrected_target = AcceptanceTarget {
+            artifact_digest: "sha256:aaa2".to_string(),
+            revision: current_revision,
+        };
+        let verdict = verify_signature(&signature, &corrected_target);
+        assert!(
+            matches!(
+                verdict,
+                SignatureVerdict::RejectedDigestChanged { .. }
+                    | SignatureVerdict::RejectedRevisionChanged { .. }
+            ),
+            "旧签名对新制品必须被拒，实际 {verdict:?}"
+        );
+        assert!(
+            recheck_prompt(&signature, &corrected_target).contains("需重新核对"),
+            "提示必须要求重新核对：{}",
+            recheck_prompt(&signature, &corrected_target)
+        );
+        // 旧回执仍指向签署时那一版，不因更正被改写。
+        assert_eq!(receipt.revision, signed_revision);
+        assert_eq!(receipt.artifact_digest, "sha256:aaa");
+        // 重新签署新制品才生成新回执。
+        let resigned = DeviceSignature {
+            artifact_digest: "sha256:aaa2".to_string(),
+            signed_at_ms: 7_000,
+            ..signature.clone()
+        };
+        let renewed = issue_receipt(&resigned, &corrected_target, "rcpt-t5-a2")
+            .expect("重新签署新制品应成立");
+        assert_eq!(renewed.receipt_id, "rcpt-t5-a2");
+        assert_ne!(renewed.receipt_id, receipt.receipt_id);
+    }
+
     /// 6.5 判据一：同一制品被两个目标引用，三件事各自独立呈现。
     ///
     /// 甲：已分发、已验证、现场已观察；乙：只有旧观察，没有分发也没有验证。

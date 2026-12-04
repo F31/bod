@@ -824,6 +824,18 @@ fn deployment_leg(
     })
 }
 
+/// 每个目标先定位「最近一条**带制品归属**的观察」，再找那份制品自己的验证结论。
+///
+/// 为什么不能直接「JOIN 后按时间倒序取第一条」：JOIN 会把「最新的那份制品还没有验证记录」
+/// 整行过滤掉，剩下的第一条就退回到更早的制品——新制品一份验证都没有，判定却沿用旧制品的
+/// `verified`，继续对外说「已覆盖」。制品更正正是这样被判成没有发生过。
+///
+/// 为什么又要跳过没有归属的观察：回滚观察说的是「现场退回了哪一版」（`revision`），并不声称
+/// 「这次交付的是哪份制品」（`artifact_revision` 为空）。它不该盖掉交付制品的验证结论——
+/// 否则「已交付、已验证、现场回滚」会被读成「验证结果未知」。
+///
+/// 所以规则是：在 `artifact_revision` 非空的观察里取最近一条；它没有验证记录就是这个目标没有
+/// 结论（读侧按 `Unknown` 处理），**不**继续往更早的制品回落。
 fn delivery_verification_conclusions(
     conn: &rusqlite::Connection,
     company_id: &str,
@@ -832,19 +844,31 @@ fn delivery_verification_conclusions(
     let mut stmt = conn.prepare(
         "SELECT o.target_id, v.state
          FROM delivery_observations o
-         JOIN verification_records v
+         LEFT JOIN verification_records v
            ON v.company_id = o.company_id AND v.revision_id = o.artifact_revision
           AND v.record_id = (SELECT v2.record_id FROM verification_records v2 JOIN verification_record_order o2 ON o2.record_id=v2.record_id WHERE v2.company_id = v.company_id AND v2.revision_id = v.revision_id ORDER BY o2.seq DESC LIMIT 1)
          WHERE o.company_id = ?1 AND o.tracking_id = ?2
+           AND o.artifact_revision IS NOT NULL AND o.artifact_revision <> ''
+           AND o.rowid = (SELECT o3.rowid FROM delivery_observations o3
+                           WHERE o3.company_id = o.company_id
+                             AND o3.tracking_id = o.tracking_id
+                             AND o3.target_id = o.target_id
+                             AND o3.artifact_revision IS NOT NULL AND o3.artifact_revision <> ''
+                           ORDER BY o3.observed_at_ms DESC, o3.recorded_at_ms DESC, o3.rowid DESC
+                           LIMIT 1)
            AND NOT EXISTS (SELECT 1 FROM artifact_revisions r LEFT JOIN artifacts a ON a.uid=r.artifact_id WHERE r.revision_id=v.revision_id AND (r.company_id<>v.company_id OR a.uid IS NULL OR a.company_id<>v.company_id))
          ORDER BY o.observed_at_ms DESC, o.recorded_at_ms DESC, o.rowid DESC",
     )?;
     let rows = stmt.query_map(params![company_id, tracking_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
     })?;
     let mut conclusions = std::collections::HashMap::new();
     for row in rows {
         let (target_id, state) = row?;
+        // 最新观察的制品没有验证记录：这个目标就没有验证结论，不回退到旧制品。
+        let Some(state) = state else {
+            continue;
+        };
         if conclusions.contains_key(&target_id) {
             continue;
         }
