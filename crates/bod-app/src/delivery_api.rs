@@ -8463,6 +8463,22 @@ mod tests {
         bind_host("v16-t4").with_delivery(port, actor("user-dev"))
     }
 
+    /// V16-T4 缺口① 的夹具：本次交付是 `rev-2`，现场观察到的仍是 `rev-1`。
+    ///
+    /// 这是「客户 A 仍运行旧版」最容易被判错的一种形态——**有**一条部署观察，
+    /// 所以只看「部署过没有」会得出 `covered`；只有比对制品修订才看得出装的是旧包。
+    fn v16_t4_stale_site() -> HostServer {
+        let store = store_v16_t4(false, "verified");
+        store
+            .execute_batch_for_test(
+                "UPDATE delivery_dispatches SET artifact_revision = 'rev-2'
+                 WHERE dispatch_id = 'disp-t4';",
+            )
+            .expect("改这次交付的制品修订应成功");
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store));
+        bind_host("v16-t4-stale").with_delivery(port, actor("user-dev"))
+    }
+
     fn only_target(body: &serde_json::Value) -> &serde_json::Value {
         let targets = body["targets"].as_array().expect("targets 是数组");
         assert_eq!(targets.len(), 1, "只应有一个客户目标：{body}");
@@ -8539,6 +8555,64 @@ mod tests {
                 .iter()
                 .all(|action| !action.as_str().unwrap_or("").starts_with("deploy")),
             "未声明部署能力却给出部署动作：{actions:?}"
+        );
+    }
+
+    /// V16-T4 缺口①：现场有部署观察，但装的是**旧包**。
+    ///
+    /// 修之前这条会读出 `covered`：判定只问「有没有部署观察」，不问「装的是不是
+    /// 这次交付的那一版」。于是「客户仍运行旧版」被系统说成「已覆盖」。
+    ///
+    /// 走的是真 SQL 读路径（分发 → 目标 → 观察 → 验证 → 判定），不是纯函数：
+    /// 判定改对了而读路径没把分发修订带进来，这条会红。
+    #[test]
+    fn v16_t4_deployment_of_an_older_artifact_is_not_coverage() {
+        let server = v16_t4_stale_site();
+        let body = get_detail(&server, "trk-t4").expect("成员应可读详情");
+        let target = only_target(&body);
+
+        // 三格事实各自都在，谁也不缺：这正是「看起来都做了」的现场。
+        assert_eq!(
+            target["distribution"]["artifact_revision"], "rev-2",
+            "本次交付的是 rev-2：{target}"
+        );
+        assert_eq!(
+            target["field"]["deployment"], "observed",
+            "现场确实有部署观察：{target}"
+        );
+        assert_eq!(
+            target["field"]["revision"], "rev-1",
+            "但那条部署装的是 rev-1：{target}"
+        );
+        assert_eq!(
+            target["verification"]["conclusion"], "passed",
+            "验证也通过了——三条都成立，仍然不能说这一版生效：{target}"
+        );
+
+        assert_eq!(
+            target["verdict"], "pending-verification",
+            "装了别的版本不等于这一版生效：{target}"
+        );
+        let reason = target["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("rev-1") && reason.contains("rev-2"),
+            "原因要把现场那一版与交付那一版都说出来：{reason}"
+        );
+    }
+
+    /// V16-T4 缺口①的反向守卫：交付与现场是同一个制品 → 仍然 `covered`。
+    ///
+    /// 少了这一半，上一条只证明了「加了比较之后永远待核实」。
+    #[test]
+    fn v16_t4_matching_artifact_revision_still_counts_as_coverage() {
+        let server = v16_t4_mount(false, "verified");
+        let body = get_detail(&server, "trk-t4").expect("成员应可读详情");
+        let target = only_target(&body);
+        assert_eq!(target["distribution"]["artifact_revision"], "rev-1");
+        assert_eq!(target["field"]["revision"], "rev-1");
+        assert_eq!(
+            target["verdict"], "covered",
+            "现场装的就是交付的那一版：{target}"
         );
     }
 

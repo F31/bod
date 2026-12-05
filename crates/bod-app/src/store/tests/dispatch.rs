@@ -730,19 +730,24 @@ fn granting_a_destination_lifts_the_old_target_block() {
 
 fn seed_covered_for_accept(store: &mut SqliteStore) {
     seed_target(store);
+    // 观察、验证、接受、分发必须用同一个制品修订标识。真实数据里
+    // `acceptances.artifact_revision` 就是被验证的那个修订的 id；这里原来写成了
+    // `rev-1`（观察/验证）与 `art-rev-1`（接受/分发）两套标识，等于构造了
+    // 「分发了一版没人验证过的制品」——1.7 的「已分发版本与现场不一致」缺口
+    // 一上线，这几条用例就会因为这个假前提被判成待核实，红得与用例意图无关。
     with_uow(store, |uow| {
         uow.append_delivery_observation(&delivery_observation(
             "o-1",
             "t-1",
             ObservationKind::Deployment,
             100,
-            "rev-1",
+            "art-rev-1",
             "sha256:abc",
             "部署到客户生产环境",
         ))
         .expect("观察");
     });
-    insert_verification(store, "vr-1", "rev-1", "verified", 101);
+    insert_verification(store, "vr-1", "art-rev-1", "verified", 101);
     seed_owner(store, "alice");
     with_uow(store, |uow| {
         uow.put_channel_policy(&deploy_policy("project-1", true, true), "alice", 6_000)
@@ -1240,6 +1245,27 @@ fn version_view_lists_the_three_groups_independently() {
         uow.accept_delivery_dispatch(&accept_command(), 9_000)
             .expect("受理");
     });
+    // 三组要真的各说各的，就得让它们分别指向不同的修订：只受理一条意图时，
+    // 三组都读到 `art-rev-1`，断言相等根本证明不了「独立」。
+    //
+    // 追加的是两件本来就允许发生的事：再受理一条已被接受、尚未验证的版本
+    // （`rev-2`），以及现场又换了一版（`rev-9`，带制品身份但还没有验证记录）。
+    let mut second = deploy_command();
+    second.artifact_revision = "rev-2".to_string();
+    with_uow(&mut store, |uow| {
+        uow.insert_delivery_dispatch(&second, 9_100)
+            .expect("第二版分发意图");
+        uow.append_delivery_observation(&delivery_observation(
+            "o-2",
+            "t-1",
+            ObservationKind::Deployment,
+            200,
+            "rev-9",
+            "sha256:def",
+            "现场又换了一版",
+        ))
+        .expect("第二次观察");
+    });
     let view = store
         .dispatch_version_view(COMPANY, "dt-1", "t-1")
         .expect("读取")
@@ -1247,9 +1273,15 @@ fn version_view_lists_the_three_groups_independently() {
     assert_eq!(view.accepted.availability, EvidenceAvailability::Found);
     assert_eq!(view.accepted.versions[0].revision, "art-rev-1");
     assert_eq!(view.dispatched.availability, EvidenceAvailability::Found);
-    assert_eq!(view.dispatched.versions[0].revision, "art-rev-1");
+    assert_eq!(
+        view.dispatched.versions[0].revision, "rev-2",
+        "已分发读的是分发意图表，不是接受记录"
+    );
     assert_eq!(view.effective.availability, EvidenceAvailability::Found);
-    assert_eq!(view.effective.versions[0].revision, "rev-1");
+    assert_eq!(
+        view.effective.versions[0].revision, "rev-9",
+        "有效覆盖读的是现场观察，不是分发"
+    );
 }
 
 #[test]

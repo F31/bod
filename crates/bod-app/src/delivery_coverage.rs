@@ -51,6 +51,11 @@ pub struct CoverageEvidence {
     pub target: TargetRow,
     pub observations: Vec<ObservationRow>,
     pub verification: VerificationConclusion,
+    /// 本次交付指向的制品修订（最近一次分发）。`None` = 没有分发记录。
+    ///
+    /// 它**不**来自入口字段：两条入口都可能有分发，也都可以没有。放进共有事实，
+    /// 是因为它回答的是「客户那边该装哪个包」，与「这件事谁做的」无关。
+    pub delivered_revision: Option<String>,
 }
 
 impl CoverageEvidence {
@@ -60,6 +65,7 @@ impl CoverageEvidence {
         target: TargetRow,
         observations: Vec<ObservationRow>,
         verification: VerificationConclusion,
+        delivered_revision: Option<&str>,
     ) -> Self {
         Self {
             entry,
@@ -67,6 +73,7 @@ impl CoverageEvidence {
             target,
             observations,
             verification,
+            delivered_revision: delivered_revision.map(str::to_string),
         }
     }
 
@@ -77,6 +84,7 @@ impl CoverageEvidence {
             &self.target,
             &self.observations,
             self.verification,
+            self.delivered_revision.as_deref(),
         )
     }
 
@@ -87,6 +95,7 @@ impl CoverageEvidence {
             &self.target,
             &self.observations,
             self.verification,
+            self.delivered_revision.as_deref(),
         )
     }
 }
@@ -100,8 +109,15 @@ pub fn evaluate_from_facts(
     target: &TargetRow,
     observations: &[ObservationRow],
     verification: VerificationConclusion,
+    delivered_revision: Option<&str>,
 ) -> TargetCoverageView {
-    let input = coverage_input(project_id, target, observations, verification);
+    let input = coverage_input(
+        project_id,
+        target,
+        observations,
+        verification,
+        delivered_revision,
+    );
     // 冲突优先于判定：两份证据互相矛盾时，任何「选一份」的结论都是替人做决定。
     let verdict = match digest_conflict(observations) {
         Some(reason) => CoverageVerdict::PendingVerification { reason },
@@ -140,6 +156,8 @@ pub struct ExternalImportFacts {
     pub target: TargetRow,
     pub observations: Vec<ObservationRow>,
     pub verification: VerificationConclusion,
+    /// 该目标最近一次分发指向的制品修订。外部导入同样可能有分发记录。
+    pub delivered_revision: Option<String>,
 }
 
 impl ExternalImportFacts {
@@ -149,6 +167,7 @@ impl ExternalImportFacts {
             target,
             observations,
             verification,
+            delivered_revision,
         } = self;
         CoverageEvidence::from_parts(
             DeliveryEntry::ExternalImport,
@@ -156,6 +175,7 @@ impl ExternalImportFacts {
             target,
             observations,
             verification,
+            delivered_revision.as_deref(),
         )
     }
 }
@@ -172,6 +192,8 @@ pub struct InternalDevelopmentFacts {
     pub observations: Vec<ObservationRow>,
     pub verification: VerificationConclusion,
     pub work_packages: Vec<WorkPackageLink>,
+    /// 该目标最近一次分发指向的制品修订。
+    pub delivered_revision: Option<String>,
 }
 
 impl InternalDevelopmentFacts {
@@ -181,6 +203,7 @@ impl InternalDevelopmentFacts {
             target,
             observations,
             verification,
+            delivered_revision,
             ..
         } = self;
         CoverageEvidence::from_parts(
@@ -189,6 +212,7 @@ impl InternalDevelopmentFacts {
             target,
             observations,
             verification,
+            delivered_revision.as_deref(),
         )
     }
 }
@@ -278,6 +302,7 @@ mod tests {
             target: target(),
             observations: vec![deployed],
             verification: VerificationConclusion::Passed,
+            delivered_revision: Some("rev-1".to_string()),
         }
         .normalize();
         let internal = InternalDevelopmentFacts {
@@ -285,6 +310,7 @@ mod tests {
             target: target(),
             observations: vec![internal_observation],
             verification: VerificationConclusion::Passed,
+            delivered_revision: Some("rev-1".to_string()),
             work_packages: vec![work_package()],
         }
         .normalize();
@@ -320,6 +346,7 @@ mod tests {
             target: target(),
             observations: vec![manual.clone()],
             verification: VerificationConclusion::Passed,
+            delivered_revision: Some("rev-1".to_string()),
         }
         .normalize();
         let internal = InternalDevelopmentFacts {
@@ -327,6 +354,7 @@ mod tests {
             target: target(),
             observations: vec![manual],
             verification: VerificationConclusion::Passed,
+            delivered_revision: Some("rev-1".to_string()),
             work_packages: vec![work_package()],
         }
         .normalize();
@@ -353,6 +381,7 @@ mod tests {
             target: target(),
             observations: vec![deployed.clone()],
             verification: VerificationConclusion::Passed,
+            delivered_revision: Some("rev-1".to_string()),
         }
         .normalize();
         assert!(external.evaluate().verdict.is_covered());
@@ -368,6 +397,7 @@ mod tests {
             target: target(),
             observations: vec![internal_observation],
             verification: VerificationConclusion::Passed,
+            delivered_revision: Some("rev-1".to_string()),
             work_packages: vec![work_package()],
         }
         .normalize();
@@ -385,6 +415,7 @@ mod tests {
             target: bad_target.clone(),
             observations: vec![deployed.clone()],
             verification: VerificationConclusion::Passed,
+            delivered_revision: Some("rev-1".to_string()),
         }
         .normalize();
         let mut internal_observation = deployed;
@@ -394,6 +425,7 @@ mod tests {
             target: bad_target,
             observations: vec![internal_observation],
             verification: VerificationConclusion::Passed,
+            delivered_revision: Some("rev-1".to_string()),
             work_packages: vec![work_package()],
         }
         .normalize();
@@ -418,6 +450,7 @@ mod tests {
             target: bare.clone(),
             observations: vec![deployed.clone()],
             verification: VerificationConclusion::Passed,
+            delivered_revision: Some("rev-1".to_string()),
         }
         .normalize();
         let mut internal_observation = deployed;
@@ -427,6 +460,7 @@ mod tests {
             target: bare,
             observations: vec![internal_observation],
             verification: VerificationConclusion::Passed,
+            delivered_revision: Some("rev-1".to_string()),
             work_packages: vec![work_package()],
         }
         .normalize();
@@ -453,12 +487,14 @@ mod tests {
             target(),
             vec![deployed.clone()],
             VerificationConclusion::Passed,
+            None,
         );
         let production = project_target(
             PROJECT,
             &target(),
             &[deployed],
             VerificationConclusion::Passed,
+            None,
         );
         assert_eq!(evidence.evaluate(), production);
     }

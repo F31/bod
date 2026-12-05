@@ -308,6 +308,34 @@ fn find_source_id(
     .optional()
 }
 
+/// 每个目标最近一次分发指向的制品修订（`target_id → artifact_revision`）。
+///
+/// 覆盖判定要比对「现场装的是不是本次交付的那个包」，所以读路径必须把分发事实
+/// 带到判定输入里。取**最后一条**分发的修订：一个目标可能先后发过几版，
+/// 最新的那次就是「这次交付」；按 `created_at_ms` 升序遍历、后写覆盖前写。
+///
+/// 没有分发记录时该目标不出现在返回里——判定拿到 `None`，不做版本比对。
+fn latest_dispatch_revisions(
+    conn: &rusqlite::Connection,
+    company_id: &str,
+    tracking_id: &str,
+) -> Result<std::collections::HashMap<String, String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT target_id, artifact_revision FROM delivery_dispatches
+         WHERE company_id = ?1 AND tracking_id = ?2
+         ORDER BY created_at_ms ASC, dispatch_id ASC",
+    )?;
+    let rows = stmt.query_map(params![company_id, tracking_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut latest = std::collections::HashMap::new();
+    for row in rows {
+        let (target_id, revision) = row?;
+        latest.insert(target_id, revision);
+    }
+    Ok(latest)
+}
+
 pub(crate) fn tracking_view(
     conn: &rusqlite::Connection,
     company_id: &str,
@@ -342,6 +370,7 @@ pub(crate) fn tracking_view(
 
     let conclusions = delivery_verification_conclusions(conn, company_id, tracking_id)?;
     let delegations = delegation_snapshots(conn, company_id, tracking_id)?;
+    let delivered = latest_dispatch_revisions(conn, company_id, tracking_id)?;
     let now_ms = crate::delivery_delegation::now_ms();
     let mut projected = Vec::with_capacity(targets.len());
     for target in &targets {
@@ -355,7 +384,13 @@ pub(crate) fn tracking_view(
             .get(&target.target_id)
             .copied()
             .unwrap_or(VerificationConclusion::Unknown);
-        let mut view = project_target(&tracking.project_id, target, &related, conclusion);
+        let mut view = project_target(
+            &tracking.project_id,
+            target,
+            &related,
+            conclusion,
+            delivered.get(&target.target_id).map(String::as_str),
+        );
         // 同一目标可能先后有过几条委任。取最新的一条：旧委任的到期不该把新委任下
         // 的证据判成陈旧；反过来也一样，新委任撤权后不能靠旧委任继续展示结论。
         if let Some(delegation) = delegations

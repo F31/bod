@@ -37,6 +37,8 @@ pub const GAP_VERIFICATION_NOT_PASSED: &str = "verification-not-passed";
 pub const GAP_DEPLOYMENT_NOT_OBSERVED: &str = "deployment-not-observed";
 pub const GAP_ROLLBACK_OBSERVED: &str = "rollback-observed";
 pub const GAP_INSTALL_RECEIPT_UNAUTHORIZED: &str = "install-receipt-unauthorized";
+/// 现场观察到部署，但装的是别的制品版本。
+pub const GAP_DEPLOYED_VERSION_MISMATCH: &str = "deployed-version-mismatch";
 
 // ---------------------------------------------------------------------------
 // 错误
@@ -513,6 +515,7 @@ pub fn coverage_input(
     target: &TargetRow,
     observations: &[ObservationRow],
     verification: VerificationConclusion,
+    delivered_revision: Option<&str>,
 ) -> CoverageInput {
     let deployment_observation = latest(observations, ObservationKind::Deployment);
     let rollback_observation = latest(observations, ObservationKind::Rollback);
@@ -524,6 +527,9 @@ pub fn coverage_input(
         }
         (Some(deployed), _) => DeploymentObservation::Observed {
             revision: deployed.revision.clone(),
+            // 只有这一列能回答「装的是不是本次交付的那个包」。`revision` 是部署标签，
+            // 同一标签下装错包的情形它看不出来。
+            artifact_revision: deployed.artifact_revision.clone(),
             at: deployed.observed_at.clone(),
         },
         (None, Some(rolled_back)) => DeploymentObservation::RolledBack {
@@ -560,6 +566,9 @@ pub fn coverage_input(
         // 验收条件的唯一来源是目标行。空串表示尚未提供，判定据此停在待核实。
         acceptance_known: !target.acceptance.trim().is_empty(),
         installation,
+        // 本次交付指向的制品修订。没有分发记录时是 `None`，判定不比对版本
+        // （离线安装与人工补证本来就没有「应该装哪一版」这个事实）。
+        delivered_revision: delivered_revision.map(str::to_string),
     }
 }
 
@@ -601,8 +610,17 @@ pub fn project_target(
     target: &TargetRow,
     observations: &[ObservationRow],
     verification: VerificationConclusion,
+    // 本次交付（该目标最近一次分发）指向的制品修订。读路径从 `delivery_dispatches`
+    // 取；`None` 表示没有分发记录，判定不比对版本。
+    delivered_revision: Option<&str>,
 ) -> TargetCoverageView {
-    crate::delivery_coverage::evaluate_from_facts(project_id, target, observations, verification)
+    crate::delivery_coverage::evaluate_from_facts(
+        project_id,
+        target,
+        observations,
+        verification,
+        delivered_revision,
+    )
 }
 
 pub(crate) fn verdict_reason(verdict: &CoverageVerdict) -> Option<String> {
@@ -637,6 +655,19 @@ pub fn gaps_for(input: &CoverageInput, verdict: &CoverageVerdict) -> Vec<&'stati
             }
             if matches!(input.deployment, DeploymentObservation::RolledBack { .. }) {
                 gaps.push(GAP_ROLLBACK_OBSERVED);
+            }
+            // 与判定共用同一个判据：缺口清单不许自己另写一套比较，
+            // 否则判定改了而缺口不改，两份说法迟早对不上。
+            if let DeploymentObservation::Observed {
+                artifact_revision, ..
+            } = &input.deployment
+                && crate::coverage_receipt::deployed_version_gap(
+                    input.delivered_revision.as_deref(),
+                    artifact_revision.as_deref(),
+                )
+                .is_some()
+            {
+                gaps.push(GAP_DEPLOYED_VERSION_MISMATCH);
             }
             gaps
         }
@@ -972,6 +1003,7 @@ mod tests {
             &target(),
             &[deployed],
             VerificationConclusion::Passed,
+            None,
         );
         assert!(view.verdict.is_covered(), "{:?}", view.verdict);
         assert!(view.gaps.is_empty(), "{:?}", view.gaps);
@@ -987,12 +1019,45 @@ mod tests {
             &target(),
             &[deployed],
             VerificationConclusion::Passed,
+            None,
         );
         assert_eq!(view.gaps, vec![GAP_NO_ARTIFACT_MAPPING]);
         assert!(matches!(
             view.verdict,
             CoverageVerdict::PendingVerification { .. }
         ));
+    }
+
+    /// 1.7 缺口①：现场装的是**别的**制品版本 → 待核实，且缺口码点名这件事。
+    ///
+    /// 修之前只要「有部署观察」就判 `covered`，于是「客户仍运行旧版」被读成已覆盖。
+    #[test]
+    fn deployed_artifact_from_another_revision_is_a_gap() {
+        let deployed = observation("o1", ObservationKind::Deployment, 100, "sha256:abc");
+        let view = project_target(
+            PROJECT,
+            &target(),
+            &[deployed],
+            VerificationConclusion::Passed,
+            Some("rev-2"),
+        );
+        assert!(matches!(
+            view.verdict,
+            CoverageVerdict::PendingVerification { .. }
+        ));
+        assert_eq!(view.gaps, vec![GAP_DEPLOYED_VERSION_MISMATCH]);
+
+        // 同一个制品 → 仍覆盖、无缺口（否则上一条只证明「永远待核实」）。
+        let deployed = observation("o1", ObservationKind::Deployment, 100, "sha256:abc");
+        let view = project_target(
+            PROJECT,
+            &target(),
+            &[deployed],
+            VerificationConclusion::Passed,
+            Some("rev-1"),
+        );
+        assert!(view.verdict.is_covered(), "{:?}", view.verdict);
+        assert!(view.gaps.is_empty(), "{:?}", view.gaps);
     }
 
     /// 回滚是新的观察：它把结论推回待核实，而不是把部署观察改判为失败。
@@ -1006,6 +1071,7 @@ mod tests {
             &target(),
             &[deployed.clone(), rolled_back.clone()],
             VerificationConclusion::Passed,
+            None,
         );
         assert!(matches!(
             view.verdict,
@@ -1021,6 +1087,7 @@ mod tests {
             &target(),
             &[redeployed, rolled_back, deployed],
             VerificationConclusion::Passed,
+            None,
         );
         assert!(view.verdict.is_covered(), "{:?}", view.verdict);
         assert!(view.gaps.is_empty(), "{:?}", view.gaps);
@@ -1037,6 +1104,7 @@ mod tests {
             &target(),
             &[deployed, rolled_back],
             VerificationConclusion::Passed,
+            None,
         );
         assert_eq!(view.evidence_revision.as_deref(), Some("o2"));
         assert_eq!(view.gaps, vec![GAP_ROLLBACK_OBSERVED]);
@@ -1052,6 +1120,7 @@ mod tests {
             &target(),
             &[manual],
             VerificationConclusion::Passed,
+            None,
         );
         assert!(matches!(
             view.verdict,
@@ -1076,6 +1145,7 @@ mod tests {
             &target(),
             &[manual],
             VerificationConclusion::Passed,
+            None,
         );
         match &view.verdict {
             CoverageVerdict::Covered { source } => {
@@ -1102,6 +1172,7 @@ mod tests {
             &unknown_population,
             &[deployed],
             VerificationConclusion::Failed,
+            None,
         );
         assert_eq!(
             view.gaps,
@@ -1125,8 +1196,9 @@ mod tests {
             &target(),
             std::slice::from_ref(&deployed),
             VerificationConclusion::Passed,
+            None,
         );
-        let pending = project_target(PROJECT, &other, &[], VerificationConclusion::Unknown);
+        let pending = project_target(PROJECT, &other, &[], VerificationConclusion::Unknown, None);
         assert!(covered.verdict.is_covered());
         assert!(!pending.verdict.is_covered());
 
@@ -1164,6 +1236,7 @@ mod tests {
                     "sha256:abc",
                 )],
                 VerificationConclusion::Passed,
+                None,
             )],
             evidence: Vec::new(),
             work_packages: Vec::new(),
@@ -1197,6 +1270,7 @@ mod tests {
                     "sha256:abc",
                 )],
                 VerificationConclusion::Passed,
+                None,
             )],
             evidence: Vec::new(),
             work_packages: Vec::new(),
@@ -1236,6 +1310,7 @@ mod tests {
                     "sha256:abc",
                 )],
                 VerificationConclusion::Passed,
+                None,
             )],
             evidence: vec![EvidenceStamp {
                 revision: "o1".to_string(),
@@ -1333,6 +1408,7 @@ mod tests {
             &target(),
             &observations,
             VerificationConclusion::Passed,
+            None,
         );
         match &view.verdict {
             CoverageVerdict::PendingVerification { reason } => {
@@ -1371,6 +1447,7 @@ mod tests {
             &target(),
             &observations,
             VerificationConclusion::Passed,
+            None,
         );
         assert!(view.verdict.is_covered(), "{:?}", view.verdict);
     }
@@ -1399,6 +1476,7 @@ mod tests {
             &target(),
             &observations,
             VerificationConclusion::Passed,
+            None,
         );
         assert!(view.verdict.is_covered(), "{:?}", view.verdict);
     }

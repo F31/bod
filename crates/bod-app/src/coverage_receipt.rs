@@ -25,8 +25,21 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeploymentObservation {
     NotObserved,
-    Observed { revision: String, at: String },
-    RolledBack { at: String },
+    Observed {
+        /// 部署修订标识（现场那次部署的标签）。
+        revision: String,
+        /// 那次部署装上的是**哪个制品**（`observations.artifact_revision`）。
+        ///
+        /// 与 `revision` 是两个概念：前者说「做了哪次部署」，这里说「装的是哪个包」。
+        /// 覆盖问的是「**这次交付的制品**在不在现场」，只有这一列能回答，所以它必须
+        /// 进判定输入。`None` 表示该观察没有制品身份（历史行、人工补证）——缺列时
+        /// 不比对，见 `deployed_version_gap`。
+        artifact_revision: Option<String>,
+        at: String,
+    },
+    RolledBack {
+        at: String,
+    },
 }
 
 impl DeploymentObservation {
@@ -283,6 +296,15 @@ pub struct CoverageInput {
     /// 待核实，而不是拿部署成功替代「满足验收条件」。
     pub acceptance_known: bool,
     pub installation: Option<InstallationReceipt>,
+    /// 本次交付（该目标最近一次分发）指向的制品修订。
+    ///
+    /// 为什么必须在这里：没有它，「现场有一条部署观察」就等于「这一版生效」——客户
+    /// 仍跑旧版时，只要那条旧版部署被记成部署观察，就会判成 `covered`。这是判定
+    /// 说错话，不是缺证据。
+    ///
+    /// `None` 表示没有分发记录（离线安装、人工补证），此时不做版本比对：拿不到
+    /// 「应该装哪一版」就不该替人下不一致的结论。
+    pub delivered_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +343,29 @@ impl CoverageVerdict {
     }
 }
 
+/// 「现场装的是不是这一版」的判据。
+///
+/// 只在**两侧都有值且不相等**时才算不一致。任一侧缺失就返回 `None`：
+///
+/// - 没有分发记录（`delivered = None`）：离线安装 / 人工补证，没有「应该装哪一版」
+///   这个事实，比对就没有意义；
+/// - 观察没带制品身份（`observed = None`）：历史行或人工回执没有这一列。
+///
+/// 这两条早退是刻意的。缺列的严格化会把一种合法交付判成**永久**待核实，
+/// 那不是更严格，是换了个方向说错话。
+pub(crate) fn deployed_version_gap(
+    delivered: Option<&str>,
+    observed: Option<&str>,
+) -> Option<String> {
+    let delivered = delivered.map(str::trim).filter(|text| !text.is_empty())?;
+    let observed = observed.map(str::trim).filter(|text| !text.is_empty())?;
+    (delivered != observed).then(|| {
+        format!(
+            "现场观察到的是制品 {observed}，不是本次交付的 {delivered}：部署了别的版本不代表这一版生效"
+        )
+    })
+}
+
 /// 判定单个单元是否覆盖。
 ///
 /// 顺序是刻意的：先排除"根本判断不了"（缺制品、人群未知、开关未同步、验证没通过），
@@ -355,8 +400,18 @@ pub fn judge_coverage(input: &CoverageInput) -> CoverageVerdict {
         };
     }
     match &input.deployment {
-        DeploymentObservation::Observed { .. } => CoverageVerdict::Covered {
-            source: CoverageSource::ObservedDeployment,
+        DeploymentObservation::Observed {
+            artifact_revision, ..
+        } => match deployed_version_gap(
+            input.delivered_revision.as_deref(),
+            artifact_revision.as_deref(),
+        ) {
+            // 现场有一条部署观察，但装的不是本次交付的制品：这一版没生效。
+            // 少了这一步，「客户仍运行旧版」会被读成「已覆盖」。
+            Some(reason) => CoverageVerdict::PendingVerification { reason },
+            None => CoverageVerdict::Covered {
+                source: CoverageSource::ObservedDeployment,
+            },
         },
         DeploymentObservation::RolledBack { .. } => CoverageVerdict::PendingVerification {
             reason: "目标环境已回滚".to_string(),
@@ -958,6 +1013,8 @@ mod tests {
             tuple: CoverageTuple::new("proj-1", "env-a", unit, &dg("pkg")),
             deployment: DeploymentObservation::Observed {
                 revision: "build-42".to_string(),
+                // 现场装的就是本次交付的制品：这才是「已覆盖」该有的样子。
+                artifact_revision: Some("rev-1".to_string()),
                 at: "2026-11-21T10:00:00Z".to_string(),
             },
             verification: VerificationConclusion::Passed,
@@ -965,6 +1022,7 @@ mod tests {
             population_known: true,
             acceptance_known: true,
             installation: None,
+            delivered_revision: Some("rev-1".to_string()),
         }
     }
 
@@ -1019,6 +1077,7 @@ mod tests {
         // 现场观察到之后也只是「已交付等确认」：缺客户验收回执，仍不是已修复。
         record.deployment = DeploymentObservation::Observed {
             revision: "build-42".to_string(),
+            artifact_revision: None,
             at: "2026-12-02T09:00:00Z".to_string(),
         };
         assert_eq!(record.stage(), DeliveryStage::DeploymentObserved);
@@ -1032,6 +1091,7 @@ mod tests {
         let mut record = record();
         record.deployment = DeploymentObservation::Observed {
             revision: "build-42".to_string(),
+            artifact_revision: None,
             at: "2026-11-21T10:00:00Z".to_string(),
         };
         assert_eq!(record.stage(), DeliveryStage::DeploymentObserved);
@@ -1157,6 +1217,64 @@ mod tests {
         }
     }
 
+    /// 1.7 缺口①：现场有部署观察，但装的是**别的**制品版本。
+    ///
+    /// 修之前这里判 `covered`——「客户仍运行旧版」只要被记成一条旧版部署观察，
+    /// 就被读成「已覆盖」。覆盖问的是「**这次交付的**制品生效了吗」，不是
+    /// 「有没有人部署过」。所以判据必须落在制品修订上。
+    #[test]
+    fn v16_t4_observed_deployment_of_another_revision_is_not_coverage() {
+        let mut stale = covered_input("unit-a");
+        stale.delivered_revision = Some("rev-2".to_string());
+        match &mut stale.deployment {
+            DeploymentObservation::Observed {
+                artifact_revision, ..
+            } => {
+                *artifact_revision = Some("rev-1".to_string());
+            }
+            other => panic!("夹具应是已观察部署：{other:?}"),
+        }
+
+        let verdict = judge_coverage(&stale);
+        assert_eq!(verdict.as_str(), "pending-verification");
+        let CoverageVerdict::PendingVerification { reason } = &verdict else {
+            panic!("应是待核实：{verdict:?}");
+        };
+        assert!(
+            reason.contains("rev-1") && reason.contains("rev-2"),
+            "原因要把「装的是哪版」与「交付的是哪版」都说出来，否则读者无法核对：{reason}"
+        );
+
+        // 反向守卫：现场就是交付的那一版 → 仍然 covered。
+        // 少了这一半，上一条只证明了「加了比较之后永远 pending」。
+        let mut matching = covered_input("unit-a");
+        matching.delivered_revision = Some("rev-1".to_string());
+        assert!(judge_coverage(&matching).is_covered());
+    }
+
+    /// 1.7 缺口①的反向守卫：任一侧缺值都不比对，维持既有语义。
+    ///
+    /// 缺列的严格化会把离线安装与历史观察判成**永久**待核实——那不是更严格，
+    /// 只是换了个方向说错话。
+    #[test]
+    fn v16_t4_missing_revision_on_either_side_keeps_the_existing_meaning() {
+        // 没有分发记录：连「应该装哪一版」都没有，比对无从谈起。
+        let mut no_dispatch = covered_input("unit-a");
+        no_dispatch.delivered_revision = None;
+        assert!(judge_coverage(&no_dispatch).is_covered());
+
+        // 观察没带制品身份：历史行与人工回执没有这一列。
+        let mut legacy = covered_input("unit-a");
+        if let DeploymentObservation::Observed {
+            artifact_revision, ..
+        } = &mut legacy.deployment
+        {
+            *artifact_revision = None;
+        }
+        legacy.delivered_revision = Some("rev-2".to_string());
+        assert!(judge_coverage(&legacy).is_covered());
+    }
+
     /// V2.9.9 §12：「AI 起草」只影响措辞，不影响结论。
     ///
     /// 判定输入必须是**事实**，不能是文本：`CoverageInput` 里没有任何草稿 / 摘要 / 模型输出
@@ -1177,6 +1295,9 @@ mod tests {
                 population_known,
                 acceptance_known,
                 installation,
+                // V16 1.7① 加进来的判定输入：交付的制品修订。它不是「谁做的」这类
+                // 元数据——现场装的是哪个包，直接决定这一版有没有生效。
+                delivered_revision,
             } = input;
             let _ = (
                 deployment,
@@ -1185,6 +1306,7 @@ mod tests {
                 population_known,
                 acceptance_known,
                 installation,
+                delivered_revision,
             );
             1 + tuple.unit_id.len()
         }
@@ -1374,6 +1496,7 @@ mod tests {
         let mut a = record();
         a.deployment = DeploymentObservation::Observed {
             revision: "build-42".to_string(),
+            artifact_revision: None,
             at: "2026-11-21T10:00:00Z".to_string(),
         };
         a.respond(CustomerResponse::Confirmed {
@@ -1455,6 +1578,7 @@ mod tests {
         let mut record = record();
         record.deployment = DeploymentObservation::Observed {
             revision: "build-42".to_string(),
+            artifact_revision: None,
             at: "2026-11-21T10:00:00Z".to_string(),
         };
         record.acceptance = AcceptanceEvidence::Passed {

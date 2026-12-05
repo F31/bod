@@ -3756,7 +3756,7 @@ fn seed_dispatch_ready(path: &Path) {
             input_baseline, artifact_revision, verification_rules, target_environment,
             decision, actor_id, accepted_at_ms)
          VALUES ('acc-1', 'company-default', 'art-1', 'wp-1', 'base-1',
-            'art-rev-1', 'smoke', 'prod', 'accepted', 'cli-actor', 1200);",
+            'rev-1', 'smoke', 'prod', 'accepted', 'cli-actor', 1200);",
     )
     .expect("分发受理前置应可写入");
 }
@@ -3773,8 +3773,11 @@ fn dispatch_args(desc: &str) -> Vec<&str> {
         "t-1",
         "--project",
         "project-1",
+        // 分发的是被验证、也被观察到的那一版（`rev-1`）。刻意不用另一个标识：
+        // 分发 `art-rev-1` 而现场/验证都记在 `rev-1` 上，等于分发一版没人验证过的制品，
+        // 1.7 ① 的「已分发版本与现场不一致」一上线就会把这条受理判成待核实。
         "--artifact-revision",
-        "art-rev-1",
+        "rev-1",
         "--verdict",
         "covered",
         "--verdict-evidence",
@@ -3858,7 +3861,7 @@ fn dispatch_rejects_leave_a_denial_audit_and_no_intent() {
         "--project",
         "project-1",
         "--artifact-revision",
-        "art-rev-1",
+        "rev-1",
         "--verdict",
         "covered",
         "--verdict-evidence",
@@ -4141,9 +4144,9 @@ fn tracking_versions_shows_accepted_and_dispatched_revisions() {
     assert_eq!(code, 0, "stderr={stderr}");
     let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
     assert_eq!(value["accepted"]["availability"], "found");
-    assert_eq!(value["accepted"]["versions"][0]["revision"], "art-rev-1");
+    assert_eq!(value["accepted"]["versions"][0]["revision"], "rev-1");
     assert_eq!(value["dispatched"]["availability"], "found");
-    assert_eq!(value["dispatched"]["versions"][0]["revision"], "art-rev-1");
+    assert_eq!(value["dispatched"]["versions"][0]["revision"], "rev-1");
     assert_eq!(value["effective"]["availability"], "found");
     assert_eq!(value["effective"]["versions"][0]["revision"], "rev-1");
 }
@@ -4277,7 +4280,7 @@ fn deploy_correct_records_the_correction_without_outbound_or_rewriting_the_origi
     assert_eq!(table_count(&path, "outbox_deliveries"), 0);
     assert_eq!(
         sql_text(&path, "SELECT artifact_revision FROM delivery_dispatches"),
-        "art-rev-1",
+        "rev-1",
         "纠正不得回头改原动作的版本"
     );
     assert_eq!(
