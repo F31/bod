@@ -1,0 +1,7 @@
+{
+  "_source": "v16_t1_mobile_reply_survives_desktop_revision_change 的真实 409 响应体（宿主按受理时刻的有效修订判定，不采信客户端声称值）",
+  "error": "DECISION_REVISION_CONFLICT",
+  "decision_id": "coverage:trk-a:t-a",
+  "expected_revision": "1",
+  "current_revision": "2"
+}

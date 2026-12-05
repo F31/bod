@@ -208,4 +208,18 @@ impl TrackingRead for StoreTrackingRead {
                 })
         })
     }
+
+    fn list_corrections(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<crate::deliverable_detail::CorrectionRecord>, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .list_corrections(company_id)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "delivery_corrections",
+                    detail: err.to_string(),
+                })
+        })
+    }
 }

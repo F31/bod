@@ -131,6 +131,15 @@ pub trait TrackingRead: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// 列出本公司的答复更正，供待决时间线记终止结局（2.3）。默认空：
+    /// 测试替身不必为了编译实现它；空只表示「没有更正」，不会把待决错判成已终止。
+    fn list_corrections(
+        &self,
+        _company_id: &str,
+    ) -> Result<Vec<crate::deliverable_detail::CorrectionRecord>, StageFactsError> {
+        Ok(Vec::new())
+    }
+
     /// 缺少实现时拒绝，不能退回公司级接续视图。
     fn project_resume(
         &self,
@@ -1059,6 +1068,9 @@ fn load_decision_list(
     let questions = reader
         .list_decision_questions(&actor.company_id)
         .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    let corrections = reader
+        .list_corrections(&actor.company_id)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
     let list = crate::workbench_ia::project_decisions(
         facts,
         &actor.principal,
@@ -1067,6 +1079,7 @@ fn load_decision_list(
             intents: &intents,
             cases: &cases,
             questions: &questions,
+            corrections: &corrections,
         },
         project,
         is_served_decision_action,
@@ -2682,6 +2695,9 @@ fn create_tracking_correction(
             CorrectionOperationCode::Supersede => {
                 crate::delivery_correction::CorrectionOperation::Supersede
             }
+            CorrectionOperationCode::Reject => {
+                crate::delivery_correction::CorrectionOperation::Reject
+            }
         },
         reason: body.reason,
         affected: body.affected,
@@ -2713,6 +2729,7 @@ fn create_tracking_correction(
     let operation = match outcome.operation.as_str() {
         "withdraw" => CorrectionOperationCode::Withdraw,
         "supersede" => CorrectionOperationCode::Supersede,
+        "reject" => CorrectionOperationCode::Reject,
         _ => return Err(RouteError::new(500, "BOD_WRITE_FAILED")),
     };
     json_ok(&DeliveryCorrectionResponse {
@@ -4666,12 +4683,13 @@ pub struct DispatchSendResponse {
 // POST /api/v1/delivery-tracking/{id}/corrections
 // ---------------------------------------------------------------------------
 
-/// 更正操作。撤回与替代是两种不同的对象，不能合成一个「改一下」。
+/// 更正操作。撤回、替代与人工拒绝是三种不同的终止结局，不能合成一个「改一下」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum CorrectionOperationCode {
     Withdraw,
     Supersede,
+    Reject,
 }
 
 /// 覆盖范围。取值只有 `partial`：没有渠道登记表时任何下游列表都不能证明穷举。
@@ -8036,16 +8054,23 @@ mod tests {
             .to_string();
         assert_eq!(seen, "1", "夹具变了：这条待决的起始修订是 1");
 
-        // 桌面这一端改了目标：跟踪项版本推进一格。
-        // 直接推进而不是再造一条观察，因为要复现的是「修订被别人改掉了」，
-        // 不是「又收到一条证据」。
-        port.with_store_mut(|store| {
-            store.execute_batch_for_test(
-                "UPDATE delivery_tracking SET resource_version = resource_version + 1
-                 WHERE company_id = 'company-1' AND tracking_id = 'trk-a';",
+        // 桌面这一端挂了一个内部工作包（link-source，已 served 的真实写动作）：
+        // 跟踪项版本经 `bump_delivery_version` 带乐观锁推进一格。不再直接改库——
+        // 要复现的是「另一端真实操作改掉了修订」，不是「测试自己把版本号加一」。
+        // user-dev 是 project-1 成员，trk-a 属 project-1，有权追加。
+        let (link_status, linked) = json_of(
+            append_tracking_link(
+                &server,
+                post_endpoint(
+                    "/api/v1/delivery-tracking/trk-a/links",
+                    vec![("id", "trk-a".to_string())],
+                    link_body("wp-desktop-change", 1, "k-desktop-change"),
+                ),
             )
-        })
-        .expect("目标修订应可推进");
+            .expect("桌面端 link-source 应成功"),
+        );
+        assert_eq!(link_status, 200, "桌面端真实动作应受理：{linked}");
+        assert_eq!(linked["appended"], true, "工作包应真实挂上：{linked}");
 
         let after = get_list(&server, "/api/v1/workbench/decisions");
         let current = after["items"][0]["expected_revision"]
@@ -8085,6 +8110,29 @@ mod tests {
             "差异提示的两个值不能相同"
         );
 
+        // 与前端共用同一份夹具：这份 409 真体就是「另一端」收到的东西。
+        // 宿主改字段取值或前端改解析路径，任一侧用例红——不靠两边各自手写的假响应。
+        let fixture_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../apps/workbench/testdata/decision-conflict.json"
+        );
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture_path)
+                .unwrap_or_else(|err| panic!("读不到跨端冲突夹具 {fixture_path}：{err}")),
+        )
+        .expect("跨端冲突夹具应是合法 JSON");
+        for field in [
+            "error",
+            "decision_id",
+            "expected_revision",
+            "current_revision",
+        ] {
+            assert_eq!(
+                conflict[field], fixture[field],
+                "宿主真 409 体与跨端夹具的 {field} 不一致：真体 {conflict}，夹具 {fixture}"
+            );
+        }
+
         // 发布动作数为零：冲突不写观察、不建发送意图、不落草稿、不占幂等键。
         assert_eq!(count_rows(&port, "delivery_observations"), observations);
         assert_eq!(count_rows(&port, "delivery_send_intents"), send_intents);
@@ -8114,6 +8162,177 @@ mod tests {
             observations + 1,
             "同一决定在时间线上只留一条"
         );
+    }
+
+    /// 2.3① 规格判据「双端并发办理」的完整接力：先受理的有效决定进历史，另一端保留未发文字、
+    /// 展示最新修订及差异要求重新选择，同一决定只留一条。
+    ///
+    /// 第四轮用例证明了「旧修订 409 + 用 409 体的 current 重提」，但重提时直接从 409 响应取
+    /// 修订，跳过了「另一端**刷新列表**拿到新修订」这一步——真实客户端是先刷新、再按列表上的
+    /// 新摘要重新决定。本用例把这一步补上并钉住两端读数一致：409 体里的 current 必须等于
+    /// 刷新后列表里的 expected_revision，重提用的是刷新值而不是从冲突体里抄的数。
+    #[test]
+    fn v16_t1_stale_client_refreshes_then_redecides_keeping_its_own_text() {
+        let (server, port) = writable_list_mount("user-dev");
+
+        // 手机端打开待决：记下它填的未发文字与当时看到的修订。
+        let opened = get_list(&server, "/api/v1/workbench/decisions");
+        let decision_id = opened["items"][0]["id"].as_str().unwrap().to_string();
+        let phone_revision = opened["items"][0]["expected_revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(phone_revision, "1", "夹具起始修订应是 1");
+        let phone_text = "授权范围：现场核对；复验依据：客户环境观测";
+        let phone_note = format!("{{\"text\":\"{phone_text}\"}}");
+
+        // 桌面端受理决定：真实 link-source 把修订推进一格（不是测试改库）。
+        let (link_status, linked) = json_of(
+            append_tracking_link(
+                &server,
+                post_endpoint(
+                    "/api/v1/delivery-tracking/trk-a/links",
+                    vec![("id", "trk-a".to_string())],
+                    link_body("wp-other-end-accepts", 1, "k-desktop-accept"),
+                ),
+            )
+            .expect("桌面端受理动作应成功"),
+        );
+        assert_eq!(link_status, 200, "桌面端受理应成功：{linked}");
+
+        let observations_before = count_rows(&port, "delivery_observations");
+        let receipts_before = count_rows(&port, "delivery_command_receipts");
+
+        // 手机按打开时的修订提交 → 409，带双修订差异。
+        let mut stale_body = observe_decision_body(&phone_revision, "k-phone-relay");
+        stale_body["note"] = serde_json::Value::String(phone_note.clone());
+        let (status, conflict) =
+            post_decision(&server, &decision_id, stale_body).expect("旧修订应回 409 响应体");
+        assert_eq!(status, 409, "未刷新的修订必须被拒：{conflict}");
+        assert_eq!(conflict["error"], "DECISION_REVISION_CONFLICT");
+        assert_eq!(conflict["expected_revision"], phone_revision);
+        assert_eq!(
+            count_rows(&port, "delivery_observations"),
+            observations_before,
+            "被拒的提交不得留观察"
+        );
+
+        // 手机**刷新列表**：从列表读到当前修订，而不是从 409 体里抄。
+        let refreshed = get_list(&server, "/api/v1/workbench/decisions");
+        let refreshed_revision = refreshed["items"][0]["expected_revision"]
+            .as_str()
+            .expect("刷新后的待决应带修订")
+            .to_string();
+        assert_eq!(
+            refreshed_revision, conflict["current_revision"],
+            "409 体里的当前修订必须等于刷新后列表的读数（两端一致）：{refreshed_revision}"
+        );
+        assert_ne!(refreshed_revision, phone_revision, "刷新后修订必须前进");
+
+        // 手机用**刷新后的修订** + 保留的未发文字重提 → 200。
+        let mut fresh_body = observe_decision_body(&refreshed_revision, "k-phone-relay");
+        fresh_body["note"] = serde_json::Value::String(phone_note.clone());
+        let (status, accepted) =
+            post_decision(&server, &decision_id, fresh_body).expect("刷新后重提应受理");
+        assert_eq!(status, 200, "刷新后的修订应被受理：{accepted}");
+        assert_eq!(accepted["replayed"], false, "被拒那次没占用幂等键");
+
+        // 只留一条决定：观察与回执各只 +1，待决唯一、时间线只有一条首行结论。
+        assert_eq!(
+            count_rows(&port, "delivery_observations"),
+            observations_before + 1,
+            "同一决定只留一条观察"
+        );
+        assert_eq!(
+            count_rows(&port, "delivery_command_receipts"),
+            receipts_before + 1,
+            "同一决定只留一条回执"
+        );
+        let final_list = get_list(&server, "/api/v1/workbench/decisions");
+        assert_eq!(final_list["total"], 1, "接力后仍只有一条待决");
+    }
+
+    /// 2.3① 双端并发办理（真线程压力）：两个客户端同时提交同一待决的**同一决定**，
+    /// 宿主只写一条观察、一条幂等回执，两端都拿到 200 但只有一端是首次写入。
+    ///
+    /// 单宿主写者（ADR-0011 + host_lease）下不存在「两个宿主进程写同一库」；
+    /// 「两端」是两个客户端经同一宿主的写端口并发到达。这里用两个 OS 线程 +
+    /// Barrier 让它们真的同时进入 handler：若幂等去重或 Mutex 串行有缺陷，
+    /// 会暴露成两条观察 / 两个 replayed=false。
+    ///
+    /// 注意边界：两端拿的是**同一把幂等键**（同一决定，例如回包丢失后重试与另一端同时到达）。
+    /// 不同幂等键的并发答复当前会各写一条——因为 `observe` 不推进修订、真正的
+    /// 「决定受理」动作没有接进工作台写端点，这是规格「另一端被要求重新选择」
+    /// 尚未闭环的根因，不是本压力用例能替代的读数。
+    #[test]
+    fn v16_t1_two_clients_concurrently_submit_one_decision_keep_one() {
+        let (server, port) = writable_list_mount("user-dev");
+        let opened = get_list(&server, "/api/v1/workbench/decisions");
+        assert_eq!(opened["total"], 1, "夹具应有且只有一条待决：{opened}");
+        let decision_id = opened["items"][0]["id"]
+            .as_str()
+            .expect("应有待决")
+            .to_string();
+        let revision = opened["items"][0]["expected_revision"]
+            .as_str()
+            .expect("待决应带 expected_revision")
+            .to_string();
+        assert_eq!(revision, "1", "夹具变了：这条待决的起始修订是 1");
+
+        let observations_before = count_rows(&port, "delivery_observations");
+        let receipts_before = count_rows(&port, "delivery_command_receipts");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let responses: Vec<(u16, serde_json::Value)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    let server = &server;
+                    let decision_id = &decision_id;
+                    // 两端拿同一把幂等键 = 同一决定；载荷相同（revision + note + digest 都来自同一模板）。
+                    let body = observe_decision_body(&revision, "k-concurrent-one-decision");
+                    scope.spawn(move || {
+                        barrier.wait();
+                        post_decision(server, decision_id, body).expect("并发提交不应报错")
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("提交线程不应 panic"))
+                .collect()
+        });
+
+        let mut first = 0;
+        let mut replayed = 0;
+        for (status, body) in &responses {
+            assert_eq!(*status, 200, "并发提交都应受理：{body}");
+            assert_eq!(body["decision_id"], decision_id, "回执绑回同一条待决");
+            assert_eq!(body["action"], "observe");
+            if body["replayed"] == true {
+                replayed += 1;
+            } else {
+                first += 1;
+            }
+        }
+        assert_eq!(first, 1, "只有一个线程首次写入：{responses:?}");
+        assert_eq!(replayed, 1, "另一个线程应重放：{responses:?}");
+
+        assert_eq!(
+            count_rows(&port, "delivery_observations"),
+            observations_before + 1,
+            "同一决定并发提交只留一条观察"
+        );
+        assert_eq!(
+            count_rows(&port, "delivery_command_receipts"),
+            receipts_before + 1,
+            "幂等回执也只记一条"
+        );
+
+        // 同一决定在时间线上只保留一条：待决仍是原来那条，没有被并发拆成两条。
+        let after = get_list(&server, "/api/v1/workbench/decisions");
+        assert_eq!(after["total"], 1, "并发提交不得新增待决：{after}");
+        assert_eq!(after["items"][0]["id"], decision_id);
     }
 
     /// 4.3：撤权后提交被拒，零写入。
@@ -10271,6 +10490,204 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// 2.3 ④ 真 SQL → HTTP：库里一条 withdraw 更正，经读端口进待决列表，
+    /// 让被撤回答复的时间线真的显示终止；不是只在纯逻辑夹具里成立。
+    /// 2.3④：人工拒绝走真 correct 端点写入，终止事实进决策列表的时间线。
+    /// 前置 SQL 只造「有一份失联答复」这个状态；拒绝本身由被测端点写，不在库里手抠。
+    #[test]
+    fn v16_t1_human_rejection_via_correct_endpoint_reaches_decision_timeline() {
+        let (server, port) = writable_list_mount("user-dev");
+        port.with_store_mut(|store| {
+            store.execute_batch_for_test(
+                "INSERT INTO delivery_drafts (
+                     draft_id, company_id, tracking_id, target_id, purpose, status, revision,
+                     evidence_revision, recipients_json, references_json, gaps_json,
+                     text, summary, authored_by, created_at_ms, updated_at_ms)
+                 VALUES ('draft-rej', 'company-1', 'trk-a', 't-a', '交付答复', 'draft', 1,
+                         'rev-a', '[]', '[]', '[]', '原答复', '原答复', 'user-dev', 1000, 1000);
+                 INSERT INTO delivery_send_intents (
+                     send_intent_id, company_id, tracking_id, draft_id, target_channel,
+                     text_revision, evidence_revision, status, reconcile_note,
+                     accepted_by, created_at_ms, updated_at_ms)
+                 VALUES ('si-rej', 'company-1', 'trk-a', 'draft-rej', 'local-file',
+                         1, 'rev-a', 'reconciling', '渠道已停止', 'user-dev', 1000, 1000);
+                 INSERT INTO delivery_send_intent_bindings (
+                     send_intent_id, company_id, tracking_id, target_id, project_id, bound_at_ms)
+                 VALUES ('si-rej', 'company-1', 'trk-a', 't-a', 'project-1', 1000);",
+            )
+        })
+        .expect("失联答复夹具应写入");
+
+        // 拒绝前：这份答复的待决在列表里，时间线不终止。
+        let before = get_list(&server, "/api/v1/workbench/decisions");
+        let item_before = before["items"]
+            .as_array()
+            .expect("items 是数组")
+            .iter()
+            .find(|entry| entry["id"] == "send-unknown:si-rej")
+            .cloned()
+            .expect("失联答复应生成待决");
+        assert_ne!(
+            item_before["timeline_headline"],
+            "已终止：旧答复停止投递，后续进度待核对"
+        );
+
+        // 真 HTTP 写端点：operation=reject，reason 是终止原因。
+        let body = serde_json::json!({
+            "previous_send_intent_id": "si-rej",
+            "operation": "reject",
+            "reason": "客户明确拒绝当前答复",
+            "affected": [{"customer_id": "customer-a", "environment": "prod"}],
+            "idempotency_key": "k-reject-a"
+        });
+        let (status, result) = correct_json(&server, "trk-a", body).expect("拒绝更正应可追加");
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["operation"], "reject");
+        assert_eq!(result["recorded"], true);
+        assert_eq!(result["replayed"], false);
+        assert_eq!(result["previous_send_intent_id"], "si-rej");
+
+        // 落库在独立追加表，不在 024 的 delivery_corrections 里。
+        let count_rejections = |table: &str| -> i64 {
+            port.with_store_mut(|store| {
+                store
+                    .read_connection()
+                    .query_row(
+                        &format!(
+                            "SELECT COUNT(*) FROM {table}
+                             WHERE previous_send_intent_id = 'si-rej'"
+                        ),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(crate::store::StoreError::Sql)
+            })
+            .expect("计数应可读")
+        };
+        assert_eq!(count_rejections("delivery_rejections"), 1);
+        assert_eq!(count_rejections("delivery_corrections"), 0);
+
+        // 真 HTTP 读：同一份待决的时间线后三格终止，写明人工拒绝与终止原因。
+        let after = get_list(&server, "/api/v1/workbench/decisions");
+        let item = after["items"]
+            .as_array()
+            .expect("items 是数组")
+            .iter()
+            .find(|entry| entry["id"] == "send-unknown:si-rej")
+            .unwrap_or_else(|| panic!("被拒答复的待决应仍在列表：{after}"));
+        assert_eq!(
+            item["timeline_headline"],
+            "已终止：旧答复停止投递，后续进度待核对"
+        );
+        let nodes = item["timeline"].as_array().expect("timeline 是数组");
+        assert_eq!(nodes.len(), 5);
+        for node in &nodes[2..] {
+            assert_eq!(node["state"], "terminated");
+            let detail = node["detail"].as_str().unwrap_or_default();
+            assert!(
+                detail.contains("人工拒绝"),
+                "终止原因须写明人工拒绝：{detail}"
+            );
+            assert!(
+                detail.contains("客户明确拒绝当前答复"),
+                "终止原因须逐字保留：{detail}"
+            );
+        }
+
+        // 读端口把两张表 UNION 成统一更正流，operation 原样保留。
+        let rows = port.list_corrections("company-1").expect("更正应可读");
+        let reject = rows
+            .iter()
+            .find(|row| row.previous_send_intent_id == "si-rej")
+            .expect("人工拒绝应出现在统一更正流里");
+        assert_eq!(reject.operation, "reject");
+        assert_eq!(reject.reason, "客户明确拒绝当前答复");
+
+        // 同一把键重放：不写第二条，仍回报 reject。
+        let (status2, replay) = correct_json(
+            &server,
+            "trk-a",
+            serde_json::json!({
+                "previous_send_intent_id": "si-rej",
+                "operation": "reject",
+                "reason": "客户明确拒绝当前答复",
+                "affected": [{"customer_id": "customer-a", "environment": "prod"}],
+                "idempotency_key": "k-reject-a"
+            }),
+        )
+        .expect("重放应仍受理");
+        assert_eq!(status2, 200, "{replay}");
+        assert_eq!(replay["operation"], "reject");
+        assert_eq!(replay["recorded"], false);
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(
+            count_rejections("delivery_rejections"),
+            1,
+            "同键重放不得写第二条拒绝"
+        );
+    }
+
+    #[test]
+    fn v16_t1_withdrawal_reaches_the_decision_list_from_sql() {
+        let store = store_with_two_projects();
+        store
+            .execute_batch_for_test(
+                "INSERT INTO delivery_drafts (
+                     draft_id, company_id, tracking_id, target_id, purpose, status, revision,
+                     evidence_revision, recipients_json, references_json, gaps_json,
+                     text, summary, authored_by, created_at_ms, updated_at_ms)
+                 VALUES ('draft-wb', 'company-1', 'trk-a', 't-a', '交付答复', 'draft', 1,
+                         'rev-a', '[]', '[]', '[]', '原答复', '原答复', 'user-dev', 1000, 1000);
+                 INSERT INTO delivery_send_intents (
+                     send_intent_id, company_id, tracking_id, draft_id, target_channel,
+                     text_revision, evidence_revision, status, reconcile_note,
+                     accepted_by, created_at_ms, updated_at_ms)
+                 VALUES ('si-wb', 'company-1', 'trk-a', 'draft-wb', 'local-file',
+                         1, 'rev-a', 'reconciling', '渠道已停止', 'user-dev', 1000, 1000);
+                 INSERT INTO delivery_send_intent_bindings (
+                     send_intent_id, company_id, tracking_id, target_id, project_id, bound_at_ms)
+                 VALUES ('si-wb', 'company-1', 'trk-a', 't-a', 'project-1', 1000);
+                 INSERT INTO delivery_corrections (
+                     correction_id, company_id, tracking_id, previous_send_intent_id,
+                     operation, reason, affected_json, coverage, created_by,
+                     correlation_id, decided_at, created_at_ms)
+                 VALUES ('cor-wb', 'company-1', 'trk-a', 'si-wb', 'withdraw',
+                         '客户改期', '[\"t-a\"]', 'partial', 'user-dev',
+                         'req-wb', '2026-12-05T10:00:00Z', 2000);",
+            )
+            .expect("更正夹具应写入");
+
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store));
+        let server = bind_host("wb-term").with_delivery(port.clone(), actor("user-dev"));
+        let list = get_list(&server, "/api/v1/workbench/decisions");
+        let items = list["items"].as_array().expect("items 是数组");
+        let item = items
+            .iter()
+            .find(|entry| entry["id"] == "send-unknown:si-wb")
+            .unwrap_or_else(|| panic!("被撤回答复的待决应出现在列表里：{list}"));
+        assert_eq!(
+            item["timeline_headline"],
+            "已终止：旧答复停止投递，后续进度待核对"
+        );
+        let nodes = item["timeline"].as_array().expect("timeline 是数组");
+        assert_eq!(nodes.len(), 5);
+        for node in &nodes[2..] {
+            assert_eq!(node["state"], "terminated");
+            assert!(
+                node["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("客户改期")
+            );
+        }
+
+        // 读端口的更正方法本身有读数：不是靠投影凭空造一条终止。
+        let rows = port.list_corrections("company-1").expect("更正应可读");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].previous_send_intent_id, "si-wb");
+        assert_eq!(rows[0].operation, "withdraw");
     }
 }
 

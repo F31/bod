@@ -25,6 +25,9 @@ import type { ActionOption } from "./screen32.js";
 export interface CardLine {
   readonly text: string;
   readonly unknown: boolean;
+  /** 时间线节点专用：稳定标识与状态，供 DOM 断言按格读取。 */
+  readonly nodeId?: string;
+  readonly nodeState?: string;
 }
 
 export type CardSectionKey =
@@ -33,7 +36,8 @@ export type CardSectionKey =
   | "validity"
   | "options"
   | "authority"
-  | "meanwhile";
+  | "meanwhile"
+  | "timeline";
 
 export interface CardSection {
   readonly key: CardSectionKey;
@@ -62,6 +66,8 @@ export interface DecisionCardView {
   readonly canAct: boolean;
   /** 只读用户看到的等待原因；能动手时为 `null`。 */
   readonly readOnlyNote: string | null;
+  /** 五节点的一句话结论，宿主算好；只读端的「已答复，接续待确认」落在这里。 */
+  readonly timelineHeadline: string;
   readonly sections: readonly CardSection[];
 }
 
@@ -306,6 +312,51 @@ function authoritySection(item: DecisionItem): CardSection {
   return { key: "authority", title: "授权来源", lines };
 }
 
+const TIMELINE_STATE_LABELS: Record<string, string> = {
+  confirmed: "已确认",
+  pending: "待确认",
+  terminated: "已终止",
+};
+
+/**
+ * 五节点时间线：只画宿主给的节点，不按 `kind` 推哪一格已经完成。
+ *
+ * `pending` / `terminated` 都标 `unknown = true`——它们说的是「不知道」和「不再往下走」，
+ * 不是「成功」。时间与来源缺失时明写未知，不填当前时间冒充证据时间。
+ */
+function timelineSection(item: DecisionItem): CardSection {
+  const nodes = item.timeline ?? [];
+  if (nodes.length === 0) {
+    return {
+      key: "timeline",
+      title: "进度时间线",
+      lines: [
+        {
+          text: "时间线未知（宿主未给出节点；不按待决类型推测进度）",
+          unknown: true,
+        },
+      ],
+    };
+  }
+  return {
+    key: "timeline",
+    title: "进度时间线",
+    lines: nodes.map((node) => {
+      const state = String(node.state ?? "");
+      const label = TIMELINE_STATE_LABELS[state] ?? "状态未知";
+      const time = node.at?.trim() || "未知";
+      const source = node.source?.trim() || "未知";
+      const scope = node.scope?.trim() || "证明范围未知";
+      return {
+        text: `${node.title} · ${label}｜时间：${time}｜来源：${source}｜范围：${scope}｜${node.detail}`,
+        unknown: state !== "confirmed",
+        nodeId: node.id,
+        nodeState: state,
+      };
+    }),
+  };
+}
+
 function meanwhileSection(othersNeedMe: number): CardSection {
   const count = Math.max(0, Math.trunc(othersNeedMe));
   return {
@@ -373,6 +424,8 @@ export function decisionCard(item: DecisionItem, context: CardContext): Decision
     readOnlyNote: canAct
       ? null
       : `这条不在这里受理：等 ${owner} 处理；当前授权内没有可提交的动作（界面不判定权限，以宿主列表为准）。`,
+    timelineHeadline:
+      item.timeline_headline?.trim() || "时间线未知（宿主未给出结论）",
     sections: [
       dispositionSection(item, disposition),
       evidenceSection(item),
@@ -380,6 +433,7 @@ export function decisionCard(item: DecisionItem, context: CardContext): Decision
       optionsSection(item),
       authoritySection(item),
       meanwhileSection(context.othersNeedMe),
+      timelineSection(item),
     ],
   };
 }

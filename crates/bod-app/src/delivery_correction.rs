@@ -20,6 +20,9 @@ pub const COMMAND_CREATE_CORRECTION: &str = "create-delivery-correction";
 pub enum CorrectionOperation {
     Withdraw,
     Supersede,
+    /// 人工拒绝：有权办理者明确拒绝这份答复，独立终止结局（规格 v1.6.1 §2）。
+    /// 落库走独立追加表 `delivery_rejections`，不改 024 的 CHECK。
+    Reject,
 }
 
 impl CorrectionOperation {
@@ -27,6 +30,7 @@ impl CorrectionOperation {
         match text {
             "withdraw" => Some(Self::Withdraw),
             "supersede" => Some(Self::Supersede),
+            "reject" => Some(Self::Reject),
             _ => None,
         }
     }
@@ -35,6 +39,7 @@ impl CorrectionOperation {
         match self {
             Self::Withdraw => "withdraw",
             Self::Supersede => "supersede",
+            Self::Reject => "reject",
         }
     }
 }
@@ -150,7 +155,11 @@ impl CreateCorrectionCommand {
             CorrectionOperation::Supersede if self.replacement_draft_id.trim().is_empty() => {
                 Err(CorrectionError::SupersedeNeedsReplacement)
             }
-            CorrectionOperation::Withdraw if !self.replacement_draft_id.is_empty() => {
+            // 拒绝与撤回一样是终局，不是替代：不许挂新草稿。同用一个错误码，
+            // 因为对调用方都是「这类操作不接受 replacement_draft_id」。
+            CorrectionOperation::Withdraw | CorrectionOperation::Reject
+                if !self.replacement_draft_id.is_empty() =>
+            {
                 Err(CorrectionError::WithdrawRejectsReplacement)
             }
             _ => Ok(()),

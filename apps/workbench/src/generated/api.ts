@@ -3,7 +3,7 @@
 // 漂移检查：`cargo xtask workbench-dto --check`（`xtask verify --stage P0` 的 [G-1c] 跑同一条）。
 // 字段名保持契约的 snake_case：前端不做驼峰转换，少一层映射就少一处漂移点。
 // 整数统一映射为 number：超过 2^53 的 uint64 会丢精度，不得在界面侧依赖精确相等。
-// 组件数：91。
+// 组件数：93。
 
 export type Applicability =
   | "current"
@@ -57,11 +57,13 @@ export interface CorrectionEntry {
 
 export type CorrectionOperation =
   | "withdraw"
-  | "supersede";
+  | "supersede"
+  | "reject";
 
 export type CorrectionOperationCode =
   | "withdraw"
-  | "supersede";
+  | "supersede"
+  | "reject";
 
 export type CorrectionStatus =
   | "open";
@@ -89,6 +91,8 @@ export interface DecisionItem {
   revision?: string | null;
   subject: string;
   summary: string;
+  timeline: Array<TimelineNode>;
+  timeline_headline: string;
   tracking_id?: string | null;
 }
 
@@ -717,6 +721,18 @@ export interface TargetVerification {
   conclusion: VerificationCode;
   evidence_revision?: string | null;
 }
+
+export interface TimelineNode {
+  at: string;
+  detail: string;
+  id: string;
+  scope: string;
+  source: string;
+  state: TimelineNodeState;
+  title: string;
+}
+
+export type TimelineNodeState = string;
 
 export type VerificationCode =
   | "passed"

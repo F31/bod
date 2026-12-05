@@ -325,10 +325,38 @@ fn sequence(app: &AppHandle<Wry>, deadline: Instant, steps: &mut Vec<Value>) -> 
         Ok(json!({
             "rows": snapshot["decisionRows"],
             "first_lines": snapshot["decisionFirstLines"],
+            "timeline_headlines": snapshot["decisionTimelineHeadlines"],
             "waiting": snapshot["decisionWaiting"],
             "inactive": snapshot["inactive"],
             "headings": snapshot["headings"],
         }))
+    });
+
+    // 2.3 ⑤：SSR 的逐格断言不算真窗口读数。在真 WebView2 里点开每条待决的
+    //「为什么需要我」，按 data-node-id / data-node-state 采五个节点——缺证据的
+    // 格子必须停在 pending，不许把宿主受理写成已送达或已核验。
+    run!("decisions_timeline_expanded", {
+        let detail = poll(
+            app,
+            r#"
+              const toggles = qa('[data-role="why-toggle"]');
+              for (const b of toggles) {
+                if (b.getAttribute('aria-expanded') !== 'true') b.click();
+              }
+              return {
+                toggles: toggles.length,
+                nodes: qa('[data-section="timeline"] li[data-node-id]').map((e) => ({
+                  id: e.getAttribute('data-node-id'),
+                  state: e.getAttribute('data-node-state'),
+                  unknown: e.getAttribute('data-unknown'),
+                  text: t(e),
+                })),
+              };
+            "#,
+            step_deadline(deadline, Duration::from_secs(30)),
+            |v| v["nodes"].as_array().is_some_and(|nodes| !nodes.is_empty()),
+        )?;
+        Ok(detail)
     });
 
     // ⑥ 交付物：列表要有刚导入的那一行，点开要有详情——这条才是 `load()` 与
@@ -570,6 +598,8 @@ const SNAPSHOT: &str = r#"
     decisionRows: qa('ul.decisions li').length,
     // 首行是「动词 · 对象」：真窗口里读一次，比只看 SSR 断言更接近用户看到的东西。
     decisionFirstLines: qa('[data-role="first-line"]').map(t),
+    // 五节点时间线的一句话结论也在收起态可见：真窗口里读一次，防止它只存在于 SSR 字符串里。
+    decisionTimelineHeadlines: qa('[data-role="timeline-headline"]').map(t),
     decisionWaiting: qa('ul.decisions.waiting li').length,
     deliverableRows: qa('ul.deliverables li').length,
     inactive: qa('.inactive-note').map(t),

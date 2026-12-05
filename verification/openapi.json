@@ -168,15 +168,17 @@
       "CorrectionOperation": {
         "enum": [
           "withdraw",
-          "supersede"
+          "supersede",
+          "reject"
         ],
         "type": "string"
       },
       "CorrectionOperationCode": {
-        "description": "更正操作。撤回与替代是两种不同的对象，不能合成一个「改一下」。",
+        "description": "更正操作。撤回、替代与人工拒绝是三种不同的终止结局，不能合成一个「改一下」。",
         "enum": [
           "withdraw",
-          "supersede"
+          "supersede",
+          "reject"
         ],
         "type": "string"
       },
@@ -288,6 +290,17 @@
             "description": "阻塞摘要。未知外发固定为「待对账」。",
             "type": "string"
           },
+          "timeline": {
+            "description": "五节点时间线：问题已登记 → 答复已裁定 → 已送达 → 执行已接续 → 结果已核验。\n每格只由对应证据推进；列表里缺证据的格显示待确认，不写成功。",
+            "items": {
+              "$ref": "#/components/schemas/TimelineNode"
+            },
+            "type": "array"
+          },
+          "timeline_headline": {
+            "description": "时间线的一句话结论。宿主算，界面不据 `kind` 反推。",
+            "type": "string"
+          },
           "tracking_id": {
             "type": [
               "string",
@@ -304,7 +317,9 @@
           "blocking_actor",
           "required_decision",
           "available_actions",
-          "expected_revision"
+          "expected_revision",
+          "timeline",
+          "timeline_headline"
         ],
         "type": "object"
       },
@@ -3056,6 +3071,64 @@
           "conclusion"
         ],
         "type": "object"
+      },
+      "TimelineNode": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "description": "业务时间；没有就留空并由 `detail` 说明「时间未知」，不填当前时间冒充。",
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "scope": {
+            "description": "这一格能证明什么、不能证明什么。",
+            "type": "string"
+          },
+          "source": {
+            "description": "来源**类别**，不是主体姓名、设备标识或地址。",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/TimelineNodeState"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "state",
+          "at",
+          "source",
+          "scope",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "TimelineNodeState": {
+        "oneOf": [
+          {
+            "const": "confirmed",
+            "description": "有对应证据，节点成立。",
+            "type": "string"
+          },
+          {
+            "const": "pending",
+            "description": "缺证据或只有上游证据：显示待确认，不显示成功。",
+            "type": "string"
+          },
+          {
+            "const": "terminated",
+            "description": "被拒绝、撤销或新修订取代：旧答复停止投递。",
+            "type": "string"
+          }
+        ]
       },
       "VerificationCode": {
         "enum": [

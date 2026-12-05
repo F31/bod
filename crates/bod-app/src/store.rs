@@ -185,6 +185,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/059_material_disposal.sql"),
     include_str!("../migrations/060_material_disposal_receipt.sql"),
     include_str!("../migrations/061_delivery_signoffs.sql"),
+    include_str!("../migrations/062_delivery_rejections.sql"),
 ];
 
 /// 与 `MIGRATIONS` 一一对应的文件名，供迁移登记与 checksum 校验使用。
@@ -264,6 +265,7 @@ pub const MIGRATION_NAMES: &[&str] = &[
     "060_material_disposal_receipt.sql",
     // 061 是任务 1.8 ①：设备签署落库（绑定修订与摘要，追加式，不写 manifests）。
     "061_delivery_signoffs.sql",
+    "062_delivery_rejections.sql",
 ];
 
 /// 已编译进二进制的迁移脚本（文件名 → SQL 正文）。

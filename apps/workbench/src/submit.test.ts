@@ -1,5 +1,12 @@
+/**
+ * 409 冲突体与宿主 `v16_t1_mobile_reply_survives_desktop_revision_change`
+ * 共用 `testdata/decision-conflict.json`：宿主用例断言真 409 体逐字段等于夹具，
+ * 本文件再把同一份夹具喂给 `readRevisionConflict` / `describeRevisionConflict`。
+ * 这样「另一端看到两版修订并被要求重新选择」是端到端一条读数，不是两边各写一个假响应。
+ */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { ApiError } from "./api.js";
 import type { DecisionItem } from "./generated/api.js";
@@ -31,6 +38,8 @@ function item(overrides: Partial<DecisionItem> = {}): DecisionItem {
     customer_id: "customer-a",
     environment: "prod",
     tracking_id: "trk-a",
+    timeline: [],
+    timeline_headline: "待裁定，接续未开始",
     ...overrides,
   };
 }
@@ -184,4 +193,55 @@ test("回包丢失时同键重发是查询，改内容才需要先放弃原提�
   assert.equal(describeLostReply("clean"), "");
   // 放弃那句话必须点明「不撤销宿主那边可能已受理的那一次」。
   assert.match(ABANDON_NOTE, /不撤销/);
+});
+
+test("跨端夹具：宿主真 409 体让另一端看到两版修订、被要求重新选择", () => {
+  // 与宿主共用一份夹具，不在这里手写假 409。
+  const body = JSON.parse(
+    readFileSync(new URL("../testdata/decision-conflict.json", import.meta.url), "utf8"),
+  ) as Record<string, unknown>;
+  assert.equal(body["error"], "DECISION_REVISION_CONFLICT");
+  const error = new ApiError(
+    409,
+    String(body["error"]),
+    undefined,
+    body,
+  );
+  // 分类与解析走的是生产路径，不是测试专用分支。
+  assert.equal(classifySubmitFailure(error), "conflict");
+  const conflict = readRevisionConflict(error);
+  assert.ok(conflict, "宿主真 409 体必须解析得出两版修订");
+  assert.equal(conflict.decision_id, body["decision_id"]);
+  assert.equal(conflict.expected_revision, body["expected_revision"]);
+  assert.equal(conflict.current_revision, body["current_revision"]);
+  // 钉住具体读数：宿主用例同样断言 seen=1 / current=2。任一端脱钩都会红。
+  assert.equal(conflict.expected_revision, "1");
+  assert.equal(conflict.current_revision, "2");
+  assert.notEqual(
+    conflict.expected_revision,
+    conflict.current_revision,
+    "夹具若有两版相同修订，这条判据就没有读数",
+  );
+
+  const notice = describeRevisionConflict(conflict, true);
+  assert.match(notice, new RegExp(`修订 ${conflict.expected_revision}`));
+  assert.match(notice, new RegExp(`现在是 ${conflict.current_revision}`));
+  assert.ok(notice.includes(NO_SELF_RESUBMIT), notice);
+  // 未发文字必须保留：冲突分支只清键与回执，不动 form。这里用生产函数钉住
+  // 「键被清空后，原草稿的签名不再等于任何悬着的提交」——重提要由人按一次。
+  const original = form({ note: "手机端打了但没发出去的文字" });
+  const signature = attemptSignature(item(), original, "k-phone-1");
+  assert.equal(
+    planPendingAttempt({ key: "k-phone-1", signature }, signature),
+    "retry-same",
+    "同一份未发文字与键要能钉住那一次提交",
+  );
+  assert.equal(
+    planPendingAttempt(
+      { key: "k-phone-1", signature },
+      attemptSignature(item(), form({ note: "改过的文字" }), "k-phone-1"),
+    ),
+    "changed",
+    "改过未发文字就是另一次决定，不能拿旧签名冒充",
+  );
 });

@@ -16,6 +16,7 @@ use crate::authorization::{
     ContainerRead, Principal, ScopedRecord, StageFacts, read_container, target_visible,
 };
 use crate::coverage_receipt::CoverageVerdict;
+use crate::deliverable_detail::CorrectionRecord;
 use crate::delivery_delegation::DisplayFreshness;
 use crate::delivery_send::SendIntentSnapshot;
 use crate::delivery_tracking::{TargetCoverageView, TrackingRow, TrackingView};
@@ -94,6 +95,11 @@ pub struct DecisionItem {
     pub environment: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    /// 五节点时间线：问题已登记 → 答复已裁定 → 已送达 → 执行已接续 → 结果已核验。
+    /// 每格只由对应证据推进；列表里缺证据的格显示待确认，不写成功。
+    pub timeline: Vec<crate::decision_timeline::TimelineNode>,
+    /// 时间线的一句话结论。宿主算，界面不据 `kind` 反推。
+    pub timeline_headline: String,
     /// 宿主对这条待决的处置类别。缺省即「宿主没给」，界面显示未知，不据类别反推。
     ///
     /// 它是**处置**，不是类型：同一种 `kind` 在不同事实下处置不同（发送被拦可以靠补证、
@@ -236,6 +242,10 @@ pub struct DecisionSources<'a> {
     pub intents: &'a [SendIntentSnapshot],
     pub cases: &'a [ReconciliationCase],
     pub questions: &'a [QuestionFact],
+    /// 答复更正（withdraw / supersede）。只用于给 send 类待决的时间线记终止结局：
+    /// `previous_send_intent_id` 精确指向被撤回/被取代的那份答复。coverage 缺口不接终止——
+    /// 更正改的是答复，不是缺口，缺口仍需人补证。
+    pub corrections: &'a [CorrectionRecord],
 }
 
 impl DecisionSources<'static> {
@@ -245,6 +255,7 @@ impl DecisionSources<'static> {
             intents: &[],
             cases: &[],
             questions: &[],
+            corrections: &[],
         }
     }
 }
@@ -329,7 +340,160 @@ pub fn project_decisions(
     }
     let mut items: Vec<DecisionItem> = by_id.into_values().collect();
     items.truncate(LIST_BOUND);
+    for item in &mut items {
+        attach_timeline(item, &sources);
+    }
     DecisionList::from_items(items)
+}
+
+/// 把五节点时间线装到一条待决上。
+///
+/// 四类证据分别取自不同事实，不能互相顶替：
+/// - 答复已裁定：宿主受理的人工补证观察（`source = manual`）；
+/// - 已送达：出站状态为 `confirmed` 的对端回执（`prepared` / `dispatched` / `unknown` 都不算）；
+/// - 执行已接续：连接器观察（`source = connector`）；
+/// - 结果已核验：目标已有 `covered` 结论且带观察时间。
+///
+/// 受限证据只确认「有一条证据」，类别与时间按权限裁掉——把 `restricted` 写成
+/// `manual` 或照抄时间，就会在待决列表里泄露来源信息（2.2 的四处不泄露口径）。
+fn attach_timeline(item: &mut DecisionItem, sources: &DecisionSources<'_>) {
+    use crate::decision_timeline::{TimelineEvidence, TimelineInput, build, headline};
+
+    let mut input = TimelineInput {
+        decision_id: item.id.clone(),
+        ..TimelineInput::default()
+    };
+    if let Some(question) = sources
+        .questions
+        .iter()
+        .find(|question| item.id == format!("question:{}", question.question_id))
+    {
+        input.registered_at = question.since.clone();
+    }
+
+    let view = item.tracking_id.as_deref().and_then(|tracking_id| {
+        sources
+            .views
+            .iter()
+            .find(|view| view.tracking.tracking_id == tracking_id)
+    });
+    if let Some(view) = view {
+        if let Some(stamp) = view.evidence.iter().find(|stamp| stamp.source == "manual") {
+            let restricted = stamp.restricted;
+            input.resolution = Some(TimelineEvidence {
+                at: if restricted {
+                    String::new()
+                } else {
+                    stamp.observed_at.clone()
+                },
+                source: if restricted {
+                    "受限来源（类别按权限裁剪）".to_string()
+                } else {
+                    "宿主受理的人工补证".to_string()
+                },
+                scope: if restricted {
+                    "只证明有一条经宿主受理的证据；来源类别与时间按当前权限裁剪".to_string()
+                } else {
+                    "只证明宿主受理了这次补证，不证明对端已收到或已执行".to_string()
+                },
+                reference: stamp.revision.clone(),
+            });
+        }
+        if let Some(stamp) = view
+            .evidence
+            .iter()
+            .find(|stamp| stamp.source == "connector")
+        {
+            let restricted = stamp.restricted;
+            input.execution = Some(TimelineEvidence {
+                at: if restricted {
+                    String::new()
+                } else {
+                    stamp.observed_at.clone()
+                },
+                source: if restricted {
+                    "受限来源（类别按权限裁剪）".to_string()
+                } else {
+                    "连接器接续观察".to_string()
+                },
+                scope: "只证明观察到后续动作，不证明结果已核验".to_string(),
+                reference: stamp.revision.clone(),
+            });
+        }
+        if let Some(target) = view
+            .targets
+            .iter()
+            .find(|target| matches!(target.verdict, CoverageVerdict::Covered { .. }))
+        {
+            input.verification = Some(TimelineEvidence {
+                at: target.observed_at.clone().unwrap_or_default(),
+                source: "目标覆盖结论".to_string(),
+                scope: "只证明这条目标有核验结论，不代替客户验收".to_string(),
+                reference: target.target.target_id.clone(),
+            });
+        }
+        // 送达回执必须按「这份答复自己的意图 ID」精确匹配，不能按跟踪项模糊取第一份：
+        // 同一跟踪项下可有多份答复（撤回后重发等），一份的 confirmed 回执不能点亮另一份
+        // 待决的「已送达」。与下方终止结局的 send_intent_id 精确匹配口径一致。
+        if let Some(intent_id) = item
+            .id
+            .strip_prefix("send-blocked:")
+            .or_else(|| item.id.strip_prefix("send-unknown:"))
+            && let Some(intent) = sources
+                .intents
+                .iter()
+                .find(|intent| intent.send_intent_id == intent_id)
+            && intent.outbox_status.as_deref() == Some("confirmed")
+        {
+            input.delivery = Some(TimelineEvidence {
+                source: "对端送达回执".to_string(),
+                scope: "只证明对端回执确认送达，不证明内容已被执行".to_string(),
+                reference: intent.send_intent_id.clone(),
+                ..TimelineEvidence::default()
+            });
+        }
+    }
+
+    // 终止结局只接 send 类待决：更正改的是「那份答复」，不是 coverage 缺口本身。
+    // 按 previous_send_intent_id 精确匹配，不按跟踪项或客户模糊匹配——同一跟踪项下发过
+    // 多份答复时，撤回一份不该把另一份待决的时间线也截断。
+    if let Some(intent_id) = item
+        .id
+        .strip_prefix("send-blocked:")
+        .or_else(|| item.id.strip_prefix("send-unknown:"))
+        && let Some(correction) = sources
+            .corrections
+            .iter()
+            .filter(|correction| correction.previous_send_intent_id == intent_id)
+            .filter(|correction| {
+                correction.operation == "withdraw"
+                    || correction.operation == "supersede"
+                    || correction.operation == "reject"
+            })
+            .max_by_key(|correction| (correction.decided_at.clone(), correction.created_at_ms))
+    {
+        let reason = match correction.operation.as_str() {
+            "withdraw" => format!("答复已撤回：{}", correction.reason),
+            "reject" => format!("答复已被人工拒绝：{}", correction.reason),
+            // supersede 必须带 replacement_draft_id（create 时校验过）；没有就把
+            // 「被新修订取代」写清楚，不编一个不存在的草稿标识。
+            _ if correction.replacement_draft_id.trim().is_empty() => {
+                format!("答复被新修订取代：{}", correction.reason)
+            }
+            _ => format!(
+                "答复被新修订取代（{}）：{}",
+                correction.replacement_draft_id, correction.reason
+            ),
+        };
+        input.terminal = Some(crate::decision_timeline::TimelineTerminal {
+            reason,
+            at: correction.decided_at.clone(),
+        });
+    }
+
+    let nodes = build(&input);
+    item.timeline_headline = headline(&nodes);
+    item.timeline = nodes;
 }
 
 /// 提交时用来比对的当前修订。观察不推进跟踪项版本，所以成功补证后同一把
@@ -444,6 +608,8 @@ fn coverage_decision(
         customer_id: Some(target.target.customer_id.clone()),
         environment: Some(target.target.environment.clone()),
         revision: target.evidence_revision.clone(),
+        timeline: Vec::new(),
+        timeline_headline: String::new(),
         // 覆盖缺口要人补一条观察才算数：宿主不会替人「看见」客户环境。
         disposition: Some(DecisionDisposition::Manual),
     }
@@ -473,6 +639,8 @@ fn send_decision(
             customer_id: None,
             environment: None,
             revision: nonempty(&intent.evidence_revision),
+            timeline: Vec::new(),
+            timeline_headline: String::new(),
             // 被拦的发送要人按阻断原因补证或重装草稿：这一条等的就是人的动作。
             disposition: Some(DecisionDisposition::Manual),
         });
@@ -497,6 +665,8 @@ fn send_decision(
         customer_id: None,
         environment: None,
         revision: nonempty(&intent.evidence_revision),
+        timeline: Vec::new(),
+        timeline_headline: String::new(),
         // 发出去就失联：结果是「待核对」，不是「等人批」。界面据此隐藏直接重发。
         disposition: Some(DecisionDisposition::Reconcile),
     })
@@ -518,6 +688,8 @@ fn case_decision(case: &ReconciliationCase, action_open: impl Fn(&str) -> bool) 
         customer_id: None,
         environment: None,
         revision: None,
+        timeline: Vec::new(),
+        timeline_headline: String::new(),
         // 对账案件的下一步是「查证」，不是「再发一次」。
         disposition: Some(DecisionDisposition::Reconcile),
     }
@@ -559,6 +731,8 @@ fn question_decision(
         customer_id: None,
         environment: None,
         revision: None,
+        timeline: Vec::new(),
+        timeline_headline: String::new(),
         // 澄清问题只能由人答复：没有任何自动通道能替答「这个发布窗口是哪天」。
         disposition: Some(DecisionDisposition::Manual),
     }
@@ -763,6 +937,7 @@ mod tests {
                 intents: &[],
                 cases: &[],
                 questions: &[],
+                corrections: &[],
             },
             None,
             all_open,
@@ -775,6 +950,7 @@ mod tests {
                 intents: &[],
                 cases: &[],
                 questions: &[],
+                corrections: &[],
             },
             None,
             all_open,
@@ -806,6 +982,7 @@ mod tests {
                 intents: &[],
                 cases: &[],
                 questions: &[],
+                corrections: &[],
             },
             None,
             all_open,
@@ -824,6 +1001,7 @@ mod tests {
                 intents: &[],
                 cases: &[],
                 questions: &[],
+                corrections: &[],
             },
             None,
             all_open,
@@ -849,6 +1027,7 @@ mod tests {
                 intents: &[],
                 cases: &[],
                 questions: &[],
+                corrections: &[],
             },
             None,
             all_open,
@@ -884,6 +1063,7 @@ mod tests {
                 intents: &[intent],
                 cases: &[],
                 questions: &[],
+                corrections: &[],
             },
             None,
             |code| code == "observe" || code == "confirm_stop",
@@ -984,6 +1164,7 @@ mod tests {
                 intents: &[blocked, unknown],
                 cases: &[case],
                 questions: &[question],
+                corrections: &[],
             },
             None,
             all_open,
@@ -1043,6 +1224,7 @@ mod tests {
                 intents: &[],
                 cases: &[],
                 questions: &[],
+                corrections: &[],
             },
             None,
             |_| false,
@@ -1052,6 +1234,147 @@ mod tests {
             list.items[0].available_actions.is_empty(),
             "observe 未 served 时不得列出：{:?}",
             list.items[0].available_actions
+        );
+    }
+
+    /// 五节点必须跟着事实走：宿主受理的补证只能推进「答复已裁定」，
+    /// 没有对端回执时「已送达」和后面两格仍停在待确认。
+    #[test]
+    fn v16_t1_timeline_does_not_claim_delivery_from_a_host_receipt() {
+        use crate::decision_timeline::TimelineNodeState;
+        use crate::delivery_api::EvidenceStamp;
+
+        let facts = facts_member_of("project-1");
+        let mut view = view_with_pending("trk-a", "project-1", "customer-a");
+        view.evidence.push(EvidenceStamp {
+            revision: "rev-1".to_string(),
+            source: "manual".to_string(),
+            observed_at: "2026-12-05T09:00:00Z".to_string(),
+            restricted: false,
+        });
+        let list = project_decisions(
+            &facts,
+            &member(),
+            DecisionSources {
+                views: std::slice::from_ref(&view),
+                intents: &[],
+                cases: &[],
+                questions: &[],
+                corrections: &[],
+            },
+            None,
+            all_open,
+        );
+        let item = &list.items[0];
+        assert_eq!(item.timeline.len(), 5);
+        assert_eq!(
+            item.timeline
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect::<Vec<_>>(),
+            crate::decision_timeline::NODE_IDS
+        );
+        assert_eq!(item.timeline[1].state, TimelineNodeState::Confirmed);
+        assert_eq!(item.timeline[2].state, TimelineNodeState::Pending);
+        assert_eq!(item.timeline[3].state, TimelineNodeState::Pending);
+        assert_eq!(item.timeline[4].state, TimelineNodeState::Pending);
+        assert_eq!(item.timeline_headline, "已答复，接续待确认");
+
+        // 反证：连接器观察不是「人答复了」，不能顶替裁定证据。
+        view.evidence[0].source = "connector".to_string();
+        let without_manual = project_decisions(
+            &facts,
+            &member(),
+            DecisionSources {
+                views: std::slice::from_ref(&view),
+                intents: &[],
+                cases: &[],
+                questions: &[],
+                corrections: &[],
+            },
+            None,
+            all_open,
+        );
+        assert_eq!(
+            without_manual.items[0].timeline[1].state,
+            TimelineNodeState::Pending
+        );
+        assert_eq!(
+            without_manual.items[0].timeline_headline,
+            "待裁定，接续未开始"
+        );
+    }
+
+    /// 手机与桌面同时办理同一待决：同一标识只留一条，时间线也不会长出第二份。
+    #[test]
+    fn v16_t1_parallel_decisions_keep_exactly_one_timeline() {
+        let facts = facts_member_of("project-1");
+        let first = view_with_pending("trk-a", "project-1", "customer-a");
+        let mut second = first.clone();
+        second.targets[0].reason = Some("另一端看见的摘要".to_string());
+        let list = project_decisions(
+            &facts,
+            &member(),
+            DecisionSources {
+                views: &[first, second],
+                intents: &[],
+                cases: &[],
+                questions: &[],
+                corrections: &[],
+            },
+            None,
+            all_open,
+        );
+        assert_eq!(list.total, 1, "同一待决只保留一条有效决定");
+        let nodes: Vec<&str> = list.items[0]
+            .timeline
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect();
+        assert_eq!(nodes.len(), 5);
+        assert_eq!(
+            nodes
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            5
+        );
+        assert_eq!(list.items[0].timeline_headline, "待裁定，接续未开始");
+    }
+
+    /// 受限证据不因进入时间线而被重新披露类别或时间。
+    #[test]
+    fn v16_t1_restricted_evidence_stays_redacted_in_timeline() {
+        use crate::delivery_api::EvidenceStamp;
+
+        let facts = facts_member_of("project-1");
+        let mut view = view_with_pending("trk-a", "project-1", "customer-a");
+        view.evidence.push(EvidenceStamp {
+            revision: "rev-1".to_string(),
+            source: "manual".to_string(),
+            observed_at: "2026-12-05T09:00:00Z".to_string(),
+            restricted: true,
+        });
+        let list = project_decisions(
+            &facts,
+            &member(),
+            DecisionSources {
+                views: std::slice::from_ref(&view),
+                intents: &[],
+                cases: &[],
+                questions: &[],
+                corrections: &[],
+            },
+            None,
+            all_open,
+        );
+        let resolved = &list.items[0].timeline[1];
+        assert!(resolved.at.is_empty(), "受限来源的时间不得进时间线");
+        assert!(
+            resolved.source.contains("受限"),
+            "受限来源的类别不得被写成 manual：{}",
+            resolved.source
         );
     }
 
@@ -1130,5 +1453,196 @@ mod tests {
         ] {
             assert!(!assignment_write_open(kind), "{kind:?} 本切片不得写入");
         }
+    }
+    /// 2.3 ④：答复被撤回/取代后，send 类待决的时间线必须记终止结局，
+    /// 后三格不再往前推进——规格 §35「停止旧答复投递」在产品装配路径上生效。
+    fn correction(
+        id: &str,
+        previous_intent: &str,
+        operation: &str,
+        reason: &str,
+        decided_at: &str,
+    ) -> crate::deliverable_detail::CorrectionRecord {
+        crate::deliverable_detail::CorrectionRecord {
+            correction_id: id.to_string(),
+            previous_send_intent_id: previous_intent.to_string(),
+            operation: operation.to_string(),
+            reason: reason.to_string(),
+            affected: vec!["t-customer-a".to_string()],
+            replacement_draft_id: String::new(),
+            created_by: "user-dev".to_string(),
+            decided_at: decided_at.to_string(),
+            created_at_ms: 1,
+        }
+    }
+
+    fn unknown_intent(id: &str) -> SendIntentSnapshot {
+        SendIntentSnapshot {
+            send_intent_id: id.to_string(),
+            tracking_id: "trk-a".to_string(),
+            project_id: "project-1".to_string(),
+            target_id: "t-customer-a".to_string(),
+            status: "reconciling".to_string(),
+            block_reason: String::new(),
+            reconcile_note: "渠道已停止".to_string(),
+            evidence_revision: "rev-a".to_string(),
+            accepted_by: "user-dev".to_string(),
+            outbox_status: Some("unknown".to_string()),
+        }
+    }
+
+    #[test]
+    fn v16_t1_delivery_receipt_does_not_leak_across_answers_on_one_tracking() {
+        use crate::decision_timeline::TimelineNodeState;
+
+        let facts = facts_member_of("project-1");
+        let view = view_with_pending("trk-a", "project-1", "customer-a");
+
+        // 同一跟踪项下两份答复：一份对端已确认送达，一份发出后失联待核对。
+        let mut confirmed = unknown_intent("si-confirmed");
+        confirmed.reconcile_note = String::new();
+        confirmed.outbox_status = Some("confirmed".to_string());
+        let blocking = unknown_intent("si-blocking");
+        // confirmed 排在前面：按 tracking_id 模糊匹配会先命中它。
+        let intents = [confirmed, blocking];
+
+        let list = project_decisions(
+            &facts,
+            &member(),
+            DecisionSources {
+                views: &[view],
+                intents: &intents,
+                cases: &[],
+                questions: &[],
+                corrections: &[],
+            },
+            None,
+            all_open,
+        );
+        let blocking = list
+            .items
+            .iter()
+            .find(|item| item.id == "send-unknown:si-blocking")
+            .expect("失联的答复应仍在待决列表");
+        // 失联答复的「已送达」格必须停在待确认——不能借用另一份答复的 confirmed 回执。
+        assert_eq!(
+            blocking.timeline[2].state,
+            TimelineNodeState::Pending,
+            "另一份答复的送达回执不得点亮本答复的已送达：{:?}",
+            blocking.timeline
+        );
+        assert!(
+            blocking.timeline[2].detail.contains("没有对端送达回执"),
+            "失联答复的已送达应如实写缺证据：{}",
+            blocking.timeline[2].detail
+        );
+    }
+
+    #[test]
+    fn v16_t1_withdrawn_answer_terminates_only_the_matching_send_timeline() {
+        use crate::decision_timeline::TimelineNodeState;
+
+        let facts = facts_member_of("project-1");
+        let view = view_with_pending("trk-a", "project-1", "customer-a");
+        let intents = [unknown_intent("si-withdrawn"), unknown_intent("si-other")];
+        // 只撤回 si-withdrawn。si-other 与 coverage 缺口都不该被终止。
+        let corrections = [correction(
+            "cor-1",
+            "si-withdrawn",
+            "withdraw",
+            "客户改期",
+            "2026-12-05T10:00:00Z",
+        )];
+        let list = project_decisions(
+            &facts,
+            &member(),
+            DecisionSources {
+                views: &[view],
+                intents: &intents,
+                cases: &[],
+                questions: &[],
+                corrections: &corrections,
+            },
+            None,
+            all_open,
+        );
+        let withdrawn = list
+            .items
+            .iter()
+            .find(|item| item.id == "send-unknown:si-withdrawn")
+            .expect("被撤回的答复仍在待决列表里（撤回不是删除待决）");
+        assert_eq!(
+            withdrawn.timeline_headline,
+            "已终止：旧答复停止投递，后续进度待核对"
+        );
+        for node in withdrawn.timeline.iter().skip(2) {
+            assert_eq!(node.state, TimelineNodeState::Terminated);
+            assert!(node.detail.contains("答复已撤回：客户改期"));
+            assert!(node.at.is_empty(), "终止不再带旧投递时间");
+        }
+        assert_eq!(withdrawn.timeline[0].state, TimelineNodeState::Confirmed);
+        assert_eq!(withdrawn.timeline[1].state, TimelineNodeState::Pending);
+
+        let other = list
+            .items
+            .iter()
+            .find(|item| item.id == "send-unknown:si-other")
+            .expect("另一份答复不能被连坐");
+        assert!(
+            other
+                .timeline
+                .iter()
+                .all(|node| node.state != TimelineNodeState::Terminated),
+            "撤回一份答复不得截断另一份的时间线"
+        );
+        let coverage = list
+            .items
+            .iter()
+            .find(|item| item.id.starts_with("coverage:"))
+            .expect("覆盖缺口仍在待决列表里");
+        assert!(
+            coverage
+                .timeline
+                .iter()
+                .all(|node| node.state != TimelineNodeState::Terminated),
+            "更正改的是答复，不是缺口：coverage 待决不接终止"
+        );
+    }
+
+    #[test]
+    fn v16_t1_superseded_answer_names_the_replacement_draft() {
+        use crate::decision_timeline::TimelineNodeState;
+
+        let facts = facts_member_of("project-1");
+        let view = view_with_pending("trk-a", "project-1", "customer-a");
+        let mut supersede = correction(
+            "cor-2",
+            "si-superseded",
+            "supersede",
+            "改用新版回复",
+            "2026-12-05T11:00:00Z",
+        );
+        supersede.replacement_draft_id = "draft-new".to_string();
+        let list = project_decisions(
+            &facts,
+            &member(),
+            DecisionSources {
+                views: &[view],
+                intents: &[unknown_intent("si-superseded")],
+                cases: &[],
+                questions: &[],
+                corrections: &[supersede],
+            },
+            None,
+            all_open,
+        );
+        let item = list
+            .items
+            .iter()
+            .find(|item| item.id == "send-unknown:si-superseded")
+            .expect("被取代的答复仍在待决列表里");
+        assert!(item.timeline[2].detail.contains("draft-new"));
+        assert!(item.timeline[2].detail.contains("答复被新修订取代"));
+        assert_eq!(item.timeline[4].state, TimelineNodeState::Terminated);
     }
 }

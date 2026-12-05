@@ -22,7 +22,11 @@ import {
   splitByNeed,
 } from "./card.js";
 import { DecisionCard } from "./cardview.js";
-import type { DecisionItem, DecisionKind } from "./generated/api.js";
+import type {
+  DecisionItem,
+  DecisionKind,
+  TimelineNode,
+} from "./generated/api.js";
 
 function coverage(overrides: Partial<DecisionItem> = {}): DecisionItem {
   return {
@@ -40,6 +44,8 @@ function coverage(overrides: Partial<DecisionItem> = {}): DecisionItem {
     environment: "prod",
     revision: "rev-9",
     disposition: "manual",
+    timeline: [],
+    timeline_headline: "待裁定，接续未开始",
     ...overrides,
   };
 }
@@ -56,6 +62,8 @@ function question(overrides: Partial<DecisionItem> = {}): DecisionItem {
     available_actions: [],
     expected_revision: "",
     disposition: "manual",
+    timeline: [],
+    timeline_headline: "待裁定，接续未开始",
     ...overrides,
   };
 }
@@ -73,6 +81,8 @@ function sendBlocked(overrides: Partial<DecisionItem> = {}): DecisionItem {
     expected_revision: "12",
     revision: "rev-4",
     disposition: "manual",
+    timeline: [],
+    timeline_headline: "待裁定，接续未开始",
     ...overrides,
   };
 }
@@ -90,6 +100,8 @@ function sendUnknown(overrides: Partial<DecisionItem> = {}): DecisionItem {
     expected_revision: "15",
     revision: "rev-4",
     disposition: "reconcile",
+    timeline: [],
+    timeline_headline: "待裁定，接续未开始",
     ...overrides,
   };
 }
@@ -168,7 +180,7 @@ test("默认动作一定取自宿主列出的动作，不自己造", () => {
   }
 });
 
-test("六段展开按固定顺序给出：怎么处理 / 证据 / 有效期 / 其他选项 / 授权来源 / 可继续的工作", () => {
+test("七段展开按固定顺序给出：怎么处理 / 证据 / 有效期 / 其他选项 / 授权来源 / 可继续的工作 / 进度时间线", () => {
   const card = decisionCard(coverage(), { othersNeedMe: 2 });
   assert.deepEqual(
     card.sections.map((section) => section.key),
@@ -179,6 +191,7 @@ test("六段展开按固定顺序给出：怎么处理 / 证据 / 有效期 / �
       "options",
       "authority",
       "meanwhile",
+      "timeline",
     ],
   );
   assert.deepEqual(
@@ -190,6 +203,7 @@ test("六段展开按固定顺序给出：怎么处理 / 证据 / 有效期 / �
       "其他选项",
       "授权来源",
       "可继续的工作",
+      "进度时间线",
     ],
   );
 });
@@ -496,4 +510,114 @@ test("DOM：收起态不渲染五段，只留一句展开入口", async () => {
   assert.doesNotMatch(html, /data-section="evidence"/);
   assert.match(html, /aria-expanded="false"/);
   assert.match(html, />为什么需要我</);
+});
+
+const timelineFixture = (): TimelineNode[] => [
+  {
+    id: "issue-registered",
+    title: "问题已登记",
+    state: "confirmed",
+    at: "2026-12-05T09:00:00Z",
+    source: "宿主待决队列",
+    scope: "只证明这条待决已登记在宿主，不证明已有人答复",
+    detail: "待决 coverage:t-1:target-1",
+  },
+  {
+    id: "decision-resolved",
+    title: "答复已裁定",
+    state: "confirmed",
+    at: "2026-12-05T09:01:00Z",
+    source: "宿主受理的人工补证",
+    scope: "只证明宿主受理了这次补证，不证明对端已收到或已执行",
+    detail: "证据：rev-1",
+  },
+  {
+    id: "delivered",
+    title: "已送达",
+    state: "pending",
+    at: "",
+    source: "",
+    scope: "只证明对端回执存在，不证明内容已被执行",
+    detail: "只有宿主受理，没有对端送达回执；不把受理写成送达",
+  },
+  {
+    id: "execution-resumed",
+    title: "执行已接续",
+    state: "pending",
+    at: "",
+    source: "",
+    scope: "只证明观察到后续动作，不证明结果已核验",
+    detail: "尚未观察到执行接续（缺节点显示待确认）",
+  },
+  {
+    id: "result-verified",
+    title: "结果已核验",
+    state: "pending",
+    at: "",
+    source: "",
+    scope: "只证明这条目标有核验结论，不代替客户验收",
+    detail: "结果核验未知（没有可核对的结论）",
+  },
+];
+
+test("五节点时间线按节点事实写，缺证据的格子不写成成功", () => {
+  const view = decisionCard(
+    coverage({
+      timeline: timelineFixture(),
+      timeline_headline: "已答复，接续待确认",
+    }),
+    { othersNeedMe: 0 },
+  );
+  assert.equal(view.timelineHeadline, "已答复，接续待确认");
+  const section = view.sections.find((part) => part.key === "timeline");
+  assert.ok(section, "五节点必须真的出现在展开段里");
+  assert.equal(section.lines.length, 5);
+  assert.deepEqual(
+    section.lines.map((line) => line.nodeId),
+    [
+      "issue-registered",
+      "decision-resolved",
+      "delivered",
+      "execution-resumed",
+      "result-verified",
+    ],
+  );
+  assert.deepEqual(
+    section.lines.map((line) => line.unknown),
+    [false, false, true, true, true],
+  );
+  assert.match(section.lines[2]?.text ?? "", /不把受理写成送达/);
+  assert.match(section.lines[2]?.text ?? "", /时间：未知/);
+});
+
+test("DOM：只读端看到「已答复，接续待确认」和五个节点状态", async () => {
+  const html = await renderToString(
+    h(DecisionCard, {
+      view: decisionCard(
+        coverage({
+          available_actions: [],
+          timeline: timelineFixture(),
+          timeline_headline: "已答复，接续待确认",
+        }),
+        { othersNeedMe: 0 },
+      ),
+      initialExpanded: true,
+    }),
+  );
+  assert.match(html, /data-role="timeline-headline"/);
+  assert.match(html, /已答复，接续待确认/);
+  assert.match(html, /data-section="timeline"/);
+  assert.match(html, /data-node-id="decision-resolved" data-node-state="confirmed"/);
+  assert.match(html, /data-node-id="delivered" data-node-state="pending"/);
+  assert.match(html, /不把受理写成送达/);
+  assert.match(html, /结果核验未知/);
+});
+
+test("反证：宿主没给时间线时界面说未知，不按待决类型猜进度", () => {
+  const view = decisionCard(coverage({ timeline_headline: "" }), { othersNeedMe: 0 });
+  assert.match(view.timelineHeadline, /时间线未知/);
+  const section = view.sections.find((part) => part.key === "timeline");
+  assert.equal(section?.lines.length, 1);
+  assert.match(section?.lines[0]?.text ?? "", /不按待决类型推测进度/);
+  assert.equal(section?.lines[0]?.unknown, true);
 });

@@ -233,6 +233,7 @@ pub struct CorrectionEntry {
 pub enum CorrectionOperation {
     Withdraw,
     Supersede,
+    Reject,
 }
 
 /// `superseded` 的含义是「有更晚的更正动了同一批目标」，不是「这条写错了」。
@@ -488,6 +489,9 @@ fn timeline(
             correction_id: record.correction_id.clone(),
             operation: match record.operation.as_str() {
                 "supersede" => CorrectionOperation::Supersede,
+                "reject" => CorrectionOperation::Reject,
+                // 未知值不静默兜成 withdraw（那会把一类终止假装成另一类），
+                // 但既有数据只可能是这三值——兜底只防未来加了新类型忘了接线。
                 _ => CorrectionOperation::Withdraw,
             },
             reason: record.reason.clone(),

@@ -45,6 +45,8 @@ function coverageItem(overrides: Partial<DecisionItem> = {}): DecisionItem {
     customer_id: "customer-a",
     environment: "prod",
     revision: null,
+    timeline: [],
+    timeline_headline: "待裁定，接续未开始",
     ...overrides,
   };
 }

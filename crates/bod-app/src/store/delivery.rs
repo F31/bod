@@ -1098,6 +1098,81 @@ impl SqliteStore {
         delivery_detail_rows(&self.conn, company_id, tracking_id)
     }
 
+    /// 列出本公司全部答复更正，供待决时间线记终止结局（2.3）。
+    ///
+    /// 只读 `delivery_corrections` 的「答复身份 + 操作 + 理由 + 时间」，
+    /// 不碰 `affected_json` 的目标身份：终止结局按 `previous_send_intent_id`
+    /// 精确匹配 send 类待决，目标身份属于详情页，不在这里二次解析。
+    pub fn list_corrections(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<crate::deliverable_detail::CorrectionRecord>, StoreError> {
+        use crate::deliverable_detail::CorrectionRecord;
+
+        // 人工拒绝（062）与撤回/取代（024）是同一族终止更正，读侧 UNION 成统一更正流。
+        // 两表的 correction_id 都含 operation，不会撞车；UNION ALL 不去重是对的——
+        // 真有同 ID 两行是数据错误，去重反而会掩盖它。外层的 ORDER BY 保证接线取
+        // `max_by_key(decided_at, created_at_ms)` 时两个来源按同一时间轴比较。
+        let mut stmt = self.conn.prepare(
+            "SELECT correction_id, previous_send_intent_id, operation, reason, affected_json,
+                    replacement_draft_id, created_by, decided_at, created_at_ms
+               FROM delivery_corrections
+              WHERE company_id = ?1
+              UNION ALL
+             SELECT correction_id, previous_send_intent_id, operation, reason, affected_json,
+                    replacement_draft_id, created_by, decided_at, created_at_ms
+               FROM delivery_rejections
+              WHERE company_id = ?1
+              ORDER BY decided_at ASC, correction_id ASC",
+        )?;
+        let mut corrections = Vec::new();
+        for row in stmt.query_map(params![company_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })? {
+            let (
+                correction_id,
+                previous_send_intent_id,
+                operation,
+                reason,
+                affected_json,
+                replacement_draft_id,
+                created_by,
+                decided_at,
+                created_at_ms,
+            ) = row?;
+            // 与详情页同一口径：解析失败不静默跳过，跳过等于把一条终止从时间线抹掉。
+            let affected: Vec<String> = serde_json::from_str(&affected_json).map_err(|err| {
+                StoreError::Delivery(
+                    crate::delivery_tracking::DeliveryError::UnreadableCorrection(format!(
+                        "更正 {correction_id}：{err}"
+                    )),
+                )
+            })?;
+            corrections.push(CorrectionRecord {
+                correction_id,
+                previous_send_intent_id,
+                operation,
+                reason,
+                affected,
+                replacement_draft_id,
+                created_by,
+                decided_at,
+                created_at_ms,
+            });
+        }
+        Ok(corrections)
+    }
+
     /// 列出某 Company 的跟踪项与目标数量。
     ///
     /// 列表刻意**不带覆盖结论**：结论离开证据没有意义，而列表里塞不下证据；
@@ -4069,24 +4144,41 @@ impl<'a> UnitOfWork<'a> {
 
             let coverage = derive_coverage(&command.known_downstreams, command.downstreams_open);
             let id = correction_id(command);
+            // 人工拒绝走独立追加表，不改 024 的 CHECK。两类更正的 ID 都含 operation，
+            // 同键不会跨表撞车；读侧 list_corrections 把两张表 UNION 成统一更正流。
+            let is_reject = command.operation == CorrectionOperation::Reject;
+            let (select_sql, insert_sql) = if is_reject {
+                (
+                    "SELECT created_at_ms FROM delivery_rejections
+                     WHERE company_id = ?1 AND correction_id = ?2",
+                    "INSERT INTO delivery_rejections (
+                        correction_id, company_id, tracking_id, previous_send_intent_id,
+                        operation, reason, affected_json, coverage, replacement_draft_id,
+                        created_by, correlation_id, decided_at, created_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                )
+            } else {
+                (
+                    "SELECT created_at_ms FROM delivery_corrections
+                     WHERE company_id = ?1 AND correction_id = ?2",
+                    "INSERT INTO delivery_corrections (
+                        correction_id, company_id, tracking_id, previous_send_intent_id,
+                        operation, reason, affected_json, coverage, replacement_draft_id,
+                        created_by, correlation_id, decided_at, created_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                )
+            };
             let existing: Option<i64> = self
                 .conn
-                .query_row(
-                    "SELECT created_at_ms FROM delivery_corrections
-                 WHERE company_id = ?1 AND correction_id = ?2",
-                    params![command.company_id, id],
-                    |row| row.get(0),
-                )
+                .query_row(select_sql, params![command.company_id, id], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             let (created_at_ms, recorded) = match existing {
                 Some(created) => (created, false),
                 None => {
                     self.conn.execute(
-                        "INSERT INTO delivery_corrections (
-                            correction_id, company_id, tracking_id, previous_send_intent_id,
-                            operation, reason, affected_json, coverage, replacement_draft_id,
-                            created_by, correlation_id, decided_at, created_at_ms
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        insert_sql,
                         params![
                             id,
                             command.company_id,
@@ -4103,16 +4195,19 @@ impl<'a> UnitOfWork<'a> {
                             now_ms,
                         ],
                     )?;
-                    for downstream in &command.known_downstreams {
-                        self.conn.execute(
-                            "INSERT INTO delivery_correction_downstreams (
-                                company_id, correction_id, downstream_ref, status, note,
-                                attempt_count, updated_at_ms
-                             ) VALUES (?1, ?2, ?3, 'pending',
-                                       '未接入渠道适配器，尚未尝试投递', 0, ?4)
-                             ON CONFLICT(company_id, correction_id, downstream_ref) DO NOTHING",
-                            params![command.company_id, id, downstream, now_ms],
-                        )?;
+                    // 拒绝是终局，没有「通知下游」语义：不写 downstreams 子表。
+                    if !is_reject {
+                        for downstream in &command.known_downstreams {
+                            self.conn.execute(
+                                "INSERT INTO delivery_correction_downstreams (
+                                    company_id, correction_id, downstream_ref, status, note,
+                                    attempt_count, updated_at_ms
+                                 ) VALUES (?1, ?2, ?3, 'pending',
+                                           '未接入渠道适配器，尚未尝试投递', 0, ?4)
+                                 ON CONFLICT(company_id, correction_id, downstream_ref) DO NOTHING",
+                                params![command.company_id, id, downstream, now_ms],
+                            )?;
+                        }
                     }
                     (now_ms, true)
                 }

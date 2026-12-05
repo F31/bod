@@ -604,6 +604,8 @@ fn product_schemas_match_what_the_types_serialize() {
                 customer_id: Some("cust-a".to_string()),
                 environment: Some("prod".to_string()),
                 revision: None,
+                timeline: vec![],
+                timeline_headline: "待裁定，接续未开始".to_string(),
                 disposition: Some(DecisionDisposition::Manual),
             }],
             total: 1,

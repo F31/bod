@@ -103,6 +103,97 @@ fn real_window_renders_three_screens_and_imports_an_assignment() {
         );
     }
 
+    // 2.3：五节点的一句话结论在真 WebView2 里也要看得见，不能只活在 SSR 字符串里。
+    // 当前夹具里没有对端送达回执，所以只允许「待裁定」或「已答复，接续待确认」，
+    // 不允许真窗口把缺证据的格子说成「已核验」。
+    let timelines = decisions["detail"]["timeline_headlines"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        timelines.len() as u64,
+        rows,
+        "每条待决都要有时间线结论（有行没结论，或结论没进 DOM）：{decisions}"
+    );
+    for value in &timelines {
+        let text = value.as_str().unwrap_or_default();
+        assert!(
+            !text.is_empty() && (text.contains("待裁定") || text.contains("接续待确认")),
+            "时间线结论不允许把缺证据写成已核验：{text}（{decisions}）"
+        );
+    }
+
+    // 2.3 ⑤：逐格 DOM 在真 WebView2 里点开后也要成立，不能只活在 SSR 字符串里。
+    // 默认夹具没有对端回执、接续观察、核验结论与更正，所以后三格必须停在 pending。
+    let expanded = find("decisions_timeline_expanded");
+    assert_eq!(expanded["ok"], json!(true), "{expanded}");
+    let toggles = expanded["detail"]["toggles"].as_u64().unwrap_or(0);
+    assert_eq!(
+        toggles, rows,
+        "每条待决都要有可展开的「为什么需要我」：{expanded}"
+    );
+    let nodes = expanded["detail"]["nodes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        nodes.len() as u64,
+        rows * 5,
+        "每条待决展开后必须正好五个节点：{expanded}"
+    );
+    const NODE_IDS: [&str; 5] = [
+        "issue-registered",
+        "decision-resolved",
+        "delivered",
+        "execution-resumed",
+        "result-verified",
+    ];
+    for (index, node) in nodes.iter().enumerate() {
+        let slot = index % 5;
+        assert_eq!(
+            node["id"],
+            json!(NODE_IDS[slot]),
+            "节点顺序被改过：第 {index} 格 {node}"
+        );
+        let state = node["state"].as_str().unwrap_or_default();
+        let text = node["text"].as_str().unwrap_or_default();
+        if slot >= 2 {
+            assert_eq!(
+                state, "pending",
+                "默认夹具没有送达/接续/核验事实，第 {index} 格不得写成已确认：{node}"
+            );
+            assert_eq!(
+                node["unknown"],
+                json!("true"),
+                "缺证据的格子要标未知：{node}"
+            );
+        }
+        // 文案里的状态标签必须与 DOM 属性一致。不查「已核验」子串：证明范围那句
+        // 「不证明结果已核验」是诚实的否定句，子串断言会把它误判成肯定。
+        let label = match state {
+            "confirmed" => "已确认",
+            "pending" => "待确认",
+            "terminated" => "已终止",
+            _ => "状态未知",
+        };
+        assert!(
+            text.contains(&format!(" · {label}｜")),
+            "文案状态与 data-node-state 不一致：{node}"
+        );
+        if slot == 2 {
+            assert!(
+                text.contains("不把受理写成送达"),
+                "送达格要说清宿主受理不等于对端送达：{node}"
+            );
+        }
+        if slot == 4 {
+            assert!(
+                text.contains("结果核验未知"),
+                "核验格要说清没有可核对的结论：{node}"
+            );
+        }
+    }
+
     // CSP 在真窗口里真的挡住了页面里的内联脚本（此前只到「配置被接受」）。
     let csp = find("csp_blocks_inline_script");
     assert_eq!(csp["ok"], json!(true), "{csp}");

@@ -706,6 +706,8 @@ const MIGRATION_TABLES: &[(&str, &[&str])] = &[
     ),
     // 061 是任务 1.8 ①：设备签署落库（追加式，绑定修订与摘要）。
     ("061_delivery_signoffs.sql", &["delivery_signoffs"]),
+    // 062 是任务 2.3 ④：人工拒绝终止结局（独立追加表，不改 024 的 CHECK）。
+    ("062_delivery_rejections.sql", &["delivery_rejections"]),
 ];
 
 fn inspect_migration_tables<'a>(sql: &str, required: &'a [&str]) -> (Vec<&'a str>, Vec<String>) {

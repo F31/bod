@@ -73,6 +73,11 @@ export const DecisionCard = defineComponent({
             ),
           ),
         ),
+        h(
+          "p",
+          { class: "hint", "data-role": "timeline-headline" },
+          view.timelineHeadline,
+        ),
         view.readOnlyNote === null
           ? null
           : h(
@@ -113,6 +118,8 @@ export const DecisionCard = defineComponent({
                             key: index,
                             class: line.unknown ? "unknown" : null,
                             "data-unknown": line.unknown ? "true" : null,
+                            "data-node-id": line.nodeId ?? null,
+                            "data-node-state": line.nodeState ?? null,
                           },
                           line.text,
                         ),

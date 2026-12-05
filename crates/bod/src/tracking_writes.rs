@@ -1680,7 +1680,7 @@ pub fn correct(flags: &[String]) -> Result<String, String> {
                 let raw = arg(flags, index, "--operation")?;
                 operation = Some(
                     bod_app::delivery_correction::CorrectionOperation::parse(&raw).ok_or_else(
-                        || format!("--operation 只接受 withdraw 或 supersede，收到 {raw}"),
+                        || format!("--operation 只接受 withdraw、supersede 或 reject，收到 {raw}"),
                     )?,
                 );
                 index += 2;
@@ -1747,6 +1747,9 @@ pub fn correct(flags: &[String]) -> Result<String, String> {
             bod_app::delivery_correction::CorrectionOperation::Supersede => {
                 CorrectionOperationCode::Supersede
             }
+            bod_app::delivery_correction::CorrectionOperation::Reject => {
+                CorrectionOperationCode::Reject
+            }
         },
         reason,
         affected: targets,
@@ -1809,6 +1812,7 @@ pub fn correct(flags: &[String]) -> Result<String, String> {
         match outcome.operation {
             CorrectionOperationCode::Withdraw => "withdraw",
             CorrectionOperationCode::Supersede => "supersede",
+            CorrectionOperationCode::Reject => "reject",
         }
     );
     let _ = writeln!(
