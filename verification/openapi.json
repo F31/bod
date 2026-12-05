@@ -1223,6 +1223,122 @@
         "title": "DeliveryObservationResponse",
         "type": "object"
       },
+      "DeliverySignoffRequest": {
+        "additionalProperties": false,
+        "description": "设备签署入站请求（移动 Web 补证签收）。\n\n`artifact_digest` 与 `revision` 是**设备看到的**那一版，不是宿主的判定输入：\n宿主拿此刻目标的制品事实与跟踪项当前修订去比对，对不上就拒。让调用方直接声明\n「我签的是当前版」，等于把验签交给签名的人。",
+        "properties": {
+          "artifact_digest": {
+            "description": "签名时看到的成果摘要。",
+            "type": "string"
+          },
+          "biometric_confirmed": {
+            "description": "生物识别是否确认。取消即为不合格签名，不以「设备在场」代替。",
+            "type": "boolean"
+          },
+          "device_id": {
+            "description": "设备标识。**自报值**：本仓没有配对表，宿主无法证明「这台设备属于这个主体」。",
+            "type": "string"
+          },
+          "key_id": {
+            "description": "密钥标识。同样是自报值：没有密钥注册表，撤权状态也只能由设备自己说。",
+            "type": "string"
+          },
+          "key_revoked": {
+            "description": "设备自报的密钥撤权状态。宿主没有密钥注册表，这一格只作线索。",
+            "type": "boolean"
+          },
+          "receipt_id": {
+            "description": "回执标识。同一次签署只有一条回执；重复提交走重放判定，不产生第二条。",
+            "type": "string"
+          },
+          "revision": {
+            "description": "签名时看到的跟踪项修订号。",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signed_at_ms": {
+            "description": "签署时刻（毫秒）。缺省取宿主当前时刻——离线签署应显式带上设备时间，\n它与落库时刻的差是「离线了多久」的唯一线索。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetRef",
+            "description": "目标定位（客户 × 环境 × 部署单元）。必须指向当前主体可见的目标。"
+          }
+        },
+        "required": [
+          "target",
+          "device_id",
+          "key_id",
+          "artifact_digest",
+          "revision",
+          "receipt_id",
+          "biometric_confirmed",
+          "key_revoked"
+        ],
+        "title": "DeliverySignoffRequest",
+        "type": "object"
+      },
+      "DeliverySignoffResponse": {
+        "additionalProperties": false,
+        "description": "一次签署的落库结果。",
+        "properties": {
+          "artifact_digest": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "receipt_id": {
+            "type": "string"
+          },
+          "replayed": {
+            "description": "`true` 表示命中同一条回执的重放，本次没有第二次写入。",
+            "type": "boolean"
+          },
+          "revision": {
+            "description": "落库的修订号：恒等于签署时的跟踪项修订（不接受调用方另填一个）。",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signed_at": {
+            "description": "签署时刻（RFC 3339）。",
+            "type": "string"
+          },
+          "signed_by": {
+            "description": "发起签署的会话主体：宿主验过的那一格。",
+            "type": "string"
+          },
+          "signoff_id": {
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "tracking_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "signoff_id",
+          "tracking_id",
+          "target_id",
+          "receipt_id",
+          "revision",
+          "artifact_digest",
+          "device_id",
+          "signed_by",
+          "signed_at",
+          "replayed"
+        ],
+        "title": "DeliverySignoffResponse",
+        "type": "object"
+      },
       "DeliveryStatus": {
         "description": "渠道送达状态。\n\n只有一个取值是刻意的：受理成功只表示**意图已登记**。渠道是否送达要另查，\n把「已提交」写成 `delivered` 或把「回包丢失」写成 `failed` 都是臆断。",
         "enum": [
@@ -2618,6 +2734,48 @@
         "title": "ShutdownResponse",
         "type": "object"
       },
+      "SignoffEntry": {
+        "additionalProperties": false,
+        "description": "一条设备签署。`revision` 与 `artifact_digest` 是签署时看到的两个值，缺一不可：\n只存修订号会漏掉「制品被替换而修订号没动」那一类真实情况。",
+        "properties": {
+          "applicability": {
+            "$ref": "#/components/schemas/Applicability",
+            "description": "`current` = 签的就是此刻这一版；`superseded` = 签的不是这一版（需要重新核对）。"
+          },
+          "artifact_digest": {
+            "type": "string"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "receipt_id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signed_at": {
+            "description": "签署时刻（RFC 3339）。库层存毫秒，这里换算后输出。",
+            "type": "string"
+          },
+          "signed_by": {
+            "description": "发起签署的会话主体。设备与密钥是自报值，只有这一格是宿主验过的人。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "receipt_id",
+          "revision",
+          "artifact_digest",
+          "device_id",
+          "signed_by",
+          "signed_at",
+          "applicability"
+        ],
+        "type": "object"
+      },
       "SourceRef": {
         "additionalProperties": false,
         "description": "外部来源引用，对应来源身份五元组中「连接实例 + 对象类型 + 稳定对象 ID」三项。\n\nCompany 与 Project 不在结构里：前者由主体解析，后者由请求顶层 `project_id` 给出。\n`object_id` 缺省即**候选**——只有 URL 或纯文本时不能成为身份，须负责人确认。",
@@ -2753,6 +2911,14 @@
               "string",
               "null"
             ]
+          },
+          "signoffs": {
+            "default": [],
+            "description": "设备签署历史，按签署时刻从早到晚。空数组表示还没人从设备签过这一目标。\n\n为什么是**历史**而不只是「当前签署」：旧签署在制品被更正后仍然指向签署时\n那一版，这条信息恰恰是「要不要重新核对」的依据。只留最新一条，就等于\n用「最新那版签过了」覆盖「上一版也签过、但那版已作废」。",
+            "items": {
+              "$ref": "#/components/schemas/SignoffEntry"
+            },
+            "type": "array"
           },
           "target": {
             "$ref": "#/components/schemas/TargetRef"
@@ -4275,6 +4441,82 @@
           }
         ],
         "summary": "给跟踪项追加来源或内部工作包关联",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/delivery-tracking/{id}/signoffs": {
+      "post": {
+        "description": "会话密钥 + 会话主体（V16-T5 / 1.8 ①）。移动 Web 补证签收的发起入口：宿主拿此刻目标的制品摘要与跟踪项当前修订去比对设备自报的那一版，对不上回 409（摘要/修订/密钥/生物识别四码分开）。`device_id`/`key_id`/`key_revoked` 是自报值，不构成设备证明——落库的「谁签的」是会话主体`signed_by`。准入是项目成员身份；客户协作者不在这一档。同一回执重放回 200 + `replayed`，同回执换内容回 409 SIGNOFF_RECEIPT_CONFLICT；签署行追加，不可改写",
+        "operationId": "post_api_v1_delivery_tracking_id_signoffs",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliverySignoffRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliverySignoffResponse"
+                }
+              }
+            },
+            "description": "已登记（或重放）的签署：回执、修订、摘要、设备与签署主体；`replayed` 表示命中同一回执"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "description": "签名对不上此刻这一版（SIGNOFF_DIGEST_CHANGED / SIGNOFF_REVISION_CHANGED / SIGNOFF_KEY_REVOKED / SIGNOFF_BIOMETRIC_CANCELLED），或同回执换了内容、目标还没有制品事实；均零写入"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "记录一次设备签署（移动补证签收）",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }

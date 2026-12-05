@@ -47,6 +47,7 @@ pub mod release_operator;
 pub mod repository;
 pub mod revoke;
 pub mod rows;
+pub mod signoff;
 pub mod tiers;
 
 #[cfg(test)]
@@ -183,6 +184,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/058_analytics_privacy.sql"),
     include_str!("../migrations/059_material_disposal.sql"),
     include_str!("../migrations/060_material_disposal_receipt.sql"),
+    include_str!("../migrations/061_delivery_signoffs.sql"),
 ];
 
 /// 与 `MIGRATIONS` 一一对应的文件名，供迁移登记与 checksum 校验使用。
@@ -260,6 +262,8 @@ pub const MIGRATION_NAMES: &[&str] = &[
     "059_material_disposal.sql",
     // 060 是任务 1.5：处置回执（逐项四态 + 待核对）与恢复批水位。
     "060_material_disposal_receipt.sql",
+    // 061 是任务 1.8 ①：设备签署落库（绑定修订与摘要，追加式，不写 manifests）。
+    "061_delivery_signoffs.sql",
 ];
 
 /// 已编译进二进制的迁移脚本（文件名 → SQL 正文）。
@@ -406,6 +410,11 @@ pub enum StoreError {
     /// **不是「删除被门禁拒绝」**：那是正常结果（`outcome = refused`），走返回值
     /// 而不是错误。混在一起会让「删不掉」看起来像「这次请求写错了」。
     Disposal(material_disposal::DisposalError),
+    /// 设备签署写不成（切片 1 / 任务 1.8 ①）：缺字段、签署标识或回执重复、修订号不合法。
+    ///
+    /// 与 `Sql` 分开：重复回执是**调用方**的重放/双写，处置是「查回执」或「换键」，
+    /// 不是去查磁盘。混进 `Sql` 会让一次重放看起来像数据库坏了。
+    Signoff(signoff::SignoffError),
 }
 
 impl StoreError {
@@ -439,6 +448,7 @@ impl StoreError {
             Self::Access(err) => Some(err.as_code()),
             Self::Bootstrap(err) => Some(err.as_code()),
             Self::Disposal(err) => Some(err.code()),
+            Self::Signoff(err) => Some(err.code()),
             Self::Io(_)
             | Self::Sql(_)
             | Self::Pragma(_)
@@ -482,6 +492,7 @@ impl StoreError {
             Self::Access(err) => Some(err.message().to_string()),
             Self::Bootstrap(err) => Some(err.explain()),
             Self::Disposal(err) => Some(err.explain()),
+            Self::Signoff(err) => Some(err.explain()),
             Self::Io(_)
             | Self::Sql(_)
             | Self::Pragma(_)
@@ -530,6 +541,7 @@ impl fmt::Display for StoreError {
             Self::Access(err) => write!(f, "交付写入被拒: {}", err.message()),
             Self::Bootstrap(err) => write!(f, "冷启动授权被拒: {}", err.explain()),
             Self::Disposal(err) => write!(f, "材料处置被拒: {}", err.explain()),
+            Self::Signoff(err) => write!(f, "设备签署写入被拒: {}", err.explain()),
             Self::CoordinationFacts(err) => write!(f, "研判事实装配失败: {}", err.explain()),
             Self::CoordinationRun(err) => write!(f, "协调运行记录被拒: {}", err.explain()),
             Self::MissingDatabase(path) => write!(
@@ -665,6 +677,11 @@ impl From<crate::bootstrap::BootstrapError> for StoreError {
 impl From<material_disposal::DisposalError> for StoreError {
     fn from(value: material_disposal::DisposalError) -> Self {
         Self::Disposal(value)
+    }
+}
+impl From<signoff::SignoffError> for StoreError {
+    fn from(value: signoff::SignoffError) -> Self {
+        Self::Signoff(value)
     }
 }
 

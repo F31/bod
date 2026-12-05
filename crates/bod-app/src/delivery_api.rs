@@ -179,6 +179,16 @@ pub trait TrackingWrite: Send + Sync {
         now_ms: i64,
     ) -> Result<crate::delivery_target_facts::RecordTargetFactsOutcome, crate::store::StoreError>;
 
+    /// 登记一条设备签署（V16-T5 / 1.8 ① 的入口）。
+    ///
+    /// 只写「已经验过的」那一条：验签要的是「此刻目标是什么版本」，那是调用方读到
+    /// 目标事实之后的事。在库层再判一次，等于同一件事有两处判据，而两处判完之后
+    /// 仍然不知道调用方按哪一版签的。
+    fn record_signoff(
+        &self,
+        row: &crate::store::signoff::NewSignoff<'_>,
+    ) -> Result<(), crate::store::StoreError>;
+
     fn create_draft(
         &self,
         actor: &crate::authorization::Principal,
@@ -369,6 +379,13 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
         self.with_store_mut(|store| {
             crate::delivery_write::record_target_facts(store, actor, command, now_ms)
         })
+    }
+
+    fn record_signoff(
+        &self,
+        row: &crate::store::signoff::NewSignoff<'_>,
+    ) -> Result<(), crate::store::StoreError> {
+        self.with_store_mut(|store| store.record_signoff(row))
     }
 
     fn create_draft(
@@ -1471,6 +1488,11 @@ fn write_failed(err: crate::store::StoreError) -> RouteError {
         | StoreError::ReleaseOperator(crate::release_operator::ReleaseOperatorError::Denied) => {
             deny(RecordRejection::ScopeDenied)
         }
+        // 签收重复是冲突，不是参数错误：改请求改不出来，得去查那条已登记的回执。
+        StoreError::Signoff(
+            crate::store::signoff::SignoffError::DuplicateReceipt { .. }
+            | crate::store::signoff::SignoffError::DuplicateSignoff { .. },
+        ) => RouteError::new(409, err.as_code().unwrap_or("BOD_CONFLICT")),
         _ => match err.as_code() {
             Some(code) => RouteError::new(422, code),
             None => RouteError::new(500, "BOD_WRITE_FAILED"),
@@ -1740,6 +1762,235 @@ fn record_target_facts(
             )
         })?;
     json_ok(&outcome.to_dto())
+}
+
+/// `POST /api/v1/delivery-tracking/{id}/signoffs`（V16-T5 / 1.8 ①）。
+///
+/// 设备签署的**发起入口**。在这之前这条链只活在库层与用例里：`mobile_control` 是纯值
+/// 判断、`record_signoff` 只有测试在调，于是「签署能由设备发起」在仓库里找不到一个
+/// 生产调用点。
+///
+/// 三件事分开说清楚：
+///
+/// 1. **验的是内容，不是设备身份。** 请求体里的摘要与修订号是「设备看到的」那一版，
+///    宿主拿**此刻目标的制品事实**（最近一条带摘要的观察）与跟踪项当前修订去比，
+///    对不上就拒（`SIGNOFF_DIGEST_CHANGED` / `SIGNOFF_REVISION_CHANGED`）。本仓没有
+///    配对表与密钥注册表，所以 `device_id` / `key_id` / `key_revoked` 都是自报值——
+///    写进库里只作线索，**不构成设备证明**。真正被宿主验过的是会话主体，落在
+///    `signed_by` 一列：把那三格自报值当成「谁签的」，等于把「哪台机器」读成「谁」。
+/// 2. **写的是追加。** 同一回执再发一次是重放：内容逐格相同就回 200 + `replayed`，
+///    不同则 409（`SIGNOFF_RECEIPT_CONFLICT`），不会悄悄覆盖上一次签署。
+/// 3. **准入是成员身份，不是发布权。** 签署不改对外承诺，只是把「这一版我看过了」
+///    记下来，与 `link-source` / `target-facts` 同级。客户协作者能看到目标但不在
+///    这一档：客户侧回执是另一条线（SB04），本轮不混进来。
+fn record_tracking_signoff(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::{RecordRejection, StageRequirement};
+    use crate::domain::{DomainId, Scope};
+    use crate::mobile_control::{AcceptanceTarget, DeviceSignature, issue_receipt};
+
+    let (actor, writer, reader) = write_ports(server)?;
+    let tracking_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?
+        .to_string();
+    let body: DeliverySignoffRequest = parse_json(&endpoint)?;
+
+    let facts = reader
+        .stage_facts(&actor.company_id, &actor.principal)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    // 撤权即时生效：事实里带着撤权修订，说明这个主体此刻不再可信。
+    if facts.revoked_at_revision.is_some() {
+        return Err(deny(RecordRejection::ApiDenied));
+    }
+
+    let Some(rows) = reader
+        .deliverable_detail(&actor.company_id, &tracking_id)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?
+    else {
+        return Err(deny(RecordRejection::NotFound));
+    };
+
+    let project = DomainId::new(rows.view.tracking.project_id.as_str());
+    let scope = Scope {
+        company_id: DomainId::new(actor.company_id.as_str()),
+        project_id: Some(project.clone()),
+        issue_id: None,
+    };
+    // 可见性复用详情读的**同一条规则**（`deliverable_detail::project`）：这里不另写一份
+    // 「谁能看这个目标」。另写一份的后果是同一个问题有两个答案，且没人知道哪个准。
+    let detail = crate::deliverable_detail::project(&facts, &actor.principal, &rows, &scope)
+        .map_err(|_| deny(RecordRejection::NotFound))?;
+    let visible = detail.targets.iter().any(|detail| {
+        target_matches(
+            &detail.target.customer_id,
+            &detail.target.environment,
+            detail.target.deployment_unit.as_deref().unwrap_or(""),
+            &body.target,
+        )
+    });
+    if !visible {
+        // 看不见与不存在同答：回 403 会泄漏「这条目标确实存在，只是没有你的份」。
+        return Err(deny(RecordRejection::NotFound));
+    }
+
+    let index = rows
+        .view
+        .targets
+        .iter()
+        .position(|view| {
+            target_matches(
+                &view.target.customer_id,
+                &view.target.environment,
+                &view.target.deployment_unit,
+                &body.target,
+            )
+        })
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let target_row = &rows.view.targets[index].target;
+
+    // 成员身份：本轮只开放内部成员。客户协作者走 H5 回执，不在这一档。
+    if !crate::authorization::requirement_met(
+        &facts,
+        &actor.principal,
+        StageRequirement::Membership,
+        Some(&project),
+    ) {
+        return Err(deny(RecordRejection::ScopeDenied));
+    }
+
+    // 此刻这一版：摘要取目标事实（最近一条带摘要的观察），修订号取跟踪项当前修订。
+    // 没有摘要就是「现场还没被观察过」——签署没有可绑的对象，不拿空串凑一个。
+    let Some(digest) = rows
+        .facts
+        .get(index)
+        .and_then(|facts| facts.artifact_digest.as_deref())
+        .map(str::trim)
+        .filter(|digest| !digest.is_empty())
+        .map(str::to_string)
+    else {
+        return Err(RouteError::new(409, "SIGNOFF_NO_ARTIFACT_FACTS"));
+    };
+    let current_revision = u32::try_from(rows.view.tracking.resource_version.max(0))
+        .map_err(|_| RouteError::new(422, "SIGNOFF_INVALID_REVISION"))?;
+
+    // 重放先判：同一条回执已经登记过。**放在验签之前**——重放问的是「这次签署是否
+    // 已经记下」，而验签问的是「现在还能不能签这一版」。制品后来被更正时，重试一个
+    // 早已登记的签署不该报「摘要变了」：那会让调用方以为没签上，其实签上了。
+    // 内容逐格相同才算重放；用同一个回执号撞不同内容，既不能再写一条，也不能改旧的。
+    if let Some(existing) = rows
+        .signoffs
+        .iter()
+        .find(|record| record.receipt_id == body.receipt_id)
+    {
+        let same = existing.target_id == target_row.target_id
+            && u64::from(existing.revision) == body.revision
+            && existing.artifact_digest == body.artifact_digest.trim()
+            && existing.device_id == body.device_id
+            && existing.key_id == body.key_id;
+        if !same {
+            return Err(RouteError::new(409, "SIGNOFF_RECEIPT_CONFLICT"));
+        }
+        return json_ok(&DeliverySignoffResponse {
+            signoff_id: existing.signoff_id.clone(),
+            tracking_id,
+            target_id: existing.target_id.clone(),
+            receipt_id: existing.receipt_id.clone(),
+            revision: u64::from(existing.revision),
+            artifact_digest: existing.artifact_digest.clone(),
+            device_id: existing.device_id.clone(),
+            signed_by: existing.signed_by.clone(),
+            signed_at: crate::deliverable_detail::rfc3339_from_ms(existing.signed_at_ms),
+            replayed: true,
+        });
+    }
+
+    let signature = DeviceSignature {
+        device_id: body.device_id.clone(),
+        key_id: body.key_id.clone(),
+        artifact_digest: body.artifact_digest.clone(),
+        revision: u32::try_from(body.revision)
+            .map_err(|_| RouteError::new(422, "SIGNOFF_INVALID_REVISION"))?,
+        signed_at_ms: body.signed_at_ms.unwrap_or_else(now_ms),
+        biometric_confirmed: body.biometric_confirmed,
+        key_revoked: body.key_revoked,
+    };
+    let accepted = AcceptanceTarget {
+        artifact_digest: digest,
+        revision: current_revision,
+    };
+    let receipt = match issue_receipt(&signature, &accepted, &body.receipt_id) {
+        Ok(receipt) => receipt,
+        Err(verdict) => return Err(signoff_rejection(verdict)),
+    };
+
+    let now = now_ms();
+    // 主键由回执派生：同一次签署在两台机器上重试也落在同一行上，而不是靠随机 ID
+    // 撞唯一约束来发现重复。
+    let signoff_id = format!("so-{}", receipt.receipt_id);
+    writer
+        .record_signoff(&crate::store::signoff::NewSignoff {
+            signoff_id: &signoff_id,
+            company_id: &actor.company_id,
+            tracking_id: &tracking_id,
+            target_id: &target_row.target_id,
+            revision: receipt.revision,
+            artifact_digest: &receipt.artifact_digest,
+            device_id: &receipt.device_id,
+            key_id: &signature.key_id,
+            signed_by: actor.principal.id.as_str(),
+            receipt_id: &receipt.receipt_id,
+            signed_at_ms: signature.signed_at_ms,
+            recorded_at_ms: now,
+        })
+        .map_err(write_failed)?;
+
+    json_ok(&DeliverySignoffResponse {
+        signoff_id,
+        tracking_id,
+        target_id: target_row.target_id.clone(),
+        receipt_id: receipt.receipt_id,
+        revision: u64::from(receipt.revision),
+        artifact_digest: receipt.artifact_digest,
+        device_id: receipt.device_id,
+        signed_by: actor.principal.id.as_str().to_string(),
+        signed_at: crate::deliverable_detail::rfc3339_from_ms(signature.signed_at_ms),
+        replayed: false,
+    })
+}
+
+/// 三元组是否指向同一个目标。`delivery_targets.deployment_unit` 用空串表示
+/// 「整个环境」，请求体里是缺省——两者同义，比较前统一裁空白。
+fn target_matches(
+    customer_id: &str,
+    environment: &str,
+    deployment_unit: &str,
+    want: &TargetRef,
+) -> bool {
+    customer_id == want.customer_id
+        && environment == want.environment
+        && deployment_unit.trim() == want.deployment_unit.as_deref().unwrap_or("").trim()
+}
+
+/// 验签失败 → 稳定码。四种原因分开：下一步动作不同（换版本 / 重新核对 / 换密钥 /
+/// 重做生物识别），合成一个 `SIGNOFF_REJECTED` 会把「该做什么」丢掉。
+fn signoff_rejection(verdict: crate::mobile_control::SignatureVerdict) -> RouteError {
+    use crate::mobile_control::SignatureVerdict;
+    match verdict {
+        SignatureVerdict::Valid => RouteError::new(500, "BOD_WRITE_FAILED"),
+        SignatureVerdict::RejectedKeyRevoked => RouteError::new(409, "SIGNOFF_KEY_REVOKED"),
+        SignatureVerdict::RejectedBiometricCancelled => {
+            RouteError::new(409, "SIGNOFF_BIOMETRIC_CANCELLED")
+        }
+        SignatureVerdict::RejectedDigestChanged { .. } => {
+            RouteError::new(409, "SIGNOFF_DIGEST_CHANGED")
+        }
+        SignatureVerdict::RejectedRevisionChanged { .. } => {
+            RouteError::new(409, "SIGNOFF_REVISION_CHANGED")
+        }
+    }
 }
 
 /// `POST /api/v1/delivery-observations`
@@ -2958,6 +3209,43 @@ static ROUTES: &[Route<HostServer>] = &[
     },
     Route {
         method: Method::Post,
+        pattern: "/api/v1/delivery-tracking/{id}/signoffs",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体（V16-T5 / 1.8 ①）。移动 Web 补证签收的发起入口：宿主拿此刻目标的制品摘要\
+               与跟踪项当前修订去比对设备自报的那一版，对不上回 409（摘要/修订/密钥/生物识别四码分开）。\
+               `device_id`/`key_id`/`key_revoked` 是自报值，不构成设备证明——落库的「谁签的」是会话主体\
+               `signed_by`。准入是项目成员身份；客户协作者不在这一档。同一回执重放回 200 + `replayed`，\
+               同回执换内容回 409 SIGNOFF_RECEIPT_CONFLICT；签署行追加，不可改写",
+        contract: Contract {
+            summary: "记录一次设备签署（移动补证签收）",
+            request: Some(ContractBody::json(
+                "DeliverySignoffRequest",
+                crate::openapi::schema_of::<DeliverySignoffRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "已登记（或重放）的签署：回执、修订、摘要、设备与签署主体；`replayed` 表示命中同一回执",
+                    Some(ContractBody::json(
+                        "DeliverySignoffResponse",
+                        crate::openapi::schema_of::<DeliverySignoffResponse>,
+                    )),
+                ),
+                ContractResponse::new(
+                    409,
+                    "签名对不上此刻这一版（SIGNOFF_DIGEST_CHANGED / SIGNOFF_REVISION_CHANGED / \
+                     SIGNOFF_KEY_REVOKED / SIGNOFF_BIOMETRIC_CANCELLED），或同回执换了内容、\
+                     目标还没有制品事实；均零写入",
+                    None,
+                ),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: record_tracking_signoff,
+    },
+    Route {
+        method: Method::Post,
         pattern: "/api/v1/delivery-tracking/imports",
         auth: Auth::Bearer(DENIED_CODE),
         note: "会话密钥 + 会话主体；经 delivery_write 判项目成员（Submit）。导入权限与发布执行权限分开：\
@@ -4002,6 +4290,60 @@ pub struct DeliveryTargetFactsResponse {
     pub changed: bool,
     /// `true` 表示同一条命令的重放（幂等键命中），本次没有第二次写入。
     #[serde(default)]
+    pub replayed: bool,
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/delivery-tracking/{id}/signoffs（V16-T5 / 1.8 ①）
+// ---------------------------------------------------------------------------
+
+/// 设备签署入站请求（移动 Web 补证签收）。
+///
+/// `artifact_digest` 与 `revision` 是**设备看到的**那一版，不是宿主的判定输入：
+/// 宿主拿此刻目标的制品事实与跟踪项当前修订去比对，对不上就拒。让调用方直接声明
+/// 「我签的是当前版」，等于把验签交给签名的人。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliverySignoffRequest {
+    /// 目标定位（客户 × 环境 × 部署单元）。必须指向当前主体可见的目标。
+    pub target: TargetRef,
+    /// 设备标识。**自报值**：本仓没有配对表，宿主无法证明「这台设备属于这个主体」。
+    pub device_id: String,
+    /// 密钥标识。同样是自报值：没有密钥注册表，撤权状态也只能由设备自己说。
+    pub key_id: String,
+    /// 签名时看到的成果摘要。
+    pub artifact_digest: String,
+    /// 签名时看到的跟踪项修订号。
+    pub revision: u64,
+    /// 回执标识。同一次签署只有一条回执；重复提交走重放判定，不产生第二条。
+    pub receipt_id: String,
+    /// 签署时刻（毫秒）。缺省取宿主当前时刻——离线签署应显式带上设备时间，
+    /// 它与落库时刻的差是「离线了多久」的唯一线索。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_at_ms: Option<i64>,
+    /// 生物识别是否确认。取消即为不合格签名，不以「设备在场」代替。
+    pub biometric_confirmed: bool,
+    /// 设备自报的密钥撤权状态。宿主没有密钥注册表，这一格只作线索。
+    pub key_revoked: bool,
+}
+
+/// 一次签署的落库结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliverySignoffResponse {
+    pub signoff_id: String,
+    pub tracking_id: String,
+    pub target_id: String,
+    pub receipt_id: String,
+    /// 落库的修订号：恒等于签署时的跟踪项修订（不接受调用方另填一个）。
+    pub revision: u64,
+    pub artifact_digest: String,
+    pub device_id: String,
+    /// 发起签署的会话主体：宿主验过的那一格。
+    pub signed_by: String,
+    /// 签署时刻（RFC 3339）。
+    pub signed_at: String,
+    /// `true` 表示命中同一条回执的重放，本次没有第二次写入。
     pub replayed: bool,
 }
 
@@ -5913,6 +6255,43 @@ mod tests {
             Reply::Json { status, value } => (status, value),
             Reply::Upgrade { .. } => panic!("写操作产出的是普通响应"),
         }
+    }
+
+    /// 设备签署请求体。默认「配对过、生物识别确认、密钥未撤权、签的是甲」，
+    /// 各用例只改自己关心的那一格。
+    fn signoff_body(
+        customer_id: &str,
+        artifact_digest: &str,
+        revision: u64,
+        receipt_id: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "target": {"customer_id": customer_id, "environment": "prod"},
+            "device_id": "device-mobile-1",
+            "key_id": "key-t5",
+            "artifact_digest": artifact_digest,
+            "revision": revision,
+            "receipt_id": receipt_id,
+            "signed_at_ms": 6_000,
+            "biometric_confirmed": true,
+            "key_revoked": false
+        })
+    }
+
+    fn post_signoff(
+        server: &HostServer,
+        tracking_id: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), RouteError> {
+        record_tracking_signoff(
+            server,
+            post_endpoint(
+                &format!("/api/v1/delivery-tracking/{tracking_id}/signoffs"),
+                vec![("id", tracking_id.to_string())],
+                body,
+            ),
+        )
+        .map(json_of)
     }
 
     fn count_rows(port: &crate::store::read_port::StoreTrackingRead, table: &str) -> i64 {
@@ -8393,6 +8772,20 @@ mod tests {
         read_workbench_deliverable_detail(server, endpoint).map(|reply| json_of(reply).1)
     }
 
+    /// 在详情里按客户找目标。找不到就 panic 并打出整份详情——静默跳过会让
+    /// 「目标被裁掉了」看起来像「这条断言通过了」。
+    fn detail_target_of<'a>(
+        detail: &'a serde_json::Value,
+        customer: &str,
+    ) -> &'a serde_json::Value {
+        detail["targets"]
+            .as_array()
+            .expect("targets 是数组")
+            .iter()
+            .find(|target| target["target"]["customer_id"] == customer)
+            .unwrap_or_else(|| panic!("详情里缺 {customer}：{detail}"))
+    }
+
     // -----------------------------------------------------------------------
     // V16-T4：执行器完成、CI 通过、客户 A 仍运行旧版
     // -----------------------------------------------------------------------
@@ -8715,15 +9108,6 @@ mod tests {
         (server, port)
     }
 
-    /// 手机版的签署授权：配对、移动通道开着、查看与交办都授予。
-    fn v16_t5_device() -> crate::remote_delegation::DeviceGrant {
-        use crate::remote_delegation::{Channel, DeviceAction, DeviceGrant};
-        DeviceGrant::new("device-mobile-1", "user-dev", "project-1")
-            .with_device(&[DeviceAction::View, DeviceAction::Dispatch])
-            .with_user(&[DeviceAction::View, DeviceAction::Dispatch])
-            .with_channels(&[Channel::Mobile])
-    }
-
     /// 换一个宿主实例读同一份数据：不带上一个实例的任何会话状态。
     fn v16_t5_remount(
         port: &std::sync::Arc<crate::store::read_port::StoreTrackingRead>,
@@ -8743,8 +9127,7 @@ mod tests {
     #[test]
     fn v16_t5_mobile_signoff_survives_a_later_artifact_correction() {
         use crate::mobile_control::{
-            AcceptanceTarget, DeviceAcceptance, DeviceSignature, SignatureVerdict, issue_receipt,
-            recheck_prompt, verify_signature,
+            AcceptanceTarget, DeviceSignature, SignatureVerdict, recheck_prompt, verify_signature,
         };
 
         let (server, port) = v16_t5_mount();
@@ -8760,34 +9143,70 @@ mod tests {
         assert_eq!(b_before["verdict"], "covered", "签收前乙应已覆盖：{before}");
 
         // 手机补证：签的是「此刻这一版」——摘要取甲现场那份制品，修订号取跟踪项当前修订。
-        let signed_digest = "sha256:aaa".to_string();
-        let signed_revision = u32::try_from(before["version"].as_u64().expect("视图带修订号"))
-            .expect("修订号在 u32 内");
+        // 走 HTTP 写入口（1.8 ①）：此前这条链只在库层与用例里，生产路径没有调用点。
+        let signed_digest = "sha256:aaa";
+        let signed_revision = before["version"].as_u64().expect("视图带修订号");
+        let (status, signed) = post_signoff(
+            &server,
+            "tracking-1",
+            signoff_body("customer-a", signed_digest, signed_revision, "rcpt-t5-a"),
+        )
+        .expect("签署应受理");
+        assert_eq!(status, 200, "签署应成立：{signed}");
+        assert_eq!(signed["receipt_id"], "rcpt-t5-a");
+        assert_eq!(signed["replayed"], false, "首次签署不是重放：{signed}");
+        assert_eq!(
+            signed["revision"].as_u64(),
+            Some(signed_revision),
+            "落库的修订号必须是签署时那一版：{signed}"
+        );
+        assert_eq!(signed["artifact_digest"], signed_digest);
+        assert_eq!(
+            signed["signed_by"], "user-dev",
+            "「谁签的」是会话主体，不是设备自称：{signed}"
+        );
+        assert_eq!(
+            signed["signoff_id"], "so-rcpt-t5-a",
+            "主键由回执派生，重试落在同一行：{signed}"
+        );
+        let signed_revision = u32::try_from(signed_revision).expect("修订号在 u32 内");
+
+        // 同一层判据仍可在值层复核：签名绑的是这一版的摘要与修订号。
         let signature = DeviceSignature {
             device_id: "device-mobile-1".to_string(),
             key_id: "key-t5".to_string(),
-            artifact_digest: signed_digest.clone(),
+            artifact_digest: signed_digest.to_string(),
             revision: signed_revision,
             signed_at_ms: 6_000,
             biometric_confirmed: true,
             key_revoked: false,
         };
-        let signed_target = AcceptanceTarget {
-            artifact_digest: signed_digest.clone(),
-            revision: signed_revision,
-        };
-        let acceptance = crate::mobile_control::accept_from_device(
-            &v16_t5_device(),
-            &signature,
-            &signed_target,
-            "rcpt-t5-a",
+
+        // 读回：HTTP 详情里能看到这次签署，且修订与摘要都对得上签署时那一版。
+        let signed_detail = get_detail(&server, "tracking-1").expect("签收后详情应可读");
+        let signed_a = detail_target_of(&signed_detail, "customer-a");
+        let signed_entries = signed_a["signoffs"].as_array().expect("signoffs 是数组");
+        assert_eq!(
+            signed_entries.len(),
+            1,
+            "刚落库的签署应能从详情读回：{signed_a}"
         );
-        let receipt = match acceptance {
-            DeviceAcceptance::Accepted { receipt } => receipt,
-            other => panic!("签署应成立：{other:?}"),
-        };
-        assert_eq!(receipt.revision, signed_revision);
-        assert_eq!(receipt.artifact_digest, signed_digest);
+        assert_eq!(signed_entries[0]["receipt_id"], "rcpt-t5-a");
+        assert_eq!(
+            signed_entries[0]["revision"].as_u64(),
+            Some(u64::from(signed_revision)),
+            "读回的修订号必须是签署时那一版：{signed_a}"
+        );
+        assert_eq!(signed_entries[0]["artifact_digest"], "sha256:aaa");
+        assert_eq!(signed_entries[0]["applicability"], "current");
+        assert_eq!(
+            detail_target_of(&signed_detail, "customer-b")["signoffs"]
+                .as_array()
+                .expect("signoffs 是数组")
+                .len(),
+            0,
+            "乙没有签署，不得凭空出现一条"
+        );
 
         // 制品更正：甲那份被换成 rev-a2，且新制品还没有验证结论。
         port.with_store_mut(|store| {
@@ -8866,19 +9285,203 @@ mod tests {
             "提示必须要求重新核对：{}",
             recheck_prompt(&signature, &corrected_target)
         );
-        // 旧回执仍指向签署时那一版，不因更正被改写。
-        assert_eq!(receipt.revision, signed_revision);
-        assert_eq!(receipt.artifact_digest, "sha256:aaa");
-        // 重新签署新制品才生成新回执。
-        let resigned = DeviceSignature {
-            artifact_digest: "sha256:aaa2".to_string(),
-            signed_at_ms: 7_000,
-            ..signature.clone()
+        // 旧签名对新制品必须被拒——即便修订号没动。走同一个 HTTP 入口再签一次
+        // （换一个回执号）：宿主拿此刻事实比对，拒绝且零写入。
+        let stale = match post_signoff(
+            &server,
+            "tracking-1",
+            signoff_body(
+                "customer-a",
+                "sha256:aaa",
+                u64::from(current_revision),
+                "rcpt-t5-a3",
+            ),
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("旧摘要对不上此刻这一版，不得受理：{value}"),
         };
-        let renewed = issue_receipt(&resigned, &corrected_target, "rcpt-t5-a2")
-            .expect("重新签署新制品应成立");
-        assert_eq!(renewed.receipt_id, "rcpt-t5-a2");
-        assert_ne!(renewed.receipt_id, receipt.receipt_id);
+        assert_eq!(stale.status, 409, "旧制品上的签署是冲突，不是参数错误");
+        assert_eq!(
+            stale.code, "SIGNOFF_DIGEST_CHANGED",
+            "要指名「摘要变了」，而不是笼统拒绝"
+        );
+
+        // 落库的那一条也不因更正被改写，只是适用性变了：签的不是此刻这一版。
+        let corrected_detail = get_detail(&reconnected, "tracking-1").expect("更正后详情应可读");
+        let corrected_a = detail_target_of(&corrected_detail, "customer-a");
+        let kept_entries = corrected_a["signoffs"].as_array().expect("signoffs 是数组");
+        assert_eq!(kept_entries.len(), 1, "更正不改写签署历史：{corrected_a}");
+        assert_eq!(kept_entries[0]["receipt_id"], "rcpt-t5-a");
+        assert_eq!(
+            kept_entries[0]["revision"].as_u64(),
+            Some(u64::from(signed_revision)),
+            "历史里的修订号必须是签署时那一版：{corrected_a}"
+        );
+        assert_eq!(kept_entries[0]["artifact_digest"], "sha256:aaa");
+        assert_eq!(
+            kept_entries[0]["applicability"], "superseded",
+            "摘要已变，这条签署不再适用：{corrected_a}"
+        );
+
+        // 重新签署新制品才生成新回执——同样走 HTTP 入口。
+        let (status, renewed) = post_signoff(
+            &server,
+            "tracking-1",
+            signoff_body(
+                "customer-a",
+                "sha256:aaa2",
+                u64::from(current_revision),
+                "rcpt-t5-a2",
+            ),
+        )
+        .expect("重新签署新制品应成立");
+        assert_eq!(status, 200, "重签应受理：{renewed}");
+        assert_eq!(renewed["receipt_id"], "rcpt-t5-a2");
+        assert_eq!(renewed["artifact_digest"], "sha256:aaa2");
+        assert_eq!(renewed["replayed"], false);
+
+        // 重放：把最早那次签署原样再发一次。制品已经被更正，但那条签署**确实记下了**，
+        // 所以回 200 + `replayed`，而不是拿「摘要变了」让人以为没签上。
+        let (status, replay) = post_signoff(
+            &server,
+            "tracking-1",
+            signoff_body(
+                "customer-a",
+                "sha256:aaa",
+                u64::from(signed_revision),
+                "rcpt-t5-a",
+            ),
+        )
+        .expect("已登记的签署重放应受理");
+        assert_eq!(status, 200, "重放不是冲突：{replay}");
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["signoff_id"], "so-rcpt-t5-a");
+        assert_eq!(replay["artifact_digest"], "sha256:aaa");
+
+        // 同一个回执号换内容：既不能再写一条，也不能覆盖已有那条。
+        let mut conflicting = signoff_body(
+            "customer-a",
+            "sha256:aaa2",
+            u64::from(current_revision),
+            "rcpt-t5-a",
+        );
+        conflicting["device_id"] = serde_json::json!("device-mobile-2");
+        let conflict = match post_signoff(&server, "tracking-1", conflicting) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("同回执换内容不得受理：{value}"),
+        };
+        assert_eq!(conflict.status, 409);
+        assert_eq!(conflict.code, "SIGNOFF_RECEIPT_CONFLICT");
+
+        let resigned_detail = get_detail(&reconnected, "tracking-1").expect("重签后详情应可读");
+        let resigned_a = detail_target_of(&resigned_detail, "customer-a");
+        let resigned_entries = resigned_a["signoffs"].as_array().expect("signoffs 是数组");
+        assert_eq!(
+            resigned_entries.len(),
+            2,
+            "重签是追加，不是覆盖：{resigned_a}"
+        );
+        assert_eq!(resigned_entries[0]["receipt_id"], "rcpt-t5-a");
+        assert_eq!(resigned_entries[1]["receipt_id"], "rcpt-t5-a2");
+        assert_eq!(resigned_entries[1]["artifact_digest"], "sha256:aaa2");
+        assert_eq!(
+            resigned_entries[1]["applicability"], "current",
+            "新签署对上此刻这一版：{resigned_a}"
+        );
+    }
+
+    /// 设备签署入口把「签什么」「设备状态」「谁能签」分开拒，每一类给不同的稳定码，
+    /// 而且**一条都不写**。合成一个「签署被拒」会让调用方不知道该换版本、换密钥，
+    /// 还是该换主体。
+    #[test]
+    fn v16_t5_signoff_endpoint_gates_membership_and_device_facts() {
+        // 没有制品事实：这些观察不带摘要，签署没有可绑的对象。
+        let (server, port) = writable_correction_mount();
+        let err = match post_signoff(
+            &server,
+            "tracking-1",
+            signoff_body("customer-a", "sha256:aaa", 3, "rcpt-gate-1"),
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("没有制品事实不得受理：{value}"),
+        };
+        assert_eq!(err.status, 409, "缺事实是冲突而非参数错误");
+        assert_eq!(err.code, "SIGNOFF_NO_ARTIFACT_FACTS");
+        assert_eq!(count_rows(&port, "delivery_signoffs"), 0, "被拒不得留痕");
+
+        let (server, port) = v16_t5_mount();
+        let revision = get_json(&server, "tracking-1")["version"]
+            .as_u64()
+            .expect("视图带修订号");
+
+        let mut cancelled = signoff_body("customer-a", "sha256:aaa", revision, "rcpt-gate-2");
+        cancelled["biometric_confirmed"] = serde_json::json!(false);
+        let err = match post_signoff(&server, "tracking-1", cancelled) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("生物识别取消不得受理：{value}"),
+        };
+        assert_eq!(err.code, "SIGNOFF_BIOMETRIC_CANCELLED");
+
+        let mut revoked = signoff_body("customer-a", "sha256:aaa", revision, "rcpt-gate-3");
+        revoked["key_revoked"] = serde_json::json!(true);
+        let err = match post_signoff(&server, "tracking-1", revoked) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("密钥已撤不得受理：{value}"),
+        };
+        assert_eq!(err.code, "SIGNOFF_KEY_REVOKED");
+
+        let err = match post_signoff(
+            &server,
+            "tracking-1",
+            signoff_body("customer-a", "sha256:zzz", revision, "rcpt-gate-4"),
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("摘要对不上不得受理：{value}"),
+        };
+        assert_eq!(err.code, "SIGNOFF_DIGEST_CHANGED");
+
+        let err = match post_signoff(
+            &server,
+            "tracking-1",
+            signoff_body("customer-a", "sha256:aaa", revision + 1, "rcpt-gate-5"),
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("修订号对不上不得受理：{value}"),
+        };
+        assert_eq!(err.code, "SIGNOFF_REVISION_CHANGED");
+
+        // 目标不在三元组里：与不存在同答。
+        let err = match post_signoff(
+            &server,
+            "tracking-1",
+            signoff_body("customer-z", "sha256:aaa", revision, "rcpt-gate-6"),
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("不存在的目标不得受理：{value}"),
+        };
+        assert_eq!(err.status, 404);
+
+        // 客户协作者看得到客户甲的目标，但签署是内部动作：403，不写库。
+        let customer = bind_host("v16-t5-customer").with_writable_delivery(
+            port.clone(),
+            port.clone(),
+            actor("user-cust-a"),
+        );
+        let err = match post_signoff(
+            &customer,
+            "tracking-1",
+            signoff_body("customer-a", "sha256:aaa", revision, "rcpt-gate-7"),
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("客户协作者不得以内部身份签署：{value}"),
+        };
+        assert_eq!(err.status, 403, "看得见但不在这一档：{}", err.code);
+        assert_eq!(err.code, "BOD_SCOPE_DENIED");
+        assert_eq!(
+            count_rows(&port, "delivery_signoffs"),
+            0,
+            "七次拒绝一条都不该落库"
+        );
     }
 
     /// 6.5 判据一：同一制品被两个目标引用，三件事各自独立呈现。

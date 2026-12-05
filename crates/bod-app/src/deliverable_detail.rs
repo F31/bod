@@ -77,6 +77,9 @@ pub struct DetailRows {
     pub dispatches: Vec<DispatchRecord>,
     pub intents: Vec<IntentRecord>,
     pub corrections: Vec<CorrectionRecord>,
+    /// 设备签署历史（任务 1.8 ①）。空表示这一条跟踪项还没有人从设备签过，
+    /// 不表示「读不到」——读不到会以 `StageFactsError` 报 503。
+    pub signoffs: Vec<crate::store::signoff::SignoffRecord>,
 }
 
 // ---------------------------------------------------------------------------
@@ -102,6 +105,30 @@ pub struct TargetDetail {
     pub distribution: Option<TargetDistribution>,
     pub verification: TargetVerification,
     pub field: TargetField,
+    /// 设备签署历史，按签署时刻从早到晚。空数组表示还没人从设备签过这一目标。
+    ///
+    /// 为什么是**历史**而不只是「当前签署」：旧签署在制品被更正后仍然指向签署时
+    /// 那一版，这条信息恰恰是「要不要重新核对」的依据。只留最新一条，就等于
+    /// 用「最新那版签过了」覆盖「上一版也签过、但那版已作废」。
+    #[serde(default)]
+    pub signoffs: Vec<SignoffEntry>,
+}
+
+/// 一条设备签署。`revision` 与 `artifact_digest` 是签署时看到的两个值，缺一不可：
+/// 只存修订号会漏掉「制品被替换而修订号没动」那一类真实情况。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SignoffEntry {
+    pub receipt_id: String,
+    pub revision: u64,
+    pub artifact_digest: String,
+    pub device_id: String,
+    /// 发起签署的会话主体。设备与密钥是自报值，只有这一格是宿主验过的人。
+    pub signed_by: String,
+    /// 签署时刻（RFC 3339）。库层存毫秒，这里换算后输出。
+    pub signed_at: String,
+    /// `current` = 签的就是此刻这一版；`superseded` = 签的不是这一版（需要重新核对）。
+    pub applicability: Applicability,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -269,6 +296,7 @@ pub fn project(
     // 分发与对账都按 `target_id` 归属，而线上表示只带三元组身份。这里同时留一份
     // `target_id`，把「可见目标」这件事在内部说清楚——不靠身份反查猜。
     let mut visible_ids: Vec<&str> = Vec::new();
+    let current_revision = sources.view.tracking.resource_version.max(0) as u64;
     for (index, view) in sources.view.targets.iter().enumerate() {
         if container == ContainerRead::ByTarget
             && !crate::authorization::target_visible(
@@ -280,7 +308,13 @@ pub fn project(
             continue;
         }
         let facts_view = sources.facts.get(index);
-        targets.push(target_detail(view, facts_view, &sources.dispatches));
+        targets.push(target_detail(
+            view,
+            facts_view,
+            &sources.dispatches,
+            &sources.signoffs,
+            current_revision,
+        ));
         visible_ids.push(view.target.target_id.as_str());
     }
     if targets.is_empty() {
@@ -311,6 +345,8 @@ fn target_detail(
     view: &crate::delivery_tracking::TargetCoverageView,
     facts: Option<&TargetFactsView>,
     dispatches: &[DispatchRecord],
+    signoffs: &[crate::store::signoff::SignoffRecord],
+    current_revision: u64,
 ) -> TargetDetail {
     let target = TargetRef {
         customer_id: view.target.customer_id.clone(),
@@ -322,6 +358,32 @@ fn target_detail(
         .iter()
         .filter(|dispatch| dispatch.target_id == view.target.target_id)
         .max_by_key(|dispatch| (dispatch.accepted_at_ms, dispatch.dispatch_id.as_str()));
+    // 「此刻这一版」= 目标的当前制品摘要 + 跟踪项当前修订号。与 `verify_signature`
+    // 的 `AcceptanceTarget` 同一口径：摘要与修订号任一不等，旧签名就不成立，
+    // 所以适用性也按两者同时比对判。没有制品事实时一律 `superseded`——
+    // 「查不到当前是这一版」不能读成「就是这一版」。
+    let current_digest = facts.and_then(|facts| facts.artifact_digest.clone());
+    let target_signoffs = signoffs
+        .iter()
+        .filter(|record| record.target_id == view.target.target_id)
+        .map(|record| SignoffEntry {
+            receipt_id: record.receipt_id.clone(),
+            revision: u64::from(record.revision),
+            artifact_digest: record.artifact_digest.clone(),
+            device_id: record.device_id.clone(),
+            signed_by: record.signed_by.clone(),
+            signed_at: rfc3339_from_ms(record.signed_at_ms),
+            applicability: match current_digest.as_deref() {
+                Some(digest)
+                    if digest == record.artifact_digest
+                        && u64::from(record.revision) == current_revision =>
+                {
+                    Applicability::Current
+                }
+                _ => Applicability::Superseded,
+            },
+        })
+        .collect();
     TargetDetail {
         target,
         verdict: verdict_code(&view.verdict),
@@ -372,6 +434,7 @@ fn target_detail(
                     authorized: receipt.authorized,
                 }),
         },
+        signoffs: target_signoffs,
     }
 }
 

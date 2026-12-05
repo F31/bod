@@ -3,7 +3,7 @@
 // 漂移检查：`cargo xtask workbench-dto --check`（`xtask verify --stage P0` 的 [G-1c] 跑同一条）。
 // 字段名保持契约的 snake_case：前端不做驼峰转换，少一层映射就少一处漂移点。
 // 整数统一映射为 number：超过 2^53 的 uint64 会丢精度，不得在界面侧依赖精确相等。
-// 组件数：88。
+// 组件数：91。
 
 export type Applicability =
   | "current"
@@ -286,6 +286,31 @@ export interface DeliveryObservationResponse {
   replayed: boolean;
   target_id: string;
   version: number;
+}
+
+export interface DeliverySignoffRequest {
+  artifact_digest: string;
+  biometric_confirmed: boolean;
+  device_id: string;
+  key_id: string;
+  key_revoked: boolean;
+  receipt_id: string;
+  revision: number;
+  signed_at_ms?: number | null;
+  target: TargetRef;
+}
+
+export interface DeliverySignoffResponse {
+  artifact_digest: string;
+  device_id: string;
+  receipt_id: string;
+  replayed: boolean;
+  revision: number;
+  signed_at: string;
+  signed_by: string;
+  signoff_id: string;
+  target_id: string;
+  tracking_id: string;
 }
 
 export type DeliveryStatus =
@@ -622,6 +647,16 @@ export interface ShutdownResponse {
   stopping: boolean;
 }
 
+export interface SignoffEntry {
+  applicability: Applicability;
+  artifact_digest: string;
+  device_id: string;
+  receipt_id: string;
+  revision: number;
+  signed_at: string;
+  signed_by: string;
+}
+
 export interface SourceRef {
   connection_id: string;
   digest?: string | null;
@@ -649,6 +684,7 @@ export interface TargetDetail {
   distribution?: TargetDistribution | null;
   field: TargetField;
   reason?: string | null;
+  signoffs?: Array<SignoffEntry>;
   target: TargetRef;
   verdict: CoverageVerdictCode;
   verification: TargetVerification;

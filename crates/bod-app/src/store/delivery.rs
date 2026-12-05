@@ -566,12 +566,15 @@ pub(crate) fn delivery_detail_rows(
         });
     }
 
+    // 签署历史一次取全量，按目标分组交给投影。查询条数固定（+1），不按目标数增长。
+    let signoffs = super::signoff::signoffs_for(conn, company_id, tracking_id)?;
     Ok(Some(DetailRows {
         view,
         facts,
         dispatches,
         intents,
         corrections,
+        signoffs,
     }))
 }
 
