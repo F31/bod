@@ -81,6 +81,24 @@
 - 不改十二原则、切片放行顺序、ADR-0001/0011/0012/0013 效力；不引入 Tokio / Axum 或第二业务库。
 - 不归档 `s1-zero-agent-workbench`，不把它的出口读数改写为本 Change 的证据。
 
+### 本切片实测断点（2026-12-05，五项逐条实测确认无产品路径）
+
+以下五项在规格里是 MUST，缺的不是代码而是**产品事实源**：本仓只实现到内网子系统，
+没有外发通道、发布包抓包、客户签收存储与附件登记链路。按 P8/P9 归档先例收窄记在此处，
+不再在 `tasks.md` 里当作「待补的用例」反复推进。五项均有本轮实测证据
+（`docs/reports/v16-slice1-alignment.md` §34）：
+
+| # | 规格要求 | 实测断点 | 关闭条件 |
+|---|---|---|---|
+| 1 | 真实外发通道的「已送达」回执点亮（2.3 ③） | `outbox_status='confirmed'` 仅由真 `dispatch` 外调写出；而 `prepared+confirmed` 的意图不生成待决（`send_decision` 只对 `pending-review` / `reconciling` / `outbox=unknown` 生成），该格无产品入口可点亮 | 有真实渠道适配器后重新评估 |
+| 2 | 发布包级统计／诊断外联目的地抓包（1.1 / 1.2 / 1.3） | 发行包无外联统计代码，「零发送」只由代码路径缺席支持，不是包级读数 | 发行包引入统计 SDK 且可抓包 |
+| 3 | 客户验收回执存储与「客户签收」证据来源（2.6） | `ObservationKind` 仅 `deployment` / `rollback` / `manual-evidence` 三值；`parse_source_kind` 只认 `connector` / `manual` / `internal`；本仓无客户签收回执表 | 客户签收成为真实录入对象 |
+| 4 | 场景包附件引用登记（2.5） | 无 `attachments` 表；宿主 `references` 只是草稿 `references_json` 的字符串列表，无「上传完成→登记引用」链路 | 引入附件上传与登记事实源 |
+| 5 | 委任到期／`authority_epoch` 变更导致提交被拒（1.11 ①） | `admit_submit` 只走 `classify_access(access_record(...))`，**不读委任**；`authority_epoch` 推进在 P2 `manager_transfer`，未接 served 端点 | 提交判定接入委任与 epoch 校验 |
+
+以上五项**不阻塞**本 Change 其余任务，也不因本 Change 归档而升格为 Supported。
+第 2 项与 `Dependencies` 的「阻塞」条一致：PRIV-T1 本就依赖发行包可观测外联目的地。
+
 ## Dependencies
 
 - 前置：`openspec/config.yaml` 版本指针修订签署；`s1-zero-agent-workbench` 已归档事实（交付写路由、三屏、target-facts 主路径）作为代码基线。
