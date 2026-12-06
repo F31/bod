@@ -607,6 +607,9 @@ fn product_schemas_match_what_the_types_serialize() {
                 timeline: vec![],
                 timeline_headline: "待裁定，接续未开始".to_string(),
                 disposition: Some(DecisionDisposition::Manual),
+                // 3.1 前置：默认 `absent`——契约里必须有这个键，
+                // 否则「宿主查过没登记」在 DTO 上就无处表达。
+                context_refs: bod_app::context_refs::ContextRefView::absent(),
             }],
             total: 1,
         }),

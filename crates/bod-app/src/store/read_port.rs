@@ -166,6 +166,26 @@ impl TrackingRead for StoreTrackingRead {
         })
     }
 
+    /// 上下文引用（P2 任务 3.1 前置）。
+    ///
+    /// 读不出来时按「读不到」报 503，**不返回 `absent`**：把故障降级成「没登记」
+    /// 会让界面显示「这条没有引用」，而事实是「这次没读到」——与权限降级是同一个错。
+    fn context_refs(
+        &self,
+        company_id: &str,
+        subject_kind: &str,
+        subject_id: &str,
+    ) -> Result<crate::context_refs::ContextRefView, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .load_context_refs(company_id, subject_kind, subject_id)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "context_refs",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
     fn list_tracking(
         &self,
         company_id: &str,
@@ -220,6 +240,113 @@ impl TrackingRead for StoreTrackingRead {
                     group: "delivery_corrections",
                     detail: err.to_string(),
                 })
+        })
+    }
+
+    fn material_scope(
+        &self,
+        company_id: &str,
+        material_id: &str,
+    ) -> Result<Option<crate::material_disposal_api::MaterialScope>, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .material_scope(company_id, material_id)
+                .map(|row| {
+                    row.map(|(project_id, customer_ids)| {
+                        crate::material_disposal_api::MaterialScope {
+                            project_id,
+                            customer_ids,
+                        }
+                    })
+                })
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "material_scope",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
+    fn material_disposal_preview(
+        &self,
+        company_id: &str,
+        material_id: &str,
+        action: crate::material_disposal::DisposalAction,
+        viewer_principal_id: &str,
+        focus_target_id: &str,
+        now: i64,
+    ) -> Result<Option<crate::material_disposal::DisposalPreview>, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .preview_material_disposal(
+                    action,
+                    company_id,
+                    material_id,
+                    viewer_principal_id,
+                    focus_target_id,
+                    now,
+                )
+                .map(Some)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "material_disposal_preview",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
+    fn material_disposal_receipt(
+        &self,
+        company_id: &str,
+        disposal_id: &str,
+    ) -> Result<Option<crate::material_disposal::Receipt>, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .material_disposal_receipt(company_id, disposal_id)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "material_disposal_receipt",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
+    fn material_of_disposal(
+        &self,
+        company_id: &str,
+        disposal_id: &str,
+    ) -> Result<Option<String>, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .material_of_disposal(company_id, disposal_id)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "material_of_disposal",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
+    fn material_recovery_state(
+        &self,
+        company_id: &str,
+    ) -> Result<
+        (
+            bool,
+            Option<crate::store::material_disposal::RecoveryRunRow>,
+        ),
+        StageFactsError,
+    > {
+        self.with_store(|store| {
+            let runs = store.material_recovery_runs(company_id).map_err(|err| {
+                StageFactsError::Unreadable {
+                    group: "material_recovery_runs",
+                    detail: err.to_string(),
+                }
+            })?;
+            let open = store
+                .reads_open(company_id)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "material_recovery_state",
+                    detail: err.to_string(),
+                })?;
+            Ok((open, runs.into_iter().last()))
         })
     }
 }

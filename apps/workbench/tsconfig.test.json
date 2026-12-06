@@ -37,6 +37,8 @@
     "src/screen33.ts",
     "src/screen33.test.ts",
     "src/settings.ts",
-    "src/settings.test.ts"
+    "src/settings.test.ts",
+    "src/material.ts",
+    "src/material.test.ts"
   ]
 }

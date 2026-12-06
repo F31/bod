@@ -211,7 +211,11 @@ onUnmounted(() => {
         :initial-project="route.project"
         :target="route.target"
       />
-      <SettingsScreen v-else-if="route.entry === 'settings' && preview" :preview="preview" />
+      <SettingsScreen
+        v-else-if="route.entry === 'settings' && preview"
+        :preview="preview"
+        :client="client"
+      />
       <p v-else-if="route.entry === 'settings'" class="card inactive">
         正在读取诊断预览；本页只读取，不上传。
       </p>

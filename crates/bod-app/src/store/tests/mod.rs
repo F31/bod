@@ -7,6 +7,7 @@
 //! 「公共夹具」区。加用例时先找域、再加到对应文件——不要往本文件里塞测试。
 
 mod audit;
+mod context_refs;
 mod coordination_facts;
 mod correction;
 mod delegation;

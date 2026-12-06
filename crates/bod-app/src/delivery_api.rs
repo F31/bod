@@ -102,6 +102,20 @@ pub trait TrackingRead: Send + Sync {
         Ok(None)
     }
 
+    /// 一条对象的上下文引用（P2 任务 3.1 前置）。
+    ///
+    /// 默认返回 `absent`（宿主查过、没登记）：测试替身不必实现，而「没登记」与
+    /// 「登记了但读不懂」在界面上含义不同，所以给的是明确状态而不是一个空结构。
+    /// 这一条**不参与判定**——它只回答「这条东西引自哪儿」。
+    fn context_refs(
+        &self,
+        _company_id: &str,
+        _subject_kind: &str,
+        _subject_id: &str,
+    ) -> Result<crate::context_refs::ContextRefView, StageFactsError> {
+        Ok(crate::context_refs::ContextRefView::absent())
+    }
+
     /// 列出本公司跟踪项（有界）。默认空：测试替身不必实现列表。
     fn list_tracking(
         &self,
@@ -148,6 +162,60 @@ pub trait TrackingRead: Send + Sync {
         _principal: &crate::authorization::Principal,
     ) -> Result<ProjectResumeRead, StageFactsError> {
         Ok(ProjectResumeRead::NotFound)
+    }
+
+    // 材料处置（1.4 / 1.5）。默认实现都是「查过、没有」而不是空章：
+    // 测试替身不必实现，但真实宿主装上后读不到就是 404，不猜一个预览出来。
+    fn material_scope(
+        &self,
+        _company_id: &str,
+        _material_id: &str,
+    ) -> Result<Option<crate::material_disposal_api::MaterialScope>, StageFactsError> {
+        Ok(None)
+    }
+
+    fn material_disposal_preview(
+        &self,
+        _company_id: &str,
+        _material_id: &str,
+        _action: crate::material_disposal::DisposalAction,
+        _viewer_principal_id: &str,
+        _focus_target_id: &str,
+        _now_ms: i64,
+    ) -> Result<Option<crate::material_disposal::DisposalPreview>, StageFactsError> {
+        Ok(None)
+    }
+
+    fn material_disposal_receipt(
+        &self,
+        _company_id: &str,
+        _disposal_id: &str,
+    ) -> Result<Option<crate::material_disposal::Receipt>, StageFactsError> {
+        Ok(None)
+    }
+
+    /// 回执所属材料。与 `material_disposal_receipt` 分开读：回执按 disposal_id
+    /// 唯一，不按材料唯一，跨材料取回执必须在这里挡住。
+    fn material_of_disposal(
+        &self,
+        _company_id: &str,
+        _disposal_id: &str,
+    ) -> Result<Option<String>, StageFactsError> {
+        Ok(None)
+    }
+
+    /// 最近一次恢复批与当前对外读取闸门。从未恢复过视为开放，与库层同口径。
+    fn material_recovery_state(
+        &self,
+        _company_id: &str,
+    ) -> Result<
+        (
+            bool,
+            Option<crate::store::material_disposal::RecoveryRunRow>,
+        ),
+        StageFactsError,
+    > {
+        Ok((true, None))
     }
 }
 
@@ -341,6 +409,21 @@ pub trait TrackingWrite: Send + Sync {
         event: &crate::audit_log::AuditEvent,
         now_ms: i64,
     ) -> Result<i64, crate::store::StoreError>;
+
+    /// 材料处置三动作共用一个写入口。删除门禁在库层事务内重算，这里不预判。
+    fn dispose_material(
+        &self,
+        action: crate::material_disposal::DisposalAction,
+        command: &crate::store::material_disposal::DisposalCommand<'_>,
+        now_ms: i64,
+    ) -> Result<crate::store::material_disposal::DisposalOutcome, crate::store::StoreError>;
+
+    /// 恢复：全量重放台账，水位只决定能不能开读。
+    fn replay_material_disposals(
+        &self,
+        command: &crate::store::material_disposal::RecoveryCommand<'_>,
+        now_ms: i64,
+    ) -> Result<crate::store::material_disposal::RecoveryOutcome, crate::store::StoreError>;
 }
 
 impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
@@ -587,6 +670,43 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
     ) -> Result<i64, crate::store::StoreError> {
         // 一次性事务、与业务事务无关：`record_write_rejection` 自己开、自己提交。
         self.with_store_mut(|store| store.record_write_rejection(event, now_ms))
+    }
+
+    fn dispose_material(
+        &self,
+        action: crate::material_disposal::DisposalAction,
+        command: &crate::store::material_disposal::DisposalCommand<'_>,
+        now_ms: i64,
+    ) -> Result<crate::store::material_disposal::DisposalOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            let mut uow = store.transaction()?;
+            let outcome = match action {
+                crate::material_disposal::DisposalAction::RemoveReference => {
+                    uow.remove_material_reference(command, now_ms)
+                }
+                crate::material_disposal::DisposalAction::RevokeAccess => {
+                    uow.revoke_material_access(command, now_ms)
+                }
+                crate::material_disposal::DisposalAction::DeleteMaterial => {
+                    uow.delete_material(command, now_ms)
+                }
+            }?;
+            uow.commit()?;
+            Ok(outcome)
+        })
+    }
+
+    fn replay_material_disposals(
+        &self,
+        command: &crate::store::material_disposal::RecoveryCommand<'_>,
+        now_ms: i64,
+    ) -> Result<crate::store::material_disposal::RecoveryOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            let mut uow = store.transaction()?;
+            let outcome = uow.replay_material_disposals(command, now_ms)?;
+            uow.commit()?;
+            Ok(outcome)
+        })
     }
 }
 
@@ -1071,7 +1191,7 @@ fn load_decision_list(
     let corrections = reader
         .list_corrections(&actor.company_id)
         .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
-    let list = crate::workbench_ia::project_decisions(
+    let mut list = crate::workbench_ia::project_decisions(
         facts,
         &actor.principal,
         crate::workbench_ia::DecisionSources {
@@ -1084,6 +1204,29 @@ fn load_decision_list(
         project,
         is_served_decision_action,
     );
+    // P2 任务 3.1 前置：把上下文引用透传到列表。
+    //
+    // 这一版**不参与任何判定**——`project_decisions` 仍是纯函数，不看这些字段；
+    // 这里只补「这条待决引自哪儿」，让将来的启用切片有现成通道。
+    // 读不出来按 503 报，不降级成 `absent`：把「没读到」显示成「没登记」是另一种说假话。
+    for item in &mut list.items {
+        item.context_refs = reader
+            .context_refs(
+                &actor.company_id,
+                crate::context_refs::SUBJECT_DECISION,
+                &item.id,
+            )
+            .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+        // 判据②：读不懂的扩展不发放动作（回退只读）。
+        //
+        // 这一版五个字段确实不参与判定，但「更高版本写了什么」是本版本不知道的事——
+        // 新版本可能带着本版本不理解的约束。读不懂就不让人在它上面继续操作，
+        // 比照常发动作更保守：发出去的动作可能违反一条本版本根本没读到的规则。
+        // 只清动作、不改摘要与处置：那两项是事实，事实不因读不懂扩展而变。
+        if item.context_refs.requires_degrade() {
+            item.available_actions.clear();
+        }
+    }
     Ok(LoadedDecisions { views, list })
 }
 
@@ -1431,7 +1574,7 @@ fn nonempty_opt(value: &str) -> Option<String> {
     }
 }
 
-fn write_failed(err: crate::store::StoreError) -> RouteError {
+pub(crate) fn write_failed(err: crate::store::StoreError) -> RouteError {
     use crate::authorization::RecordRejection;
     use crate::delivery_link::LinkError;
     use crate::delivery_send::SendError;
@@ -3054,6 +3197,118 @@ static ROUTES: &[Route<HostServer>] = &[
             status: crate::http_router::Implementation::Served,
         },
         handler: read_diagnostic_preview,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/api/v1/privacy/materials/{id}/disposal-preview",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话主体 + 材料所属项目成员或绑定客户；预览装配阶段按客户裁剪。只读：不写台账、不开读闸门、不确认处置。",
+        contract: Contract {
+            summary: "读取材料处置前的影响预览与恢复闸门",
+            request: None,
+            query: &[
+                QueryParam {
+                    name: "action",
+                    description: "remove-reference / revoke-access / delete-material",
+                    required: true,
+                },
+                QueryParam {
+                    name: "target_id",
+                    description: "本次处置聚焦的目标；其他目标在装配阶段按权限裁剪",
+                    required: true,
+                },
+            ],
+            responses: &[ContractResponse::new(
+                200,
+                "逐项影响、四项计数与最近恢复批；不明的项保持不明",
+                Some(ContractBody::json(
+                    "MaterialDisposalPreviewView",
+                    crate::openapi::schema_of::<
+                        crate::material_disposal_api::MaterialDisposalPreviewView,
+                    >,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: crate::material_disposal_api::preview_disposal,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/privacy/materials/{id}/disposals",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "只认内部项目成员；客户协作者可读预览但不能执行。删除门禁在库层事务内重算，不信预览。",
+        contract: Contract {
+            summary: "执行材料处置三动作之一并冻结回执",
+            request: Some(ContractBody::json(
+                "MaterialDisposalRequest",
+                crate::openapi::schema_of::<crate::material_disposal_api::MaterialDisposalRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "处置结果与冻结回执；同一 disposal_id 重放只回读",
+                    Some(ContractBody::json(
+                        "MaterialDisposalResponse",
+                        crate::openapi::schema_of::<
+                            crate::material_disposal_api::MaterialDisposalResponse,
+                        >,
+                    )),
+                ),
+                ContractResponse::new(409, "同一处置号被换成另一个动作", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: crate::material_disposal_api::execute_disposal,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/api/v1/privacy/materials/{id}/disposals/{disposal_id}/receipt",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "与预览同口径授权，另查回执所属材料：跨材料取回执按 404 处理，不泄漏另一份材料的存在。",
+        contract: Contract {
+            summary: "读回一次处置的冻结回执",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "处置当时的逐项结论，重连后与首次一致",
+                // 组件名与 Rust 类型名刻意不同：`MaterialDisposalResponse` 内嵌的
+                // ReceiptView 会由 $defs 提升成同名组件，这里再用同名注册会撞车。
+                Some(ContractBody::json(
+                    "MaterialReceiptView",
+                    crate::openapi::schema_of::<crate::material_disposal_api::ReceiptView>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: crate::material_disposal_api::read_receipt,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/privacy/materials/{id}/recovery",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "内部项目成员且为发布操作人；水位不可确认时仍全量重放，但限制对外读取。",
+        contract: Contract {
+            summary: "重放处置台账并按备份水位决定读取闸门",
+            request: Some(ContractBody::json(
+                "MaterialRecoveryRequest",
+                crate::openapi::schema_of::<crate::material_disposal_api::MaterialRecoveryRequest>,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "重放条数、水位判定与读取闸门",
+                Some(ContractBody::json(
+                    "MaterialRecoveryResponse",
+                    crate::openapi::schema_of::<
+                        crate::material_disposal_api::MaterialRecoveryResponse,
+                    >,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: crate::material_disposal_api::recover_disposals,
     },
     Route {
         method: Method::Get,
@@ -6644,6 +6899,15 @@ mod tests {
     /// 只走草稿这一步。受理点取证要在「草稿已在、意图还没建」的中间态撤权，
     /// 所以「存草稿」与「发送」必须能分开调——复制一份草稿请求就成了第二条路径。
     fn draft_only(server: &HostServer) -> (String, u64, String) {
+        draft_with_text(server, "已修复")
+    }
+
+    /// 同一份草稿（同 target / purpose / 证据修订）换正文再存一次。
+    ///
+    /// 产品没有单独的「编辑草稿」端点：重复保存同一份草稿就是它的编辑方式，
+    /// 存储层据此在同一个 `draft_id` 上把 `revision` 加一。用它造「审签之后
+    /// 内容又被人改了」才是产品路径；直接改库里的修订号是测试替产品编事实。
+    fn draft_with_text(server: &HostServer, text: &str) -> (String, u64, String) {
         let (status, draft) = json_of(
             create_tracking_draft(
                 server,
@@ -6656,7 +6920,7 @@ mod tests {
                         "evidence_revision": "",
                         "references": [],
                         "gaps": [],
-                        "text": "已修复"
+                        "text": text
                     }),
                 ),
             )
@@ -7995,6 +8259,158 @@ mod tests {
         .map(json_of)
     }
 
+    /// P2 任务 3.1 前置：上下文引用透传到待决列表，**且不改变待决本身**。
+    ///
+    /// 这条同时是判据①的读数：装了扩展之后，基础事实（摘要 / 动作 / 处置 / 修订 /
+    /// 时间线）仍能照常交换——把 `context_refs` 摘掉，前后两版逐字相等。
+    #[test]
+    fn context_refs_are_passed_through_and_do_not_change_the_decision() {
+        use crate::context_refs::SUBJECT_DECISION;
+        use crate::store::context_refs::NewContextRefs;
+
+        let (server, port) = writable_list_mount("user-dev");
+        let before = get_list(&server, "/api/v1/workbench/decisions");
+        let item = before["items"][0].clone();
+        let decision_id = item["id"].as_str().expect("应有待决").to_string();
+        assert_eq!(
+            item["context_refs"]["state"], "absent",
+            "没登记时必须报「查过、没有」，不是一个空结构：{item}"
+        );
+        let mut baseline = item.clone();
+        baseline
+            .as_object_mut()
+            .expect("待决是对象")
+            .remove("context_refs");
+
+        port.with_store_mut(|store| {
+            store.record_context_refs(&NewContextRefs {
+                ref_id: "ctx-1",
+                company_id: "company-1",
+                project_id: "project-1",
+                subject_kind: SUBJECT_DECISION,
+                subject_id: &decision_id,
+                schema_version: 1,
+                columns: crate::context_refs::ContextRefColumns {
+                    decision_ref: "dec-1",
+                    mandate_ref: "mandate-9",
+                    session_ref: "",
+                    source_event_id: "evt-7",
+                    milestone: "ms-3",
+                },
+                written_at_ms: 2000,
+            })
+        })
+        .expect("登记应可写入");
+
+        let after = get_list(&server, "/api/v1/workbench/decisions");
+        let row = after["items"]
+            .as_array()
+            .expect("列表是数组")
+            .iter()
+            .find(|row| row["id"].as_str() == Some(decision_id.as_str()))
+            .cloned()
+            .expect("写入引用不该让待决消失");
+        assert_eq!(row["context_refs"]["state"], "present");
+        assert_eq!(row["context_refs"]["schema_version"], 1);
+        assert_eq!(row["context_refs"]["decision_ref"], "dec-1");
+        assert_eq!(row["context_refs"]["mandate_ref"], "mandate-9");
+        assert_eq!(row["context_refs"]["source_event_id"], "evt-7");
+        assert_eq!(row["context_refs"]["milestone"], "ms-3");
+        // 没给的项整个键都不出现：前端 `undefined` 才是「未知」。
+        assert!(
+            row["context_refs"]["session_ref"].is_null(),
+            "空串不该被写成空字符串：{}",
+            row["context_refs"]
+        );
+
+        let mut after_without = row.clone();
+        after_without
+            .as_object_mut()
+            .expect("待决是对象")
+            .remove("context_refs");
+        assert_eq!(
+            after_without, baseline,
+            "扩展引用不得改变待决的任何判定字段（摘要 / 动作 / 处置 / 修订 / 时间线）"
+        );
+
+        // 判据①的另一半：装了扩展之后，基础交换（人工补证）仍照常受理。
+        // 只比对列表的静态字段不够——「可交换」要真走一次写路径。
+        let expected = item["expected_revision"].as_str().expect("待决带预期修订");
+        let (status, reply) = post_decision(
+            &server,
+            &decision_id,
+            observe_decision_body(expected, "k-refs-still-works"),
+        )
+        .expect("装了上下文引用不该影响补证受理");
+        assert_eq!(status, 200, "补证应照常受理：{reply}");
+        assert_eq!(reply["replayed"], false);
+        assert_eq!(
+            reply["dispatched"], true,
+            "本次应真记了一笔；读不懂扩展与重放不是一回事：{reply}"
+        );
+    }
+
+    /// P2 任务 3.1 前置（判据②）：版本读不懂时，读面必须如实标出降级，不装作没有。
+    #[test]
+    fn future_context_schema_is_reported_as_unsupported_on_the_read_face() {
+        use crate::context_refs::{SUBJECT_DECISION, SUPPORTED_SCHEMA_VERSION};
+        use crate::store::context_refs::NewContextRefs;
+
+        let (server, port) = writable_list_mount("user-dev");
+        let before = get_list(&server, "/api/v1/workbench/decisions");
+        let item = before["items"][0].clone();
+        let decision_id = item["id"].as_str().expect("应有待决").to_string();
+
+        port.with_store_mut(|store| {
+            store.record_context_refs(&NewContextRefs {
+                ref_id: "ctx-future",
+                company_id: "company-1",
+                project_id: "project-1",
+                subject_kind: SUBJECT_DECISION,
+                subject_id: &decision_id,
+                schema_version: SUPPORTED_SCHEMA_VERSION + 1,
+                columns: crate::context_refs::ContextRefColumns {
+                    decision_ref: "dec-future",
+                    mandate_ref: "",
+                    session_ref: "",
+                    source_event_id: "",
+                    milestone: "",
+                },
+                written_at_ms: 2000,
+            })
+        })
+        .expect("更高版本仍可写入：写入方可能比读方新");
+
+        let after = get_list(&server, "/api/v1/workbench/decisions");
+        let row = after["items"]
+            .as_array()
+            .expect("列表是数组")
+            .iter()
+            .find(|row| row["id"].as_str() == Some(decision_id.as_str()))
+            .cloned()
+            .expect("待决应仍在列表里");
+        assert_eq!(
+            row["context_refs"]["state"], "unsupported",
+            "读不懂的版本必须显式标出，不能当作「没登记」或「已读通」：{row}"
+        );
+        assert_eq!(
+            row["context_refs"]["schema_version"],
+            SUPPORTED_SCHEMA_VERSION + 1
+        );
+        // 读不懂就不给字段值：给一半比不给更容易被当成完整记录。
+        assert!(row["context_refs"]["decision_ref"].is_null());
+        // 判据②：读不懂的扩展回退只读——不再发放任何动作。
+        // 只清动作：摘要与处置是事实，事实不因「读不懂扩展」而改变。
+        assert_eq!(
+            row["available_actions"],
+            serde_json::json!([]),
+            "读不懂的扩展必须让这一条退回只读，不能照常发放动作：{row}"
+        );
+        assert_eq!(row["disposition"], item["disposition"]);
+        assert_eq!(row["summary"], item["summary"]);
+        assert_eq!(row["expected_revision"], item["expected_revision"]);
+    }
+
     /// 4.3：预期修订过期回 409，观察与待决不改。
     #[test]
     fn workbench_decision_stale_revision_writes_nothing() {
@@ -8333,6 +8749,111 @@ mod tests {
         let after = get_list(&server, "/api/v1/workbench/decisions");
         assert_eq!(after["total"], 1, "并发提交不得新增待决：{after}");
         assert_eq!(after["items"][0]["id"], decision_id);
+    }
+
+    /// 1.6 第四条判据：旧批准不能随（被改过的）草稿自动提交。
+    ///
+    /// 审签那一刻记下的是「哪一版正文」（`text_revision`）与「哪一版证据」
+    /// （`evidence_revision`）。草稿被改之后这两个值都成了旧事实，拿它们去发，
+    /// 等于把没人复核过的内容当成已审内容送出去。三条判定都在真发送端点上验：
+    /// 旧正文修订 → `SEND_REVISION_MISMATCH`；正文已更新但拿另一版证据 → `SEND_EVIDENCE_MISMATCH`；
+    /// 两个值都对上当前版本才受理。
+    #[test]
+    fn v16_t1_stale_approval_cannot_ride_an_edited_draft() {
+        let dest = dest_dir();
+        let (server, port) = writable_dispatch_mount(&dest);
+
+        // 审签：记下这一版正文与证据。
+        let (draft_id, approved_revision, approved_evidence) = draft_only(&server);
+        assert_eq!(approved_revision, 1, "夹具变了：草稿起始修订应为 1");
+        assert_eq!(
+            approved_evidence, "obs-a",
+            "夹具变了：目标证据修订应是这条观察的标识"
+        );
+
+        // 另一处真实操作改了正文：同一 `draft_id`、同一证据、修订 +1。
+        let (edited_id, current_revision, current_evidence) =
+            draft_with_text(&server, "已修复，另附排查说明");
+        assert_eq!(edited_id, draft_id, "改正文应落在同一份草稿上");
+        assert_eq!(
+            current_revision,
+            approved_revision + 1,
+            "改正文必须推进草稿修订，否则「旧批准」无从区分"
+        );
+        assert_eq!(current_evidence, approved_evidence, "改正文不改证据修订");
+
+        let intents_before = count_rows(&port, "delivery_send_intents");
+        let receipts_before = count_rows(&port, "delivery_command_receipts");
+
+        // ① 旧正文修订：草稿已经到 `current_revision`，审签还停在 `approved_revision`。
+        let err = match send_draft_json(
+            &server,
+            &draft_id,
+            approved_revision,
+            &approved_evidence,
+            "k-stale-approval-text",
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("旧正文修订不得受理：{value}"),
+        };
+        assert_eq!(err.status, 409, "旧批准是冲突，不是参数错误");
+        assert_eq!(err.code, "SEND_REVISION_MISMATCH");
+
+        // ② 正文已是最新，但拿另一版证据来配：发送命令不能替调用方改这两项。
+        let err = match send_draft_json(
+            &server,
+            &draft_id,
+            current_revision,
+            "rev-not-reviewed",
+            "k-stale-approval-evidence",
+        ) {
+            Err(err) => err,
+            Ok((_, value)) => panic!("未审证据不得受理：{value}"),
+        };
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "SEND_EVIDENCE_MISMATCH");
+
+        // 两次拒绝都没有留下意图、没占幂等键、没有外写。
+        assert_eq!(
+            count_rows(&port, "delivery_send_intents"),
+            intents_before,
+            "被拒的发送不得建意图"
+        );
+        assert_eq!(
+            count_rows(&port, "delivery_command_receipts"),
+            receipts_before,
+            "被拒的发送不得占幂等键"
+        );
+        assert!(
+            dest_names(&dest).is_empty(),
+            "被拒时目的地必须零文件：{:?}",
+            dest_names(&dest)
+        );
+
+        // ③ 两个值都对上当前版本才受理——旧批准没有被悄悄补成新的。
+        let (status, sent) = send_draft_json(
+            &server,
+            &draft_id,
+            current_revision,
+            &approved_evidence,
+            "k-current-approval",
+        )
+        .expect("当前版本的审签应受理");
+        assert_eq!(status, 200, "{sent}");
+        assert_eq!(sent["draft_id"], draft_id);
+        assert_eq!(sent["text_revision"], current_revision);
+        assert_eq!(sent["evidence_revision"], approved_evidence);
+        assert_eq!(
+            count_rows(&port, "delivery_send_intents"),
+            intents_before + 1,
+            "只建一条意图"
+        );
+        assert!(
+            dest_names(&dest).is_empty(),
+            "受理只登记意图，不外写：{:?}",
+            dest_names(&dest)
+        );
+        let _ = std::fs::remove_dir_all(&dest);
     }
 
     /// 4.3：撤权后提交被拒，零写入。
@@ -10894,5 +11415,390 @@ mod action_rules {
             Some(&project()),
         );
         assert_eq!(allowed, vec![ACTION_LINK_SOURCE, ACTION_DRAFT, ACTION_SEND]);
+    }
+
+    // ------------------------------------------------ 1.4 / 1.5 材料处置 HTTP 面
+    //
+    // 这一组用例放在 action_rules 模块里，故意自带夹具：它要证明的是新端点
+    // 在**没有**上一组交付夹具的前提下也能成立——材料处置不依赖跟踪项。
+    use crate::host_handshake::HostServer;
+    use crate::http_router::{EndpointRequest, Reply};
+
+    fn config() -> crate::config::BodConfig {
+        let mut config = crate::config::BodConfig::default();
+        config.sqlite.busy_timeout_ms = 5_000;
+        config
+    }
+
+    fn actor(id: &str) -> crate::delivery_api::DeliveryActor {
+        crate::delivery_api::DeliveryActor {
+            company_id: "company-1".to_string(),
+            principal: crate::authorization::Principal {
+                id: crate::domain::DomainId::new(id),
+                kind: crate::authorization::PrincipalKind::User,
+                claimed_roles: Vec::new(),
+            },
+        }
+    }
+
+    fn post_endpoint(
+        path: &str,
+        params: Vec<(&'static str, String)>,
+        body: serde_json::Value,
+    ) -> EndpointRequest {
+        let mut request = crate::http_router::Request::new("POST", path);
+        request.body = body.to_string();
+        EndpointRequest { request, params }
+    }
+
+    fn json_of(reply: Reply) -> (u16, serde_json::Value) {
+        match reply {
+            Reply::Json { status, value } => (status, value),
+            Reply::Upgrade { .. } => panic!("处置端点不产出长连接"),
+        }
+    }
+
+    /// `Result::expect_err` 要求成功类型实现 Debug，而 `Reply` 持有不可 Debug 的
+    /// 长连接闭包。这里只需要「必须被拒」以及拒绝码，显式匹配更直接。
+    fn expect_route_error(
+        result: Result<Reply, crate::http_router::RouteError>,
+    ) -> crate::http_router::RouteError {
+        match result {
+            Err(err) => err,
+            Ok(_) => panic!("预期端点拒绝，实际返回了 200"),
+        }
+    }
+
+    /// 一份材料挂两个客户的目标，加一条共享访问；内部成员与发布操作人是 `user-dev`，
+    /// 客户协作者 `user-customer` 只绑定 `customer-a`。授权的四种形态都在同一夹具里。
+    fn material_mount(
+        principal: &str,
+    ) -> (
+        HostServer,
+        std::sync::Arc<crate::store::read_port::StoreTrackingRead>,
+    ) {
+        let store = crate::store::SqliteStore::in_memory(&config()).expect("内存库应可打开");
+        store
+            .execute_batch_for_test(
+                "INSERT INTO project_members (
+                     company_id, project_id, principal_id, kind, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'project-1', 'user-dev', 'user', 1, 1, 1000);
+                 INSERT INTO release_operators (
+                     company_id, principal_id, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'user-dev', 1, 1, 1000);
+                 INSERT INTO customer_bindings (
+                     company_id, principal_id, customer_id, revision, active, updated_at_ms)
+                 VALUES ('company-1', 'user-customer', 'customer-a', 1, 1, 1000);",
+            )
+            .expect("成员与绑定夹具应写入");
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store));
+        port.with_store_mut(|store| {
+            use crate::store::material_disposal::{AccessGrantRow, MaterialRow, ReferenceRow};
+            for (id, customer) in [("mat-1", ""), ("mat-2", "")] {
+                store.register_material(&MaterialRow {
+                    material_id: id,
+                    company_id: "company-1",
+                    project_id: "project-1",
+                    customer_id: customer,
+                    storage_ref: "sha256:abc",
+                    retain_until_ms: 0,
+                    created_at_ms: 1000,
+                })?;
+            }
+            for (id, target, customer) in [
+                ("ref-a", "target-a", "customer-a"),
+                ("ref-b", "target-b", "customer-b"),
+            ] {
+                store.attach_material_reference(&ReferenceRow {
+                    reference_id: id,
+                    company_id: "company-1",
+                    project_id: "project-1",
+                    target_id: target,
+                    material_id: "mat-1",
+                    customer_id: customer,
+                    added_by: "user-dev",
+                    added_at_ms: 1000,
+                })?;
+            }
+            store.grant_material_access(&AccessGrantRow {
+                grant_id: "grant-a",
+                company_id: "company-1",
+                material_id: "mat-1",
+                principal_id: "user-a",
+                granted_at_ms: 1000,
+            })
+        })
+        .expect("材料夹具应写入");
+        let descriptor = std::env::temp_dir().join(format!(
+            "bod-material-api-{}-{}-{}.json",
+            principal,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let server = HostServer::bind("127.0.0.1:0", &descriptor, 0)
+            .expect("应可绑定")
+            .with_writable_delivery(port.clone(), port.clone(), actor(principal));
+        (server, port)
+    }
+
+    fn material_get(path: &str, params: Vec<(&'static str, String)>) -> EndpointRequest {
+        EndpointRequest {
+            request: crate::http_router::Request::new("GET", path),
+            params,
+        }
+    }
+
+    fn preview_endpoint(action: &str, target: &str) -> EndpointRequest {
+        let mut request = crate::http_router::Request::new(
+            "GET",
+            &format!(
+                "/api/v1/privacy/materials/mat-1/disposal-preview?action={action}&target_id={target}"
+            ),
+        );
+        request
+            .headers
+            .push(("X-Test".to_string(), "1".to_string()));
+        EndpointRequest {
+            request,
+            params: vec![("id", "mat-1".to_string())],
+        }
+    }
+
+    fn disposal_body(action: &str, id: &str, target: &str, principal: &str) -> serde_json::Value {
+        serde_json::json!({
+            "action": action,
+            "target_id": target,
+            "principal_id": principal,
+            "disposal_id": id,
+            "reason": "人工确认处置",
+        })
+    }
+
+    #[test]
+    fn material_disposal_http_preview_is_read_only_and_three_actions_differ() {
+        let (server, port) = material_mount("user-dev");
+        let mut previews = Vec::new();
+        for action in ["remove-reference", "revoke-access", "delete-material"] {
+            let (status, body) = json_of(
+                crate::material_disposal_api::preview_disposal(
+                    &server,
+                    preview_endpoint(action, "target-a"),
+                )
+                .expect("预览应可读"),
+            );
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["action"], action);
+            previews.push(body);
+        }
+        assert_eq!(previews[0]["action_label"], "从目标移除引用");
+        assert_eq!(previews[1]["action_label"], "撤销共享访问");
+        assert_eq!(previews[2]["action_label"], "删除源材料");
+
+        // 删除才列缓存/索引，且「代码里没有」不是观测 —— 保持 unknown。
+        let delete_areas: Vec<&str> = previews[2]["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["area"].as_str().expect("area"))
+            .collect();
+        assert!(delete_areas.contains(&"cache") && delete_areas.contains(&"index"));
+        assert!(
+            previews[2]["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .any(|item| {
+                    item["clearance"] == "unknown" && item["clearance_label"] == "不明"
+                })
+        );
+        // 移除引用不涉及备份；把备份列进来等于给用户一份无关噪音。
+        let remove_areas: Vec<&str> = previews[0]["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["area"].as_str().expect("area"))
+            .collect();
+        assert!(!remove_areas.contains(&"backups"));
+
+        // 三次预览一次都没写台账，也没改读取闸门。
+        let ledger = port
+            .with_store_mut(|store| store.material_disposal_ledger("company-1", "mat-1"))
+            .expect("台账应可读");
+        assert!(ledger.is_empty(), "预览不得写台账");
+        assert_eq!(previews[0]["reads_open"], true);
+    }
+
+    #[test]
+    fn material_disposal_http_customer_scopes_the_preview_and_blocks_execution() {
+        let (server, _port) = material_mount("user-customer");
+        let (status, body) = json_of(
+            crate::material_disposal_api::preview_disposal(
+                &server,
+                preview_endpoint("remove-reference", "target-a"),
+            )
+            .expect("绑定客户可读预览"),
+        );
+        assert_eq!(status, 200, "{body}");
+        let other = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["area"] == "other-targets")
+            .expect("应有其他目标项");
+        assert_eq!(other["redacted"], true, "无权客户的名字必须被裁掉");
+        assert!(
+            !serde_json::to_string(other)
+                .expect("序列化")
+                .contains("target-b"),
+            "无权目标名不得出现在预览里：{other}"
+        );
+
+        let endpoint = post_endpoint(
+            "/api/v1/privacy/materials/mat-1/disposals",
+            vec![("id", "mat-1".to_string())],
+            disposal_body("remove-reference", "d-customer", "target-a", ""),
+        );
+        let err = expect_route_error(crate::material_disposal_api::execute_disposal(
+            &server, endpoint,
+        ));
+        assert_eq!(err.status, 403, "{err:?}");
+    }
+
+    #[test]
+    fn material_disposal_http_freezes_receipt_and_replay_writes_no_second_ledger() {
+        let (server, port) = material_mount("user-dev");
+        let endpoint = post_endpoint(
+            "/api/v1/privacy/materials/mat-1/disposals",
+            vec![("id", "mat-1".to_string())],
+            disposal_body("remove-reference", "d-1", "target-a", ""),
+        );
+        let (status, body) = json_of(
+            crate::material_disposal_api::execute_disposal(&server, endpoint).expect("处置应成功"),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["applied"], true);
+        assert_eq!(body["replayed"], false);
+        assert_eq!(body["receipt"]["outcome"], "applied");
+        assert_eq!(
+            body["receipt"]["items"].as_array().expect("回执项").len(),
+            3
+        );
+
+        let receipt_path = "/api/v1/privacy/materials/mat-1/disposals/d-1/receipt";
+        let (status, read_back) = json_of(
+            crate::material_disposal_api::read_receipt(
+                &server,
+                material_get(
+                    receipt_path,
+                    vec![
+                        ("id", "mat-1".to_string()),
+                        ("disposal_id", "d-1".to_string()),
+                    ],
+                ),
+            )
+            .expect("回执应可重连读回"),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(read_back, body["receipt"], "回执是冻结的，不是事后重算");
+
+        let replay = post_endpoint(
+            "/api/v1/privacy/materials/mat-1/disposals",
+            vec![("id", "mat-1".to_string())],
+            disposal_body("remove-reference", "d-1", "target-a", ""),
+        );
+        let (status, replayed) = json_of(
+            crate::material_disposal_api::execute_disposal(&server, replay)
+                .expect("重放应返回同一回执"),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(replayed["replayed"], true);
+        assert_eq!(replayed["applied"], false);
+        assert_eq!(replayed["receipt"], body["receipt"]);
+
+        // 同一处置号换成另一个动作：409，不能悄悄覆盖历史台账。
+        let conflict = post_endpoint(
+            "/api/v1/privacy/materials/mat-1/disposals",
+            vec![("id", "mat-1".to_string())],
+            disposal_body("revoke-access", "d-1", "", "user-a"),
+        );
+        let err = expect_route_error(crate::material_disposal_api::execute_disposal(
+            &server, conflict,
+        ));
+        assert_eq!(err.status, 409);
+
+        // 跨材料取回执：另一份材料有权限，但回执不属于它 → 404。
+        let cross = expect_route_error(crate::material_disposal_api::read_receipt(
+            &server,
+            material_get(
+                "/api/v1/privacy/materials/mat-2/disposals/d-1/receipt",
+                vec![
+                    ("id", "mat-2".to_string()),
+                    ("disposal_id", "d-1".to_string()),
+                ],
+            ),
+        ));
+        assert_eq!(cross.status, 404);
+
+        let ledger = port
+            .with_store_mut(|store| store.material_disposal_ledger("company-1", "mat-1"))
+            .expect("台账应可读");
+        assert_eq!(ledger.len(), 1, "重放不得写第二条台账");
+        assert_eq!(ledger[0].disposal_id, "d-1");
+    }
+
+    #[test]
+    fn material_disposal_http_recovery_gates_reads_on_the_watermark() {
+        let (server, port) = material_mount("user-dev");
+        let endpoint = post_endpoint(
+            "/api/v1/privacy/materials/mat-1/recovery",
+            vec![("id", "mat-1".to_string())],
+            serde_json::json!({"run_id": "run-1", "backup_through_ms": null}),
+        );
+        let (status, body) = json_of(
+            crate::material_disposal_api::recover_disposals(&server, endpoint).expect("恢复应执行"),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["watermark_known"], false);
+        assert_eq!(body["reads_open"], false, "水位不可确认就不能开放读取");
+
+        let (_, preview) = json_of(
+            crate::material_disposal_api::preview_disposal(
+                &server,
+                preview_endpoint("remove-reference", "target-a"),
+            )
+            .expect("预览应可读"),
+        );
+        assert_eq!(preview["reads_open"], false);
+        assert_eq!(preview["last_recovery"]["reads_state"], "restricted");
+
+        // 受限是全局闸门：未受本次处置影响的另一目标也一律关门。
+        let verdict = port
+            .with_store_mut(|store| {
+                store.material_read_verdict(&crate::store::material_disposal::ReadQuery {
+                    company_id: "company-1",
+                    principal_id: "user-dev",
+                    target_id: "target-b",
+                    material_id: "mat-1",
+                })
+            })
+            .expect("读权判定应成功");
+        assert!(!verdict.is_allowed(), "水位不明时任何目标都不得对外读");
+
+        // 水位可信的另一次恢复才重新开放；旧批次的 restricted 不能覆盖它。
+        let endpoint = post_endpoint(
+            "/api/v1/privacy/materials/mat-1/recovery",
+            vec![("id", "mat-1".to_string())],
+            serde_json::json!({"run_id": "run-2", "backup_through_ms": 2000}),
+        );
+        let (status, reopened) = json_of(
+            crate::material_disposal_api::recover_disposals(&server, endpoint)
+                .expect("第二次恢复应执行"),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(reopened["watermark_known"], true);
+        assert_eq!(reopened["reads_open"], true);
     }
 }

@@ -194,6 +194,50 @@ fn real_window_renders_three_screens_and_imports_an_assignment() {
         }
     }
 
+    // 2.1 + 3.1：证据段四行在真 DOM 里必须是真读数。
+    // 第三行「证明范围」读时间线已证实节点的 scope；第四行「上下文引用」读 3.1 前置，
+    // 夹具里没登记过，所以必须是「未登记（宿主查过，这条没有）」——已知事实，不标未知。
+    let evidence_rows = expanded["detail"]["evidence"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        evidence_rows.len() as u64,
+        rows * 4,
+        "证据段每条待决应有四行（摘要 / 修订 / 证明范围 / 上下文引用）：{expanded}"
+    );
+    for (index, line) in evidence_rows.iter().enumerate() {
+        match index % 4 {
+            2 => {
+                let text = line["text"].as_str().unwrap_or_default();
+                assert!(
+                    text.starts_with("证明范围"),
+                    "证据段第三行应当是证明范围：{line}"
+                );
+                assert!(
+                    line["unknown"].is_null(),
+                    "证明范围读了时间线里已证实节点的 scope，不该报未知：{line}"
+                );
+                assert!(
+                    !text.contains("列表未给出") && !text.contains("时间线里没有已证实的节点"),
+                    "证明范围不得写成「没给」：{line}"
+                );
+            }
+            3 => {
+                let text = line["text"].as_str().unwrap_or_default();
+                assert!(
+                    text.contains("上下文引用：未登记"),
+                    "夹具没登记引用，这一行必须说「查过、没有」：{line}"
+                );
+                assert!(
+                    line["unknown"].is_null(),
+                    "「查过、没有」是已知事实，不该标成未知：{line}"
+                );
+            }
+            _ => {}
+        }
+    }
+
     // CSP 在真窗口里真的挡住了页面里的内联脚本（此前只到「配置被接受」）。
     let csp = find("csp_blocks_inline_script");
     assert_eq!(csp["ok"], json!(true), "{csp}");
@@ -207,6 +251,50 @@ fn real_window_renders_three_screens_and_imports_an_assignment() {
     let leak = find("session_key_not_in_dom");
     assert_eq!(leak["ok"], json!(true), "{leak}");
     assert_eq!(leak["detail"]["key_present"], json!(false), "{leak}");
+
+    // 1.4/1.5 的设置页入口：真 DOM 里有处置区、只读预览入口与「尚未读取」提示；
+    // 没有预览时不得出现可确认的按钮（确认话术以「确认：」开头）。
+    let settings = find("settings_disposal_entry");
+    assert_eq!(settings["ok"], json!(true), "{settings}");
+    eprintln!("settings_disposal_entry: {}", settings["detail"]);
+    let headings = settings["detail"]["headings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        headings
+            .iter()
+            .any(|h| h.as_str().unwrap_or_default() == "材料处置"),
+        "设置页没有材料处置区：{settings}"
+    );
+    let buttons = settings["detail"]["buttons"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        buttons
+            .iter()
+            .any(|b| b.as_str().unwrap_or_default() == "读取影响预览"),
+        "没有只读预览入口：{settings}"
+    );
+    assert!(
+        !buttons
+            .iter()
+            .any(|b| b.as_str().unwrap_or_default().starts_with("确认：")),
+        "未读预览就出现确认按钮：{settings}"
+    );
+    let empty = settings["detail"]["empty"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(empty.len(), 1, "未读预览时应有一条诚实提示：{settings}");
+    assert!(
+        empty[0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("尚未读取预览"),
+        "提示没有说清当前状态：{settings}"
+    );
 }
 
 /// 切片 1 的完整提交链：导入 → 补证 → 草稿 → 提交意图。

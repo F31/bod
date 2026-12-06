@@ -553,11 +553,15 @@ mod tests {
         );
         assert_eq!(
             drifted.unwrap(),
-            93,
+            105,
             "组件数变了就说明契约换了，读数要一起更新\
-             （93 = 86 + V16-T1 的 DecisionRevisionConflict + 2.2 的 DecisionDisposition\
+             （105 = 86 + V16-T1 的 DecisionRevisionConflict + 2.2 的 DecisionDisposition\
              + 1.8 ① 的 SignoffEntry + 1.8 ① 写入口的 DeliverySignoffRequest / DeliverySignoffResponse\
-             + 2.3 的 TimelineNode / TimelineNodeState）"
+             + 2.3 的 TimelineNode / TimelineNodeState\
+             + 3.1 的 ContextRefView / ContextRefState\
+             + 1.4/1.5 的 MaterialDisposalPreviewView / ImpactItemView / ReceiptItemView\
+             / ReceiptView / MaterialReceiptView / RecoveryRunView / MaterialDisposalRequest\
+             / MaterialDisposalResponse / MaterialRecoveryRequest / MaterialRecoveryResponse）"
         );
     }
 

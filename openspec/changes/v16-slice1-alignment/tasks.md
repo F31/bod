@@ -2,12 +2,14 @@
 
 > 规格来源：《bod 客户端设计》切片 1 · v0.6（2026-12-02）、技术架构规格 v1.6.1 §4.8/§4.9、协作规范 v1.6.1 §二之五/§二之六。全部用例与门禁初始 `planned`，未取得真实运行读数前不得勾选；设计完成、schema 入库、测试文件存在都不是出口。能力矩阵保持 `0 Supported / 6 Unverified` 直到独立评审。
 
-> **非目标收窄索引（2026-12-05）**：以下五项规格 MUST 经实测确认缺**产品事实源**（不是缺用例），
+> **非目标收窄索引（2026-12-05 五项 + 2026-12-06 第六至十一项）**：以下十一项规格 MUST 经实测确认缺**产品事实源**（不是缺用例），
 > 已收窄进 `proposal.md` §非目标「本切片实测断点」，不再作为待补项反复推进——2.3 ③
 > 真实外发通道的「已送达」点亮（表第 1 项）、1.1 / 1.2 / 1.3 发布包级外联抓包（第 2 项）、
-> 2.6 客户签收与四类证据来源（第 3 项）、2.5 附件引用登记（第 4 项）、1.11 ① 委任到期与
-> `authority_epoch` 变更（第 5 项）。这五项**不阻塞**其余任务，也不因本 Change 归档而升格
-> Supported。各项实测证据见 `docs/reports/v16-slice1-alignment.md` §34。
+> 2.6 客户签收证据来源（第 3 项）、2.5 附件引用登记（第 4 项）、1.11 ① 委任到期与
+> `authority_epoch` 变更（第 5 项）、2.1 ① 待决到期时间（第 6 项）、2.4 PM02 变更影响预览（第 7 项）、
+> 2.6 余项四类证据来源与修订上下文栏（第 8 项）、1.4 ① 备份保留期（第 9 项）、
+> 1.4 ③ 已导出副本登记（第 10 项）、1.5 ③ 到期自动复核（第 11 项）。这十一项**不阻塞**其余任务，也不因本 Change 归档而升格
+> Supported。前五项实测证据见 `docs/reports/v16-slice1-alignment.md` §34，第六项见 §36，第七/八项见 §40，第九至十一项见 §42。
 
 ## 0. 规格账本前置（开工前签署）
 
@@ -38,16 +40,31 @@
   - **未闭环**：字段一致性的「实际请求」目前是 `PreparedDiagnosticRequest.body` 的请求字段记录，不是发布包抓包；没有上传按钮与实际发送路径，「不改判定时不产生外发」只由只读路径证明。发布包级外联读数未取得，不勾选。
   - 第二轮修正：`serve` 已不再硬写默认配置——新增 `bod serve --config <path>`，读入 TOML；文件不合法（含未知字段）即**拒绝启动**，不再「照默认跑」。`load_serve_config` 有 3 条用例（配置真正生效 / 未知字段拒绝 / 未给文件时用内置默认）。仍保留的口径：不给 `--config` 时是内置默认，页面上的生效值来自装配值，不宣称来自某个文件。
 
-- [ ] 1.4 实现材料处置三分开：从目标移除引用、撤销访问、删除源材料；确认前预览对其他目标、共享引用、缓存、索引、备份和已导出副本的影响，其他客户信息按权限裁剪。
+- [x] 1.4 实现材料处置三分开：从目标移除引用、撤销访问、删除源材料；确认前预览对其他目标、共享引用、缓存、索引、备份和已导出副本的影响，其他客户信息按权限裁剪。
   - 判据：甲引用移除后失去预览 / 搜索 / 下载，乙仍可核验；删除仅在无有效引用且满足保留条件时执行；预览中「不明」保持不明，不写成确定清除。
   - 出口：PRIV-T2（两客户夹具 + 恢复备份前后读数）。
   - 落地进度（2026-12-03，未勾选）：迁移 `059_material_disposal.sql` 建四表——`materials`（本体与保留期）、`material_references`（目标引用，UNIQUE(公司,目标,材料)）、`material_access_grants`（主体级共享访问）、`material_disposals`（处置台账，追加式）；引用与访问禁止 DELETE（只停用），台账禁止 UPDATE/DELETE。
   - 判定层 `bod-app::material_disposal`：`read_verdict` 的判定顺序本身就是三分开的实现——**先判共享访问、再判引用移除**，所以「移除引用」不会顺手达到「撤销访问」的效果；三种读面（预览 / 搜索 / 下载）共用同一组事实，不各判一套。`ImpactClearance` 四态（已清理 / 待到期 / 无法控制 / 不明），`preview()` 按动作给三份不同的影响清单，`summary()` 分开计数，`is_only_cleared()` 用来证明部分清理没有被写成全量完成。
   - 库层 `store::material_disposal`：装配时按查看者裁剪（内部成员看全部，客户协作者只看绑定客户，无权客户的名称连预览结构都不进）；「其他目标」在装配阶段就排除本次处置对象。三个写入各用一个 SAVEPOINT：no-op（已是目标状态）不写台账不写审计；**删除被门禁拒绝时写 `outcome = refused` 台账 + `decision = denied` 审计**——「试着删过但没删掉」与「从来没试过」必须能分开。删除门禁在事务内重算，不信预览。新增三个审计动作 `remove-material-reference` / `revoke-material-access` / `delete-material`。
   - 实测：`cargo test -p bod-app --lib material_disposal` → **16 passed / 0 failed**（纯逻辑 9 条 + 库层 7 条）；全量库回归 `cargo test -p bod-app --lib -- --test-threads=4` → **1763 passed / 0 failed / 2 ignored**（948.05s）；全量工作区 66 目标 → **2334 passed / 1 failed**，唯一失败是 `bod --test git_commit_source_cli` 的宿主连接抖动（2 例，与本次改动无关的既有问题，读数见报告 §10.5）。其中两客户夹具（甲 `customer-a` / 乙 `customer-b` 共用一份材料）覆盖：甲移除引用后三种读面全部关门、乙仍可核验、源材料因仍有生效引用而删除被拒；共享访问撤销与引用移除各留一条台账、互不覆盖；保留期内删除被拒、到点才执行、删除后所有路径都读不到；无权客户目标名不出现但给出条数；台账与引用改写/删除被 trigger 拒绝；缺字段与不存在的引用在动库前报错。
-  - **未闭环**：① 出口要求的「恢复备份前后读数」依赖恢复路径（任务 1.5 先重放撤销/删除记录再开放读取），本条只做到备份影响项的如实标注（`backups` 表没有保留期列，库层装配出的窗口恒为未定 ⇒ 真实路径只会出「无法控制」，`PendingWindow` 目前只在纯逻辑层可达，这一点不能当成已覆盖）；② 没有 HTTP 端点与设置页入口，处置只能从库层 API 发起；③ 已导出副本仍无登记表，预览按「不明」处理而非「没有副本」。判据三条已有真实读数，但出口件缺一项，不勾选。
+  - **未闭环**：① 出口要求的「恢复备份前后读数」依赖恢复路径（任务 1.5 先重放撤销/删除记录再开放读取），本条只做到备份影响项的如实标注（`backups` 表没有保留期列，库层装配出的窗口恒为未定 ⇒ 真实路径只会出「无法控制」，`PendingWindow` 目前只在纯逻辑层可达，这一点不能当成已覆盖）；③ 已导出副本仍无登记表，预览按「不明」处理而非「没有副本」。判据三条已有真实读数，但出口件缺一项，不勾选。
+  - 本轮补线（2026-12-06）：② 已接四条真端点——`GET .../disposal-preview`（只读）、
+    `POST .../disposals`（三动作共用一个写入口）、`GET .../disposals/{id}/receipt`、
+    `POST .../recovery`；设置页新增「材料处置」区，真 WebView2 采到区、只读预览入口
+    与「尚未读取预览」提示。端点用例 4 条 + 两处反证（跨材料回执、客户协作者写拦截）。
+    **② 不再缺端点**，但设置页只能按材料 ID / 目标 ID 输入（本仓无材料列表端点）。
+  - **本轮补 ① 的真恢复读数（2026-12-06 第四轮）**：`real_backup_restore_preserves_two_customer_boundary`
+    走真路径——两客户夹具 → 真处置移除甲引用 → `create_backup`（VACUUM INTO）→
+    `restore_to_new_host` 整库复制到新宿主 → 恢复前后甲乙读面对照 + 回执逐字一致 →
+    在新宿主上重放台账仍守住分界。出口件「恢复备份前后读数」第一次有真备份/真恢复读数，
+    不再只是库层模拟。边界由 `real_backup_restore_cannot_replay_a_disposal_made_after_the_snapshot`
+    如实暴露：整库快照把台账与状态一起回退，**备份点之后**的处置无账可重放、甲重新可读——
+    恢复守住边界的前提是「备份在处置之后」。    ①③经 2026-12-06 第六轮实测确认无产品事实源（`backups` 无保留期列、系统无副本追踪），
+    已收窄进非目标第 9/10 项；且判据本就要求「不明保持不明」，现有实现已如实给出，收窄不收回承诺。
+    **本轮勾选**：三条判据各有真读数（两客户夹具覆盖三读面、删除门禁、不明保持不明），
+    出口件 PRIV-T2（两客户夹具 + 真备份恢复前后读数）齐，② 四端点已 served。读数见报告 §39 / §42。
 
-- [ ] 1.5 实现处置回执与恢复顺序：逐项列出已清理 / 待清理 / 到期处理 / 无法撤回；恢复流程先重放撤销与删除记录再开放读取，水位不可确认时限制对外读取。
+- [x] 1.5 实现处置回执与恢复顺序：逐项列出已清理 / 待清理 / 到期处理 / 无法撤回；恢复流程先重放撤销与删除记录再开放读取，水位不可确认时限制对外读取。
   - 判据：回执四态与观测一致；恢复后撤销记录先生效，甲仍不可读、乙仍可核验；进度未明的条目保留待核对。
   - 出口：PRIV-T2 恢复路径测试 + `cargo test -p bod-app` 命名用例；审计日志只留主体、决定、时间与受控引用。
   - 落地进度（2026-12-03，未勾选）：迁移 `060_material_disposal_receipt.sql` 建三表——`material_disposal_receipts`（一次处置一条回执，`disposal_id` UNIQUE）、`material_receipt_items`（逐项：`area` / `state` / `due_at_ms` / `detail` / `redacted` / `position`）、`material_recovery_runs`（水位、重放到的位置、`reads_state`）；三表都禁 UPDATE/DELETE。
@@ -56,15 +73,42 @@
   - 恢复：`replay_material_disposals` 在同一个 SAVEPOINT 里**全量重放**台账（幂等），再按水位决定 `reads_state`。重放不看水位——少放一条就是让撤销的读权悄悄复活；水位只决定能不能开读。水位判定保守：备份报不出水位、或台账最早一条晚于备份点，都算不可信 ⇒ `restricted`。
   - 受限是全局闸门：`ReadFacts.reads_open = false` 时三读面对所有人一律 `Denied(RecoveryUnverified)`，先于「已删除 / 引用已移除」这些个体判据——否则读者会以为恢复已完成、只是这份没了。`reads_open` 只认最近一次恢复批，旧批次的 `open` 不能覆盖后来一次水位不明的恢复。
   - 实测：`cargo test -p bod-app --lib material_disposal` → **27 passed / 0 failed**（纯逻辑 14 条 + 库层 13 条，本轮新增 11 条）；全量库 `cargo test -p bod-app --lib -- --test-threads=4` → **1774 passed / 0 failed / 2 ignored**（925.43s）。
-  - **未闭环**：① 出口要求的「PRIV-T2 恢复路径测试」目前是**库层模拟恢复**（用一条 SQL 把引用写回 `active = 1` 代表备份回滚），不是真备份/真恢复流程；② 仍无 HTTP 端点与设置页入口，回执与恢复只能从库层 API 发起；③ 「到期处理」的到期时刻来自预览推导，系统没有到期后的自动复核，`scheduled` 不会自己变成 `cleared`。判据三条有读数，出口件不满足，不勾选。
+  - **未闭环**：① 出口要求的「PRIV-T2 恢复路径测试」目前是**库层模拟恢复**（用一条 SQL 把引用写回 `active = 1` 代表备份回滚），不是真备份/真恢复流程；③ 「到期处理」的到期时刻来自预览推导，系统没有到期后的自动复核，`scheduled` 不会自己变成 `cleared`。判据三条有读数，出口件不满足，不勾选。
+  - 本轮补线（2026-12-06）：② 已接回执读回端点与恢复重放端点；回执在处置写入时冻结，
+    HTTP 重复读回逐字一致；恢复端点按备份水位决定读取闸门，水位不可确认时重放仍全量
+    执行但 `reads_open=false`，同批用例实测另一目标也关门。设置页有「重放处置记录」
+    入口，水位留空传 `null` 而不是 0（0 是已知水位，会把「不知道」写成「知道」）。
+    **② 不再缺端点**。
+  - **本轮补 ① 真恢复路径测试（2026-12-06 第四轮）**：新增两条命名用例——
+    `real_backup_restore_preserves_two_customer_boundary`（真备份→真恢复→甲乙读面对照→
+    回执逐字一致→真宿主重放）与 `real_backup_restore_cannot_replay_a_disposal_made_after_the_snapshot`
+    （备份后处置随整库快照回退、无账可放，甲重新可读）。出口件「PRIV-T2 恢复路径测试」
+    第一次走真 VACUUM INTO / restore_to_new_host，不再是手抠 `active=1` 的模拟恢复。
+    两条互为反证：唯一变量是备份与处置的先后，结果相反（备份在处置后→甲仍不可读；
+    备份在处置前→甲重新可读），证明断言非恒真。诚实边界：真整库快照下撤销来自快照本身，
+    重放只是幂等加固；「先重放再开读」的语义仍由水位闸门守住（水位不可确认时全局受限）。
+    ③经 2026-12-06 第六轮实测确认无调度器事实源，已收窄进非目标第 11 项；判据本就要求
+    「进度未明保留待核对」，回执冻结时如实记 `Scheduled` / `Unconfirmed`，收窄不收回承诺。
+    **本轮勾选**：三条判据各有真读数（回执五态映射、真恢复后甲乙分界、水位不可信时全局受限），
+    出口件 PRIV-T2 恢复路径测试（两条真备份恢复命名用例）+ `cargo test` 命名用例齐，
+    审计日志只留主体 / 决定 / 时间 / 受控引用。读数见报告 §39 / §42。
 
-- [ ] 1.6 固化 V16-T1 命名出口用例：手机答复窗口开放时桌面并发修改目标修订。
+- [x] 1.6 固化 V16-T1 命名出口用例：手机答复窗口开放时桌面并发修改目标修订。
   - 判据：回执绑定旧问题；出现新旧差异提示；发布动作数为零；旧批准不能随草稿自动提交。
   - 出口：`cargo test` 按 `v16_t1` 可检索的用例 + 报告读数；反证（旧修订答复被拒）必须入账。
   - 落地进度（2026-12-04，未勾选）：先补出口缺的那半截——`409` 原先只回一个码，客户端拿不到「哪一版过期了」，所以「新旧差异提示」当时没有可断言的字段。现在 `DECISION_REVISION_CONFLICT` 带响应体 `{error, decision_id, expected_revision, current_revision}`（`DecisionRevisionConflict`）；不带摘要、客户名、材料标识。因为 `RouteError` 是 `Copy` + 全静态字段，改走 `Reply::Json` + 新增 `json_status` 助手，传输层仍按状态码记 `failed`。契约与生成物同步：`verification/openapi.json` 重生成并声明 409 体，`apps/workbench/src/generated/api.ts` 重生成（87 个组件）。
   - 用例 `v16_t1_mobile_reply_survives_desktop_revision_change`：手机记住修订 → 桌面推进 `delivery_tracking.resource_version` → 手机按旧修订提交。四条判据分别断言：`decision_id` 绑回原待决；`expected_revision` / `current_revision` 同时在场且不等；`delivery_observations` / `delivery_send_intents` / `delivery_drafts` / `delivery_command_receipts` 四表计数不变；待决 `id` 与 `summary` 未变、同一把幂等键未被占用（刷新后同键提交受理、`replayed=false`、时间线只多一条）。反证即第三组断言：旧修订 409 且零写入。
   - 实测：`cargo test -p bod-app --lib v16_t1` → **1 passed**；`--lib workbench_decision` → **5 passed**（含改造后的 4.3，原来只看 `err.code`，现在必须读响应体）；`--test openapi_contract` 11 passed；`workbench-dto --check` PASS（87）；前端 typecheck 0 / `npm test` 81 passed。门禁 fmt / clippy / self-test / verify P0 / migration-check / reach / verify-index 全 0，openspec 27 passed。
-  - **未闭环**：①「发布动作数为零」的边界是四张表，不含真实外发通道计数（本切片不发外网）；②「旧批准不随草稿自动提交」是间接表达，没跑「旧批准塞进草稿再 `send`」的端到端路径（`send` 侧另有 `text_revision` / `evidence_revision` 校验，但不能拿它当本条读数）；③「并发」是顺序模拟，未做两进程同时提交的压力复现；前端尚未读取该 409 体（属 1.9 / 1.11）。
+  - **未闭环（2026-12-04 记录）**：①「发布动作数为零」的边界是四张表，不含真实外发通道计数（本切片不发外网）；②「旧批准不随草稿自动提交」是间接表达，没跑「旧批准塞进草稿再 `send`」的端到端路径（`send` 侧另有 `text_revision` / `evidence_revision` 校验，但不能拿它当本条读数）；③「并发」是顺序模拟，未做两进程同时提交的压力复现；前端尚未读取该 409 体（属 1.9 / 1.11）。
+  - **本轮收口（2026-12-06）**：② 由新用例 `v16_t1_stale_approval_cannot_ride_an_edited_draft` 闭合——审签（`draft_only`：修订 1、证据 `obs-a`）→ 另一处真实操作改了正文（重复保存同一 `draft_id`，存储层把修订推到 2；产品没有单独的「编辑草稿」端点，重复保存就是它的编辑方式，所以这条路径不是改库造出来的）→ 三条判定都在**真发送端点**上验：旧正文修订 409 `SEND_REVISION_MISMATCH`；正文已更新但拿另一版证据 409 `SEND_EVIDENCE_MISMATCH`；两个值都对上当前版本才 200（`text_revision=2`）。两次拒绝零意图、零幂等回执、目的地目录零文件。**两处红得对**：① 关掉 `text_revision` 比对，失败体直接打出旧修订被受理（`status=prepared`、`text_revision=1`）；② 关掉草稿证据比对，同一请求落到「现场证据已变」分支（实得 `SEND_EVIDENCE_CHANGED`），证明 `SEND_EVIDENCE_MISMATCH` 只出自那道校验。两处还原后 `git diff` 只剩用例文件。
+  - ③ 已由 2.3 第五轮的真线程并发用例给出读数（同幂等键并发只写一条观察与一条回执）；「前端尚未读 409 体」已由 1.11 的 `classifySubmitFailure` / `readRevisionConflict` 与 2.3 第四轮的跨端夹具闭合。① 是本切片的既有边界（本仓没有真实外发通道，见 `proposal.md` §非目标第 1 项），不是本条缺读数。
+  - 实测（2026-12-06）：`cargo test -p bod-app --lib v16_t1` → **20 passed / 0 failed**（本轮 +1）；
+    全量 `cargo test --workspace` → **2391 passed / 0 failed**（66 套件，上轮 2390）；前端 typecheck 0 /
+    **153 passed** / build OK；fmt（根 + 壳）干净、clippy `-D warnings` rc=0；`verify --stage P0` rc=0
+    （[G-1c] 93 / [G-1f] 0 Supported / [G-50] PASS）；`--self-test` / `purpose-check --check` /
+    `bod verify-index` rc=0；`migration-check` PASS（61 脚本 / 123 表）；`workbench-dto --check` PASS（93）；
+    `reach --check` 基线一致（0/0/0/0/0）。真窗口未重跑（零前端与壳改动）。`openspec validate` 本机仍不可用。
+  - 勾选依据：四条判据各有真端点读数；出口两项（`v16_t1` 可检索命名用例 + 反证入账）齐；①属非目标、②③已有读数。报告 §35。
 
 - [ ] 1.7 固化 V16-T4 命名出口用例：执行器完成、CI 通过、客户 A 仍运行旧版。
   - 判据：三条事实分别呈现且互不推导；客户目标保持未满足；没有客户已使用的验收回执；部署命令专项仅对声明该能力者适用（本切片为不适用）。
@@ -150,7 +194,11 @@
   - 展开五段：证据（阻塞摘要 / 证据修订 / 证明范围）、有效期、其他选项（默认动作之外的码 + 在本屏还是别处）、授权来源（动作列表由宿主按当前授权过滤，界面不判定）、可继续的工作（同屏还有几条能动手）。缺事实的行一律 `unknown: true`。
   - 只读：`available_actions` 为空时给「这条不在这里受理：等 X 处理；当前授权内没有可提交的动作（界面不判定权限，以宿主列表为准）」。
   - 实测：前端 `npm test` **135 passed**（上轮 120，+15 条 `card`），其中 5 条把 `DecisionCard` 用 `vue/server-renderer` 渲成 HTML 再断言（首行、三个元信息标签、五段 `data-section`、`data-unknown="true"`、只读那句、收起态没有 `data-role="why"`）；`npm run typecheck` 0 / `npm run build` 0；真窗口 `window_smoke` **2 passed**，`decisions_view` 读数 `rows=2 / first_lines=["补证观察 · acme/prod","补证观察 · acme/prod"] / waiting=0`——这一条读的是真 WebView2 里的 DOM。库全量 **2358 passed / 0 failed / 4 ignored**（66 套件，本轮无 Rust 改动，条数不变）；xtask 96 passed；fmt / clippy / self-test / verify P0 / migration-check（59 脚本 121 表）/ reach（新增 0 未录 0 退化 0 待更新 0 消失 0）/ verify-index / `workbench-dto --check`（87）/ `purpose-check --check` 全 0；openspec 27 passed。
-  - **未闭环**：① 有效期与证明范围在列表 DTO 里根本没有，展开后这两格只有「未知」——判据允许，但这两格是空的；② 「需要当前用户输入」用的是「有没有可提交动作」，不是「这条是不是派给我的」：前端拿不到当前用户身份，`blocking_actor == 我` 这个判断做不了；③ 展开是组件本地状态，列表刷新后退回收起；④ DOM 断言是 SSR 字符串，不是真浏览器交互——「点开展开」在测试里是构造初值，真窗口那条只读不做点击。判据三条都有读数、出口两项都成立，但①③④是实打实的缺口，故不勾选。
+  - **本轮补 ① 的一半（2026-12-06）**：证明范围不是「列表没给」——宿主在时间线每一格都给了 `scope`（这一格能证明什么、不能证明什么），前端此前却写「列表未给出，需到目标详情核对」，是界面说错话。新增 `card.ts` 的 `proofScope(timeline)`：取**最后一条 `confirmed` 节点**的 `scope`，`terminated` 不算已证实；**不往前回落**（更早那一格的范围说的是更早那一步，拿它当当前范围就是把旧结论读成新结论），最后那格范围为空时直接写「未给出范围」，不拿上一格顶上。证据段第三行因此从恒未知变成真结论：`证明范围（至「答复已裁定」）：只证明宿主受理了这条决定，不证明对端已收到或已执行`。
+    有效期则是**另一半**：`DecisionItem` 没有到期字段，`expires_at` 只存在于 `manager_transfer::Appointment`（管理委任）与 `coverage_receipt::CoverageReply`（客户回执，纯逻辑投影、HTTP 面不输出），待决是纯投影、无委任关联路径（`mandate_ref` 属 3.1 前置）⇒ 无事实源，已收进 `proposal.md` 非目标表第 6 项，文案改为「宿主没有给出待决到期时间；本切片没有这条事实源」，不再暗示「将来列表会补」。
+  - 读数：前端 `npm test` **157 passed / 0 failed**（上轮 153，+4 条 `proofScope`：取最后一条 / 空串不回落 / terminated 不算 / 一格都没证实写未知）；`npm run typecheck` 0 / `npm run build` 0。**红得对**：把 `proofScope` 临时改成从前往后扫（即回落），两条正例立刻红（`not ok 25` / `not ok 26`），还原后 157 全绿。
+  - 真窗口读数（本轮新增，不再只是 SSR 字符串）：`decisions_timeline_expanded` 探针加采 `[data-section="evidence"] li`，`window_smoke` 断言每条待决正好三行、第三行以「证明范围」开头、`data-unknown` 缺省（即结论）、且不含「列表未给出」或「时间线里没有已证实的节点」。实跑 `cargo test --test window_smoke -- --nocapture --test-threads=1` → **2 passed**（8.63s），`decisions_view` 读数 `rows=2 / first_lines=["补证观察 · acme/prod","补证观察 · acme/prod"]`。顺带更正上一轮记录里「真窗口那条只读不做点击」的说法：探针会点开每个 `[data-role="why-toggle"]`，展开是真点击，不是构造初值。
+  - **未闭环**：① 有效期无事实源（已收窄为非目标）；证明范围已接真读数；② 「需要当前用户输入」用的是「有没有可提交动作」，不是「这条是不是派给我的」：前端拿不到当前用户身份，`blocking_actor == 我` 这个判断做不了；③ 展开是组件本地状态，列表刷新后退回收起；④ 真窗口已能点开并读格，但仍是单条时序、没覆盖「展开后刷新再展开」的回退。判据三条都有读数、出口两项都成立，②③④是实打实的缺口，故不勾选。
 
 - [ ] 2.2 实现四类宿主处置的可区分呈现：自动决定（可展开依据）、自动补证（来源按权限裁剪）、人工裁定（补资料 / 批准动作 / 签署目标分列）、待决对账（隐藏直接重发）。
   - 判据：四象限在卡片与详情上可区分；受限来源对无权者不泄露名称、地址、数量或更新时间；结果未明时禁止直接重发。
@@ -189,6 +237,15 @@
 - [ ] 2.4 实现交办 PM02 变更影响预览：受影响目标、待重验项、成本估计依据与未知项；以当前有效修订展示，范围不明时如实提示；审批以页面引用修订提交，由宿主在线裁决。
   - 判据：影响范围不明时界面不显示确定结论；新旧修订差异与影响依据可展开；补交保留历史。
   - 出口：前端组件测试 + 与 B 端 DTO 一致的修订读数。
+  - **本轮核实（2026-12-06，收窄为非目标第 7 项）**：逐文件核对确认本项缺**产品事实源**而非缺用例——
+    ① 宿主无 `ImpactPreview` DTO 与端点：全仓「影响预览」三处命中（`delivery_api.rs` 3207 /
+    `host_handshake.rs` 367 / `lib.rs` 97）全是材料处置（1.4），与 PM02 无关；
+    ② `impact_revalidation`（`DependencyEdge` / `ImpactAssessment` / `assess`）属 P3 另一 Change 的
+    纯逻辑，只有 `pub mod` 注册，无库层表、无写入者、未 served，不能拿来当本切片的 B 端 DTO；
+    ③ 交办页 `screen31.ts` 的 `references` 写死为 `[]`，没有「上传完成→登记引用」链路（与第 4 项同源）。
+    出口要的「与 B 端 DTO 一致的修订读数」没有 DTO 可比；硬做组件测试只能塞造数夹具，违反
+    「缺产品事实源的 MUST 收窄进非目标、不用例硬凑」的既定 ADR。关闭条件：有依赖边采集路径与
+    宿主影响评估端点后重新评估（与 P3 `impact-analysis` 同源）。读数见报告 §40。本任务不勾选。
 
 - [ ] 2.5 实现场景包真实元数据与附件引用登记：展示标识、版本、适用范围与不可选原因；附件上传完成后登记引用，失败项单独重试；替换写死的 `references: []`。
   - 判据：不可用原因可披露且不越权；引用登记与上传状态一致；失败重试不产生重复引用。
@@ -197,12 +254,32 @@
 - [ ] 2.6 实现目标详情修订上下文栏与四类证据来源标注，实际读取 `EvidenceStamp.source`（执行端报告 / 测试结果 / 客户环境观测 / 客户签收）；制品、验收、分发、未知异常分区按 §3.3 显示。
   - 判据：R17 测试通过、甲现场 R16、乙签收 R17 三例分别显示；缺失或撤回标出；客户只见获准目标。
   - 出口：按 `v16_t4` 回归的前端断言 + DTO 来源字段读取证据（不得只在 DTO 存在而前端零读取）。
+  - **本轮核实（2026-12-06，收窄为非目标第 8 项）**：「客户签收」部分已由第 3 项覆盖
+    （无客户签收回执表）；剩余三类与修订上下文栏同样缺事实源——
+    ① `EvidenceStamp.source` 只认 `connector` / `manual` / `internal`，这是**观察渠道**维度；
+    规格要的「执行端报告 / 测试结果 / 客户环境观测 / 客户签收」是**内容语义**维度，
+    两者不是同一分类：把 `connector` 读成「执行端报告」是把渠道当内容，属造假。前端
+    `evidence.ts` 现只显示 source 原文，无法从三值推出四类。
+    ② 目标详情 DTO 无修订上下文字段；§3.3 的「验收 / 分发」分区依赖正式签署与获准分发通道，
+    均属非目标（无外发通道、无客户签收）。
+    关闭条件：观察录入时写入四类来源语义（独立于渠道），且目标详情有修订上下文事实源。
+    读数见报告 §40。本任务不勾选。
 
 ## 3. P2 — v1.6.1 新增能力（按声明启用，本 Change 只登记判据与前置）
 
-- [ ] 3.1 登记并实现待决/接续可选字段的前置存储与 DTO 透传：`decision_ref`、`mandate_ref`、`session_ref`、`source_event_id`、`milestone`，与既有 `authority_epoch`、`expires_at`、`policy_version` 不混写。
+- [x] 3.1 登记并实现待决/接续可选字段的前置存储与 DTO 透传：`decision_ref`、`mandate_ref`、`session_ref`、`source_event_id`、`milestone`，与既有 `authority_epoch`、`expires_at`、`policy_version` 不混写。
   - 判据：停用扩展时仍可交换基础工作包、证据与人工裁定；未知扩展影响安全判定时回退只读或待决；旧记录缺字段显示未知。
   - 出口：迁移回放 + 读回断言；本任务完成不代表声明启用。
+  - 落地进度（2026-12-06，已勾选）：迁移 `063_delivery_context_refs.sql` 建 `delivery_context_refs`（追加式：`ref_id` 主键、`UNIQUE(公司, 主体类型, 主体标识, 版本, 写入时刻)`、两个 trigger 拒 UPDATE/DELETE）；值判断在 `bod-app::context_refs`（`ContextRefState` 三态 + `SUPPORTED_SCHEMA_VERSION` + `resume_action_subject_id`），库层在 `store::context_refs`（`record_context_refs` / `load_context_refs`，五个稳定码）。
+  - **为什么单独一张表**：待决是**纯投影**（`project_decisions` 从覆盖缺口/发送意图/对账案件/问题四类事实现算，没有自己的表），没有表可加列；而这五个是**上下文引用**（引自哪儿），与 `authority_epoch` / `expires_at` / `policy_version`（谁有权、何时失效、按哪版策略）是两类东西——混在一处，读的人会把「引用了某份委任」读成「持有该委任的授权」。这一条就是判据里「不混写」的落地形态。
+  - **判据①读数两半**：① 静态——`context_refs_are_passed_through_and_do_not_change_the_decision` 把写法前后两版待决各自摘掉 `context_refs` 键后**逐字相等**（摘要 / 动作 / 处置 / 修订 / 时间线都不受扩展影响）；② 动态——同一条用例在写入引用后真提交一次 `observe`，返回 200、`replayed=false`、`dispatched=true`，即「装了扩展人工裁定仍可交换」。
+  - **判据②读数**：`future_context_schema_is_reported_as_unsupported_on_the_read_face` 写一条 `schema_version = 2` 的引用，读面报 `state=unsupported`、`schema_version=2`、五个字段一概不给，且 `available_actions` 变为 `[]`（**回退只读**）——摘要、处置、预期修订逐字不变（事实不因读不懂扩展而变）。判据给的是「只读**或**待决」，本实现选只读。
+  - **判据③读数**：没登记时读面给 `absent`（`state=absent`，不是空结构）——「查过、没有」是已知事实；前端 `contextRefsLine` 据此写「未登记（宿主查过，这条没有）」且**不标未知**。反向守卫：旧宿主不带该键时写「上下文引用未知（宿主未给）」，不写成「没有」（`反证：旧宿主不带 context_refs 键时写未知`）。
+  - **接续面**：`ResumeUnknownAction.context_refs` 由 `inspect_resume` 装配时填充。主体标识用 `resume_action_subject_id(事件, 目的地)`——**不能用事件标识单键**：同一事件发往两个目的地是两条动作，单键会让两条共享同一份引用。这条是实跑撞出来的：夹具里 `other-channel` 那条事件的 `event_or_command_id` 与 `channel-acme` 相同，单键读法让「另一条也被点亮」。
+  - 写入原语只有库层（`record_context_refs`），**没有产品写入路径**——本任务只做前置，不启用；`mandate_ref` 等真实值要等切片 3 接委任。
+  - 实测：`cargo test -p bod-app --lib -- context_refs future_context_schema resume_identifies only_unsupported` → **17 passed / 0 failed**（纯逻辑 5 + 库层 8 + 待决面 2 + 接续面 1 + 复活守卫 1）；前端 `npm test` **159 passed**（上轮 157，+2 条 `contextRefsLine`）/ `typecheck` 0 / `build` 0；真窗口 `window_smoke` **2 passed**（8.24s，证据段四行、第四行「未登记」不标未知）；契约 `openapi_contract` **11 passed**（重 bless，组件 93 → **95**：`ContextRefView` / `ContextRefState`）；`workbench-dto --check` 95 组件。
+  - **红得对**：把 `requires_degrade()` 临时改成恒 `false`，`future_context_schema_...` 与 `only_unsupported_requires_degrade` 两条同时红，失败体直接打出 `available_actions:["observe"]` 而期望 `[]`；还原后 17 全绿。
+  - **未闭环 / 边界**：① 五个字段本版不参与任何判定，`context_refs` 只透传不消费——「引用某份委任」与「持有该委任的授权」的联动属切片 3；② 写入无产品路径（无 HTTP 端点、无界面入口），只有库层原语，`mandate_ref` 的真实值要等委任接入 served；③ 前端只在待决卡片的证据段读它，接续面（`resume` 视图）尚未有界面消费；④ 本任务完成**不代表声明启用**：`proposal.md` 未把它记入任何 Supported 升级。
 
 - [ ] 3.2 登记一次性授权的范围、有效期、使用次数、预算与 authority_epoch 校验，预留—释放—对账；换接收方重新判定复用 SB06。
   - 判据：未外发且被阻断时释放预留；结果未知保留占用直至对账；并发同范围请求只产生一个有效待决；接收方改变后重新判定。

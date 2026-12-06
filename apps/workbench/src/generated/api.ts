@@ -3,7 +3,7 @@
 // 漂移检查：`cargo xtask workbench-dto --check`（`xtask verify --stage P0` 的 [G-1c] 跑同一条）。
 // 字段名保持契约的 snake_case：前端不做驼峰转换，少一层映射就少一处漂移点。
 // 整数统一映射为 number：超过 2^53 的 uint64 会丢精度，不得在界面侧依赖精确相等。
-// 组件数：93。
+// 组件数：105。
 
 export type Applicability =
   | "current"
@@ -37,6 +37,21 @@ export type AssignmentKind =
 export interface AssignmentList {
   items: Array<AssignmentItem>;
   total: number;
+}
+
+export type ContextRefState =
+  | "absent"
+  | "present"
+  | "unsupported";
+
+export interface ContextRefView {
+  decision_ref?: string | null;
+  mandate_ref?: string | null;
+  milestone?: string | null;
+  schema_version?: number | null;
+  session_ref?: string | null;
+  source_event_id?: string | null;
+  state: ContextRefState;
 }
 
 export type CorrectionCoverage =
@@ -80,6 +95,7 @@ export type DecisionDisposition = string;
 export interface DecisionItem {
   available_actions: Array<string>;
   blocking_actor: string;
+  context_refs: ContextRefView;
   customer_id?: string | null;
   disposition?: DecisionDisposition | null;
   environment?: string | null;
@@ -557,10 +573,79 @@ export interface HealthResponse {
   protocol: string;
 }
 
+export interface ImpactItemView {
+  area: string;
+  clearance: string;
+  clearance_label: string;
+  detail: string;
+  due_at_ms?: number | null;
+  label: string;
+  redacted: boolean;
+}
+
 export interface InstallationReceiptView {
   at: string;
   authorized: boolean;
   by: string;
+}
+
+export interface MaterialDisposalPreviewView {
+  action: string;
+  action_label: string;
+  blockers: Array<string>;
+  cleared: number;
+  items: Array<ImpactItemView>;
+  last_recovery?: RecoveryRunView | null;
+  material_id: string;
+  pending: number;
+  reads_open: boolean;
+  uncontrolled: number;
+  unknown: number;
+}
+
+export interface MaterialDisposalRequest {
+  action: string;
+  disposal_id: string;
+  principal_id: string;
+  reason: string;
+  target_id: string;
+}
+
+export interface MaterialDisposalResponse {
+  action: string;
+  applied: boolean;
+  disposal_id: string;
+  note: string;
+  receipt: ReceiptView;
+  record_id?: string | null;
+  replayed: boolean;
+}
+
+export interface MaterialReceiptView {
+  action: string;
+  cleared: number;
+  irreversible: number;
+  items: Array<ReceiptItemView>;
+  observed_at_ms: number;
+  outcome: string;
+  outcome_label: string;
+  pending: number;
+  scheduled: number;
+  unconfirmed: number;
+}
+
+export interface MaterialRecoveryRequest {
+  backup_through_ms?: number | null;
+  run_id: string;
+}
+
+export interface MaterialRecoveryResponse {
+  note: string;
+  reads_open: boolean;
+  replayed_count: number;
+  replayed_through_ms: number;
+  run_id: string;
+  watermark_known: boolean;
 }
 
 export type ObservationKind =
@@ -579,6 +664,40 @@ export interface PrincipalChangeResponse {
 export interface ProjectMemberRequest {
   principal_id: string;
   principal_kind?: string | null;
+}
+
+export interface ReceiptItemView {
+  area: string;
+  detail: string;
+  due_at_ms?: number | null;
+  label: string;
+  redacted: boolean;
+  state: string;
+  state_label: string;
+}
+
+export interface ReceiptView {
+  action: string;
+  cleared: number;
+  irreversible: number;
+  items: Array<ReceiptItemView>;
+  observed_at_ms: number;
+  outcome: string;
+  outcome_label: string;
+  pending: number;
+  scheduled: number;
+  unconfirmed: number;
+}
+
+export interface RecoveryRunView {
+  actor_id: string;
+  backup_through_ms: number;
+  opened_at_ms: number;
+  reads_state: string;
+  replayed_count: number;
+  replayed_through_ms: number;
+  run_id: string;
+  watermark_known: boolean;
 }
 
 export interface ReleaseOperatorRequest {
@@ -612,6 +731,7 @@ export interface ResumeSnapshot {
 
 export interface ResumeUnknownAction {
   attempts: number;
+  context_refs: ContextRefView;
   destination_id: string;
   event_or_command_id: string;
   project_id?: string | null;

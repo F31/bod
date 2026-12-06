@@ -252,7 +252,7 @@ fn migration_creates_all_d1_tables() {
         )
         .expect("应能查询表目录");
     assert_eq!(
-        count, 123,
+        count, 124,
         "应创建 9 张 D1 + 3 张 D2 + 4 张 D3 + 6 张 D4 + 10 张 D5 + 5 张 D6 + 12 张 P2 表 \
              + 1 张审计表 + 3 张交付跟踪表（016）+ 4 张来源表（017：身份/候选/修订/观察关联）\
              + 2 张去重表（018：命令回执/来源关系）\
@@ -296,7 +296,8 @@ fn migration_creates_all_d1_tables() {
              + 4 张材料处置表（059：materials / material_references / material_access_grants / material_disposals）\
              + 3 张处置回执与恢复表（060：material_disposal_receipts / material_receipt_items / material_recovery_runs）\
              + 1 张设备签署表（061：delivery_signoffs）\
-             + 1 张人工拒绝表（062：delivery_rejections）"
+             + 1 张人工拒绝表（062：delivery_rejections）\
+             + 1 张上下文引用表（063：delivery_context_refs）"
     );
 }
 
@@ -382,7 +383,12 @@ fn concurrent_conditional_update_only_one_succeeds() {
         uow.commit().unwrap();
     }
 
-    // 屏障放在拿写锁之前：BEGIN IMMEDIATE 会串行化，抢锁失败也是合法的非成功结果。
+    // 屏障放在「连接已建立、写锁还没拿」这一步：这条用例要测的是**并发条件更新**，
+    // 不是**并发打开**。两个线程同时 open 同一个库时，其中一个会撞上「应用迁移期间
+    // 文件暂时不可写」（`attempt to write a readonly database`）——那是 SQLite 的打开
+    // 竞态，与条件更新的语义无关。063 新增一个迁移脚本之后 open 的写窗口变长，
+    // 这条用例因此在全量并发下偶发红（单跑 3 次全绿，见报告 §37.7）。
+    // 把 barrier 移到 open 之后：两个线程仍在同一时刻抢写锁，断言一条没改。
     let barrier = Arc::new(Barrier::new(2));
     let results: Vec<bool> = thread::scope(|scope| {
         let handles: Vec<_> = (0..2)
@@ -391,11 +397,11 @@ fn concurrent_conditional_update_only_one_succeeds() {
                 let cfg = cfg.clone();
                 let barrier = Arc::clone(&barrier);
                 scope.spawn(move || {
-                    barrier.wait();
                     let mut store = match SqliteStore::open(&path, &cfg) {
                         Ok(store) => store,
                         Err(err) => panic!("连接失败: {err}"),
                     };
+                    barrier.wait();
                     let uow = match store.transaction() {
                         Ok(uow) => uow,
                         // 写锁竞争失败：不成功，但不视为测试错误。

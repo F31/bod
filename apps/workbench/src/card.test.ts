@@ -19,6 +19,7 @@ import {
   decisionCard,
   defaultAction,
   groupNotes,
+  proofScope,
   splitByNeed,
 } from "./card.js";
 import { DecisionCard } from "./cardview.js";
@@ -45,6 +46,8 @@ function coverage(overrides: Partial<DecisionItem> = {}): DecisionItem {
     revision: "rev-9",
     disposition: "manual",
     timeline: [],
+    // 3.1 前置：待决条目现在必带上下文引用；夹具默认「查过、没有」。
+    context_refs: { state: "absent" },
     timeline_headline: "待裁定，接续未开始",
     ...overrides,
   };
@@ -63,6 +66,8 @@ function question(overrides: Partial<DecisionItem> = {}): DecisionItem {
     expected_revision: "",
     disposition: "manual",
     timeline: [],
+    // 3.1 前置：待决条目现在必带上下文引用；夹具默认「查过、没有」。
+    context_refs: { state: "absent" },
     timeline_headline: "待裁定，接续未开始",
     ...overrides,
   };
@@ -82,6 +87,8 @@ function sendBlocked(overrides: Partial<DecisionItem> = {}): DecisionItem {
     revision: "rev-4",
     disposition: "manual",
     timeline: [],
+    // 3.1 前置：待决条目现在必带上下文引用；夹具默认「查过、没有」。
+    context_refs: { state: "absent" },
     timeline_headline: "待裁定，接续未开始",
     ...overrides,
   };
@@ -101,6 +108,8 @@ function sendUnknown(overrides: Partial<DecisionItem> = {}): DecisionItem {
     revision: "rev-4",
     disposition: "reconcile",
     timeline: [],
+    // 3.1 前置：待决条目现在必带上下文引用；夹具默认「查过、没有」。
+    context_refs: { state: "absent" },
     timeline_headline: "待裁定，接续未开始",
     ...overrides,
   };
@@ -343,10 +352,13 @@ test("缺事实时写未知，而不是写成一个正常结论", () => {
   );
   const evidence = card.sections.find((section) => section.key === "evidence");
   assert.ok(evidence);
+  // 前三行是未知；第四行是「上下文引用：未登记」——宿主查过、确实没有，
+  // 这是已知事实，不该标成未知（把「确定没有」写成「不知道」也是一种说错话）。
   assert.deepEqual(
     evidence.lines.map((line) => line.unknown),
-    [true, true, true],
+    [true, true, true, false],
   );
+  assert.match(evidence.lines[3]?.text ?? "", /未登记（宿主查过，这条没有）/);
 
   const validity = card.sections.find((section) => section.key === "validity");
   assert.ok(validity);
@@ -358,8 +370,156 @@ test("缺事实时写未知，而不是写成一个正常结论", () => {
   const fullEvidence = full.sections.find((section) => section.key === "evidence");
   assert.deepEqual(
     fullEvidence?.lines.map((line) => line.unknown),
-    [false, false, true],
+    [false, false, true, false],
   );
+});
+
+test("上下文引用三态分开说：未登记不是未知，读不懂必须报降级", () => {
+  const absent = decisionCard(coverage(), { othersNeedMe: 0 }).sections.find(
+    (section) => section.key === "evidence",
+  );
+  assert.match(
+    absent?.lines[3]?.text ?? "",
+    /上下文引用：未登记（宿主查过，这条没有）/,
+  );
+  assert.equal(absent?.lines[3]?.unknown, false);
+
+  const present = decisionCard(
+    coverage({
+      context_refs: {
+        state: "present",
+        schema_version: 1,
+        decision_ref: "dec-1",
+        mandate_ref: "mandate-9",
+        source_event_id: "evt-7",
+        milestone: "ms-3",
+      },
+    }),
+    { othersNeedMe: 0 },
+  ).sections.find((section) => section.key === "evidence");
+  const text = present?.lines[3]?.text ?? "";
+  assert.equal(present?.lines[3]?.unknown, false);
+  // 逐项列出有值的那些；没给的项不占位，免得读者以为「给了空值」。
+  assert.match(text, /决定 dec-1/);
+  assert.match(text, /委任 mandate-9/);
+  assert.match(text, /源事件 evt-7/);
+  assert.match(text, /里程碑 ms-3/);
+  assert.doesNotMatch(text, /会话/);
+
+  const future = decisionCard(
+    coverage({ context_refs: { state: "unsupported", schema_version: 2 } }),
+    { othersNeedMe: 0 },
+  ).sections.find((section) => section.key === "evidence");
+  assert.equal(future?.lines[3]?.unknown, true);
+  assert.match(future?.lines[3]?.text ?? "", /版本 2 本版本读不懂/);
+  assert.match(future?.lines[3]?.text ?? "", /已降级/);
+});
+
+test("反证：旧宿主不带 context_refs 键时写未知，不写成「没有」", () => {
+  // 运行时可能收到不带这个键的旧响应：把「没给」显示成「查过没有」是替宿主下结论。
+  const legacy = coverage();
+  delete (legacy as { context_refs?: unknown }).context_refs;
+  const evidence = decisionCard(legacy, { othersNeedMe: 0 }).sections.find(
+    (section) => section.key === "evidence",
+  );
+  assert.equal(evidence?.lines[3]?.unknown, true);
+  assert.match(evidence?.lines[3]?.text ?? "", /上下文引用未知（宿主未给）/);
+  assert.doesNotMatch(evidence?.lines[3]?.text ?? "", /未登记/);
+});
+
+function node(
+  id: string,
+  title: string,
+  state: string,
+  scope: string,
+): TimelineNode {
+  return {
+    id,
+    title,
+    state,
+    at: "2026-12-06T01:00:00Z",
+    source: "宿主待决队列",
+    scope,
+    detail: `证据：${id}`,
+  };
+}
+
+test("证明范围取时间线里最后一条已证实节点的 scope，不往前回落", () => {
+  const item = coverage({
+    timeline: [
+      node(
+        "registered",
+        "问题已登记",
+        "confirmed",
+        "只证明这条待决已登记在宿主，不证明已有人答复",
+      ),
+      node(
+        "resolved",
+        "答复已裁定",
+        "confirmed",
+        "只证明宿主受理了这条决定，不证明对端已收到或已执行",
+      ),
+      node("delivered", "已送达", "pending", "只证明对端回执存在，不证明内容已被执行"),
+    ],
+  });
+  const evidence = decisionCard(item, { othersNeedMe: 0 }).sections.find(
+    (section) => section.key === "evidence",
+  );
+  const proof = evidence?.lines[2];
+  assert.equal(proof?.unknown, false);
+  assert.match(proof?.text ?? "", /证明范围（至「答复已裁定」）/);
+  assert.match(proof?.text ?? "", /不证明对端已收到或已执行/);
+  // 更早那一格的说法不能出现在这一行里。
+  assert.doesNotMatch(proof?.text ?? "", /不证明已有人答复/);
+});
+
+test("反证：最后一格有结论但范围是空串时，不拿更早一格的范围顶上", () => {
+  const item = coverage({
+    timeline: [
+      node("registered", "问题已登记", "confirmed", "只证明这条待决已登记在宿主"),
+      node("resolved", "答复已裁定", "confirmed", "  "),
+    ],
+  });
+  const proof = proofScope(item.timeline);
+  assert.deepEqual(proof, { title: "答复已裁定", scope: "" });
+  const evidence = decisionCard(item, { othersNeedMe: 0 }).sections.find(
+    (section) => section.key === "evidence",
+  );
+  const line = evidence?.lines[2];
+  assert.equal(line?.unknown, true);
+  assert.match(line?.text ?? "", /证明范围未知（「答复已裁定」未给出范围）/);
+  assert.doesNotMatch(line?.text ?? "", /只证明这条待决已登记在宿主/);
+});
+
+test("terminated 不算已证实：终止格不能给当前范围背书", () => {
+  const item = coverage({
+    timeline: [
+      node("registered", "问题已登记", "confirmed", "只证明这条待决已登记在宿主"),
+      node("resolved", "答复已裁定", "terminated", "只证明宿主受理了这条决定"),
+      node("delivered", "已送达", "terminated", "只证明对端回执存在"),
+    ],
+  });
+  const proof = proofScope(item.timeline);
+  assert.deepEqual(proof, {
+    title: "问题已登记",
+    scope: "只证明这条待决已登记在宿主",
+  });
+});
+
+test("一格都没证实时证明范围写未知，不编造", () => {
+  assert.equal(proofScope([]), null);
+  assert.equal(proofScope(undefined), null);
+  const item = coverage({
+    timeline: [
+      node("registered", "问题已登记", "pending", "只证明这条待决已登记在宿主"),
+    ],
+  });
+  assert.equal(proofScope(item.timeline), null);
+  const line = decisionCard(item, { othersNeedMe: 0 }).sections
+    .find((section) => section.key === "evidence")
+    ?.lines[2];
+  assert.equal(line?.unknown, true);
+  assert.match(line?.text ?? "", /证明范围未知（时间线里没有已证实的节点）/);
 });
 
 test("其他选项列出默认动作之外的码，并写明在不在这里受理", () => {
@@ -483,8 +643,13 @@ test("DOM：未知结论在页面上带 unknown 标记，不长得像结论", as
   );
   assert.match(html, /data-section="validity"/);
   assert.match(html, /class="unknown" data-unknown="true"/);
-  assert.match(html, /有效期未知（列表未给出到期时间）/);
+  assert.match(html, /有效期未知（宿主没有给出待决到期时间；本切片没有这条事实源）/);
   assert.match(html, /证据修订未知（宿主未给）/);
+  // 3.1 前置：上下文引用也要真渲染出来；夹具是「查过、没有」，不带 unknown 标记。
+  assert.match(html, /上下文引用：未登记（宿主查过，这条没有）/);
+  // 夹具的时间线是空的：证明范围跟着未知，且不写成「列表没给」——
+  // 列表给了（每格都有 scope），是这里没有已证实的节点。
+  assert.match(html, /证明范围未知（时间线里没有已证实的节点）/);
 });
 
 test("DOM：只读条目渲染处理人，且不冒充有可提交动作", async () => {

@@ -9,7 +9,9 @@
  */
 import { defineComponent, h, type PropType } from "vue";
 
+import type { HostClient } from "./api.js";
 import type { DiagnosticPreview } from "./generated/api.js";
+import { MaterialConsole } from "./material.js";
 
 export interface PreviewLine {
   readonly label: string;
@@ -56,6 +58,8 @@ export const SettingsScreen = defineComponent({
   name: "SettingsScreen",
   props: {
     preview: { type: Object as PropType<DiagnosticPreview>, required: true },
+    /** 可为空：离线时入口仍显示，但所有请求按钮禁用，不假装能处置。 */
+    client: { type: Object as PropType<HostClient | null>, default: null },
   },
   setup(props) {
     return () =>
@@ -69,6 +73,7 @@ export const SettingsScreen = defineComponent({
             h("dd", { key: `${line.label}-value` }, line.value),
           ]),
         ),
+        h(MaterialConsole, { client: props.client }),
       ]);
   },
 });

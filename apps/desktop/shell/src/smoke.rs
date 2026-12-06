@@ -351,6 +351,12 @@ fn sequence(app: &AppHandle<Wry>, deadline: Instant, steps: &mut Vec<Value>) -> 
                   unknown: e.getAttribute('data-unknown'),
                   text: t(e),
                 })),
+                // 2.1 的「证明范围」不是 SSR 字符串：它在证据段第三行，读的是
+                // 时间线里最后一条已证实节点的 scope。这里把真 DOM 里的三行都采回来。
+                evidence: qa('[data-section="evidence"] li').map((e) => ({
+                  unknown: e.getAttribute('data-unknown'),
+                  text: t(e),
+                })),
               };
             "#,
             step_deadline(deadline, Duration::from_secs(30)),
@@ -472,6 +478,31 @@ fn sequence(app: &AppHandle<Wry>, deadline: Instant, steps: &mut Vec<Value>) -> 
             "key_checked": true,
             "key_present": false,
         }))
+    });
+
+    // ⑨ 1.4/1.5：设置页入口在真 WebView2 里必须真的出现，且未读预览前
+    // 没有可点的确认按钮。SSR 字符串不能代替这一步——按钮是否可点属于 DOM 事实。
+    run!("settings_disposal_entry", {
+        click_tab(app, "数据与连接")?;
+        let detail = poll(
+            app,
+            r#"
+              const section = qa('.material-console')[0];
+              return {
+                headings: qa('h2').map(t),
+                present: !!section,
+                empty: qa('[data-role="preview-empty"]').map(t),
+                buttons: qa('.material-console button').map(t),
+                previewSections: qa('[data-section="disposal-preview"]').length,
+              };
+            "#,
+            step_deadline(deadline, Duration::from_secs(30)),
+            |v| {
+                v["present"] == json!(true)
+                    && v["headings"].as_array().is_some_and(|h| !h.is_empty())
+            },
+        )?;
+        Ok(detail)
     });
 
     Ok(())

@@ -24,6 +24,7 @@ collaboration_plan	live
 config	live
 conformance_report	live
 context_handoff	live
+context_refs	live
 continuation_card	orphan
 control_api	live
 coordination_run	live
@@ -86,6 +87,7 @@ local_process	live
 maintenance	orphan
 manager_transfer	live
 material_disposal	live
+material_disposal_api	live
 membership	live
 merge_queue	live
 migration_safety	live

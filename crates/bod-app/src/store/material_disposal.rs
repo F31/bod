@@ -408,6 +408,56 @@ impl SqliteStore {
         )
     }
 
+    /// 材料的公司内范围。HTTP 授权只认这里的两列，不认请求体自报的项目。
+    pub fn material_scope(
+        &self,
+        company_id: &str,
+        material_id: &str,
+    ) -> Result<Option<(String, Vec<String>)>, StoreError> {
+        let header: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT project_id, customer_id FROM materials \
+                 WHERE company_id = ?1 AND material_id = ?2",
+                params![company_id, material_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((project_id, owner_customer)) = header else {
+            return Ok(None);
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT customer_id FROM material_references \
+             WHERE company_id = ?1 AND material_id = ?2 AND active = 1 \
+               AND length(trim(customer_id)) > 0 ORDER BY customer_id",
+        )?;
+        let mut customers: Vec<String> = stmt
+            .query_map(params![company_id, material_id], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !owner_customer.trim().is_empty() && !customers.contains(&owner_customer) {
+            customers.push(owner_customer);
+        }
+        Ok(Some((project_id, customers)))
+    }
+
+    /// 回执所属材料。回执按 `disposal_id` 唯一，不按材料唯一：
+    /// 跨材料拿回执必须在这里挡住，否则客户可以借自己有权的材料读别人的回执。
+    pub fn material_of_disposal(
+        &self,
+        company_id: &str,
+        disposal_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT material_id FROM material_disposals \
+                 WHERE company_id = ?1 AND disposal_id = ?2 LIMIT 1",
+                params![company_id, disposal_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
     /// 处置预览。裁剪在这里发生：无权客户的名字不会进入预览结构。
     pub fn preview_material_disposal(
         &self,
@@ -1315,14 +1365,33 @@ fn finish_savepoint<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cas::CasStore;
     use crate::config::BodConfig;
+    use crate::migration_safety::{BackupInput, create_backup, restore_to_new_host};
+    use crate::recovery_models::BackupStatus;
     use crate::store::SqliteStore;
+    use std::path::PathBuf;
 
     const COMPANY: &str = "company-default";
     const NOW: i64 = 1_763_600_000_000;
 
     fn store() -> SqliteStore {
         SqliteStore::in_memory(&BodConfig::default()).expect("内存库应可打开")
+    }
+
+    /// 真备份/真恢复用的文件库根目录。用纳秒序号避免同进程多用例撞路径
+    /// （本仓测试夹具的已知泄漏：临时目录不自清理，见工程档案）。
+    fn file_root(tag: &str) -> PathBuf {
+        let seq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|v| v.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bod-mat-restore-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("临时根目录应可创建");
+        dir
     }
 
     fn seed_members(store: &SqliteStore) {
@@ -1966,5 +2035,163 @@ mod tests {
             "审计里不得出现材料或目标标识：{basis}"
         );
         assert!(basis.contains("watermark-unknown"), "{basis}");
+    }
+
+    /// 出口件 PRIV-T2「恢复备份前后读数」的真路径：不手抠库，走 VACUUM INTO 快照
+    /// → restore_to_new_host 整库复制 → 在新宿主上重放台账 → 两客户读面对照。
+    /// 备份在处置之后做，快照里已含撤销，重放只是幂等加固；这一条证明真恢复
+    /// 不会把已生效的撤销读回来。
+    #[test]
+    fn real_backup_restore_preserves_two_customer_boundary() {
+        let dir = file_root("boundary");
+        let db_path = dir.join("bod.sqlite");
+        let mut store = SqliteStore::open(&db_path, &BodConfig::default()).expect("文件库应可打开");
+        seed_shared_material(&store);
+
+        // 恢复前：甲乙都能读 → 真处置移除甲的引用 → 甲关门、乙仍可核验。
+        assert!(read_as(&store, "user-a", "target-a").is_allowed());
+        assert!(read_as(&store, "user-b", "target-b").is_allowed());
+        let mut uow = store.transaction().expect("应能开始事务");
+        uow.remove_material_reference(&command("d-boundary", DisposalAction::RemoveReference), NOW)
+            .expect("移除甲引用");
+        uow.commit().expect("提交");
+        assert_eq!(
+            read_as(&store, "user-a", "target-a"),
+            ReadVerdict::Denied(crate::material_disposal::DenyCause::ReferenceRemoved)
+        );
+        let receipt_before = store
+            .material_disposal_receipt(COMPANY, "d-boundary")
+            .expect("读回执")
+            .expect("处置应冻结回执");
+
+        // 真备份：VACUUM INTO 生成一致快照（含台账与已撤销状态）。
+        let cas = CasStore::open(dir.join("cas")).expect("CAS 应可打开");
+        let backups = dir.join("backups");
+        let record = create_backup(
+            &mut store,
+            &cas,
+            &BackupInput {
+                company_id: COMPANY,
+                destination: &backups,
+                config_revision: "cfg-r1",
+                adapter_versions: "local-process=1",
+                key_recovery_note: "密钥由外部 KMS 托管，恢复时重新注入",
+            },
+            "bk-boundary",
+            NOW + 1_000,
+        )
+        .expect("应能创建可恢复备份");
+        assert_eq!(record.status, BackupStatus::Verified, "备份应可恢复");
+
+        // 真恢复到新宿主路径：整库快照复制，台账与已撤销状态一并带到新库。
+        let target = dir.join("restored").join("bod.sqlite");
+        let report =
+            restore_to_new_host(&record, &target, &BodConfig::default()).expect("应能恢复到新宿主");
+        assert!(report.accepted, "恢复应被接受");
+        let mut restored =
+            SqliteStore::open(&target, &BodConfig::default()).expect("恢复库应可打开");
+
+        // 恢复后、重放前：撤销已随快照生效，甲仍不可读、乙仍可核验。
+        assert_eq!(
+            read_as(&restored, "user-a", "target-a"),
+            ReadVerdict::Denied(crate::material_disposal::DenyCause::ReferenceRemoved),
+            "真恢复后甲仍不可读"
+        );
+        assert!(
+            read_as(&restored, "user-b", "target-b").is_allowed(),
+            "真恢复后乙仍可核验"
+        );
+        let receipt_after_restore = restored
+            .material_disposal_receipt(COMPANY, "d-boundary")
+            .expect("读回执")
+            .expect("恢复库应带回冻结回执");
+        assert_eq!(
+            receipt_after_restore, receipt_before,
+            "跨真恢复读回逐字一致"
+        );
+
+        // 在新宿主上重放台账（备份水位已知）：幂等，不把撤销读回来。
+        let mut uow = restored.transaction().expect("应能开始事务");
+        let outcome = uow
+            .replay_material_disposals(&recovery("run-boundary", Some(NOW + 1_000)), NOW + 2_000)
+            .expect("重放应成功");
+        uow.commit().expect("提交");
+        assert!(outcome.watermark_known, "备份水位已知");
+        assert!(outcome.reads_open);
+        assert_eq!(outcome.replayed_count, 1, "全量重放唯一一条处置");
+        assert_eq!(
+            read_as(&restored, "user-a", "target-a"),
+            ReadVerdict::Denied(crate::material_disposal::DenyCause::ReferenceRemoved),
+            "重放后甲仍不可读"
+        );
+        assert!(read_as(&restored, "user-b", "target-b").is_allowed());
+    }
+
+    /// 边界读数：处置发生在备份之后时，真恢复（整库快照）会把台账与状态一起
+    /// 回退到备份点，重放无账可放——这条如实暴露「备份点后的处置救不回」，
+    /// 不把它写成「重放覆盖全部处置」。这是 1.4①/1.5① 出口件里真读数的缺口部分。
+    #[test]
+    fn real_backup_restore_cannot_replay_a_disposal_made_after_the_snapshot() {
+        let dir = file_root("after-snapshot");
+        let db_path = dir.join("bod.sqlite");
+        let mut store = SqliteStore::open(&db_path, &BodConfig::default()).expect("文件库应可打开");
+        seed_shared_material(&store);
+
+        // 先备份（此时无处置），再做移除甲引用的处置。
+        let cas = CasStore::open(dir.join("cas")).expect("CAS 应可打开");
+        let backups = dir.join("backups");
+        let record = create_backup(
+            &mut store,
+            &cas,
+            &BackupInput {
+                company_id: COMPANY,
+                destination: &backups,
+                config_revision: "cfg-r1",
+                adapter_versions: "local-process=1",
+                key_recovery_note: "密钥由外部 KMS 托管，恢复时重新注入",
+            },
+            "bk-before",
+            NOW,
+        )
+        .expect("应能创建可恢复备份");
+        assert_eq!(record.status, BackupStatus::Verified);
+
+        let mut uow = store.transaction().expect("应能开始事务");
+        uow.remove_material_reference(
+            &command("d-after", DisposalAction::RemoveReference),
+            NOW + 500,
+        )
+        .expect("备份后移除甲引用");
+        uow.commit().expect("提交");
+        assert_eq!(
+            read_as(&store, "user-a", "target-a"),
+            ReadVerdict::Denied(crate::material_disposal::DenyCause::ReferenceRemoved)
+        );
+
+        // 恢复到备份点：整库快照带回的是处置前状态与「无处置台账」。
+        let target = dir.join("restored").join("bod.sqlite");
+        let report =
+            restore_to_new_host(&record, &target, &BodConfig::default()).expect("应能恢复到新宿主");
+        assert!(report.accepted);
+        let mut restored =
+            SqliteStore::open(&target, &BodConfig::default()).expect("恢复库应可打开");
+
+        // 恢复后甲引用回到 active（真实现为，不粉饰）。
+        assert!(
+            read_as(&restored, "user-a", "target-a").is_allowed(),
+            "备份后的处置随整库快照回退，甲重新可读——这是真边界"
+        );
+
+        // 重放台账：备份点后无台账，重放到 0 条，甲仍可读。
+        let mut uow = restored.transaction().expect("应能开始事务");
+        let outcome = uow
+            .replay_material_disposals(&recovery("run-after", Some(NOW)), NOW + 1_000)
+            .expect("重放应成功");
+        uow.commit().expect("提交");
+        assert_eq!(outcome.replayed_count, 0, "快照里没有备份后的处置台账");
+        assert!(
+            read_as(&restored, "user-a", "target-a").is_allowed(),
+            "无账可放，重放救不回备份后的处置"
+        );
     }
 }

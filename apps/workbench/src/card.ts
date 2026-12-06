@@ -2,15 +2,21 @@
  * 待决卡的读法：动词首行 + 三个元信息 + 五段展开。
  *
  * 这一层只做「把宿主给的事实排成一句话」，不新增断言。凡是宿主没给的
- * （证据修订、有效期、证明范围），一律输出 `unknown: true` 的**未知**行——
+ * （证据修订、待决到期时间），一律输出 `unknown: true` 的**未知**行——
  * 界面上「没显示」与「显示成正常」是两件完全不同的事，后者会把缺失当成结论。
+ *
+ * 证明范围不是「列表没给」：宿主在时间线每一格都给了 `scope`（这一格能证明什么、
+ * 不能证明什么）。所以证据段取**最后一条 `confirmed` 节点**的范围来读，而不是报未知；
+ * 只有时间线里一格都没证实、或那一格的范围是空串时，才写未知。
+ * 取最后一条而非「第一条有范围的」：更早那一格的范围描述的是更早那一步，
+ * 拿它当当前范围等于把旧结论读成新结论。
  *
  * 动词不是界面编的：能提交就把宿主放行的第一个动作名当前缀（`observe` → 「补证观察」），
  * 不能提交但动作码还在，就用第一个动作码的名字；一个动作都没有，才退回按类别写的
  * 等待语（「等待回复」「等待对账」）。这样首行永远不会承诺一个宿主不受理的动作。
  */
 
-import type { DecisionItem } from "./generated/api.js";
+import type { DecisionItem, TimelineNode } from "./generated/api.js";
 import {
   dispositionLabel,
   readDisposition,
@@ -224,9 +230,98 @@ function dispositionSection(
   }
 }
 
+/**
+ * 证明范围：取时间线里**最后一条已证实**节点的 `scope`。
+ *
+ * 不往前回落——更早那一格的范围说的是更早那一步，拿它当当前范围就是把旧结论
+ * 读成新结论。`terminated` 不算已证实（它说的是「不再往下走」）。
+ * 一格都没证实时返回 `null`，由调用方写未知。
+ */
+export function proofScope(
+  nodes: readonly TimelineNode[] | undefined,
+): { title: string; scope: string } | null {
+  const list = nodes ?? [];
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const node = list[index];
+    if (node === undefined || String(node.state ?? "") !== "confirmed") {
+      continue;
+    }
+    return {
+      title: node.title ?? "",
+      scope: (node.scope ?? "").trim(),
+    };
+  }
+  return null;
+}
+
+/**
+ * 上下文引用（P2 任务 3.1 前置）：这条待决引自哪条决定 / 哪份委任 / 哪个会话 /
+ * 哪条源事件 / 哪个里程碑。
+ *
+ * 三态必须分开说，不能都写成「未知」：
+ * - `absent`：宿主查过，这条没有登记——这是**已知事实**，不是不知道；
+ * - `present`：登记了，逐项列出有值的那些（空项不占位，免得读者以为「给了空值」）；
+ * - `unsupported`：登记了但版本读不懂——这一条必须报「已降级」，
+ *   因为新版本可能带着本版本不理解的约束，把它当普通记录用等于让约束静默消失。
+ *
+ * 这一版**不参与判定**：这些引用只回答「引自哪儿」，不改变动作、处置与结论。
+ */
+function contextRefsLine(item: DecisionItem): CardLine {
+  const view = item.context_refs as
+    | { state?: string; schema_version?: number | null; decision_ref?: string | null;
+        mandate_ref?: string | null; session_ref?: string | null;
+        source_event_id?: string | null; milestone?: string | null }
+    | undefined;
+  if (view === undefined || view === null) {
+    // 旧宿主不带这个键：未知，不是「没有」。
+    return { text: "上下文引用未知（宿主未给）", unknown: true };
+  }
+  if (view.state === "unsupported") {
+    const version = view.schema_version ?? "未知";
+    return {
+      text: `上下文引用版本 ${version} 本版本读不懂：这一条已降级，不按普通记录处理`,
+      unknown: true,
+    };
+  }
+  if (view.state === "absent") {
+    return {
+      text: "上下文引用：未登记（宿主查过，这条没有）",
+      unknown: false,
+    };
+  }
+  if (view.state !== "present") {
+    // 宿主给了界面不认识的态：不猜，也不当成「没有」。
+    return {
+      text: `上下文引用状态未知（宿主给了界面不认识的码：${String(view.state)}）`,
+      unknown: true,
+    };
+  }
+  const parts: string[] = [];
+  if (view.decision_ref) parts.push(`决定 ${view.decision_ref}`);
+  if (view.mandate_ref) parts.push(`委任 ${view.mandate_ref}`);
+  if (view.session_ref) parts.push(`会话 ${view.session_ref}`);
+  if (view.source_event_id) parts.push(`源事件 ${view.source_event_id}`);
+  if (view.milestone) parts.push(`里程碑 ${view.milestone}`);
+  if (parts.length === 0) {
+    // 库里拒写全空，但将来别的写入方可能写出这种记录：如实说，不编造。
+    return { text: "上下文引用：登记了但五项都为空", unknown: true };
+  }
+  return { text: `上下文引用：${parts.join(" · ")}`, unknown: false };
+}
+
 function evidenceSection(item: DecisionItem): CardSection {
   const summary = item.summary.trim();
   const revision = (item.revision ?? "").trim();
+  const proof = proofScope(item.timeline);
+  const proofLine: CardLine =
+    proof === null
+      ? { text: "证明范围未知（时间线里没有已证实的节点）", unknown: true }
+      : proof.scope === ""
+        ? { text: `证明范围未知（「${proof.title}」未给出范围）`, unknown: true }
+        : {
+            text: `证明范围（至「${proof.title}」）：${proof.scope}`,
+            unknown: false,
+          };
   return {
     key: "evidence",
     title: "证据",
@@ -237,21 +332,24 @@ function evidenceSection(item: DecisionItem): CardSection {
       revision === ""
         ? { text: "证据修订未知（宿主未给）", unknown: true }
         : { text: `证据修订：${revision}`, unknown: false },
-      // 列表 DTO 里没有证明范围（只有目标详情才有缺口明细），所以这里只能报未知。
-      {
-        text: "证明范围未知（列表未给出，需到目标详情核对）",
-        unknown: true,
-      },
+      proofLine,
+      contextRefsLine(item),
     ],
   };
 }
 
 function validitySection(): CardSection {
-  // 列表里既没有到期时间也没有委任窗口，界面上不造一个「长期有效」。
+  // 待决到期时间在宿主侧没有事实源（`expires_at` 只属于管理委任与客户回执，
+  // 待决是纯投影、无委任关联），所以这里只能说未知。不造一个「长期有效」。
   return {
     key: "validity",
     title: "有效期",
-    lines: [{ text: "有效期未知（列表未给出到期时间）", unknown: true }],
+    lines: [
+      {
+        text: "有效期未知（宿主没有给出待决到期时间；本切片没有这条事实源）",
+        unknown: true,
+      },
+    ],
   };
 }
 

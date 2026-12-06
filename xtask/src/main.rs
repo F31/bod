@@ -708,6 +708,8 @@ const MIGRATION_TABLES: &[(&str, &[&str])] = &[
     ("061_delivery_signoffs.sql", &["delivery_signoffs"]),
     // 062 是任务 2.3 ④：人工拒绝终止结局（独立追加表，不改 024 的 CHECK）。
     ("062_delivery_rejections.sql", &["delivery_rejections"]),
+    // 063 是 P2 任务 3.1：待决/接续的上下文引用前置（追加式，本版不参与判定）。
+    ("063_delivery_context_refs.sql", &["delivery_context_refs"]),
 ];
 
 fn inspect_migration_tables<'a>(sql: &str, required: &'a [&str]) -> (Vec<&'a str>, Vec<String>) {

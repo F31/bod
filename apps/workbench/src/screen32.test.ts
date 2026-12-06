@@ -46,6 +46,8 @@ function coverageItem(overrides: Partial<DecisionItem> = {}): DecisionItem {
     environment: "prod",
     revision: null,
     timeline: [],
+    // 3.1 前置：待决条目现在必带上下文引用；夹具默认「查过、没有」。
+    context_refs: { state: "absent" },
     timeline_headline: "待裁定，接续未开始",
     ...overrides,
   };

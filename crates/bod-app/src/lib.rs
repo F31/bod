@@ -29,6 +29,8 @@ pub mod collaboration_plan;
 pub mod config;
 pub mod conformance_report;
 pub mod context_handoff;
+/// 待决/接续的上下文引用（P2 任务 3.1 前置）：本版只登记与透传，不参与判定。
+pub mod context_refs;
 pub mod continuation_card;
 pub mod control_api;
 /// 一次协调运行的记录（P9 / v1.3.4 §16）。§16 的六项放行证据挂在这里。
@@ -94,6 +96,8 @@ pub mod maintenance;
 pub mod manager_transfer;
 /// 材料处置三分开与影响预览（切片 1 / 1.4 / PRIV-T2）。只判定，不落库。
 pub mod material_disposal;
+/// 材料处置的 HTTP 面（1.4 / 1.5）：DTO、映射与鉴权后的 handler。
+pub mod material_disposal_api;
 pub mod membership;
 pub mod merge_queue;
 pub mod migration_safety;

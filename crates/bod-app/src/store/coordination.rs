@@ -179,21 +179,54 @@ fn inspect_resume(
          WHERE o.company_id = ?1 AND o.status = 'unknown'
          ORDER BY o.created_at_ms, o.event_or_command_id, o.destination_id",
     )?;
-    let unknown_actions = unknown_stmt
-        .query_map(params![company_id], |row| {
-            Ok(ResumeUnknownAction {
-                event_or_command_id: row.get(0)?,
-                destination_id: row.get(1)?,
-                attempts: row.get::<_, i64>(2)? as u32,
-                project_id: row.get(3)?,
-                target_id: if row.get::<_, Option<String>>(3)?.is_some() {
-                    row.get(4)?
-                } else {
-                    None
+    let unknown_actions = {
+        // 先把行收完再补引用：`unknown_stmt` 借住了 `conn`，逐行再查一次引用时
+        // 需要能再借一次同一个连接。先出块让语句析构，避免两份借用挤在一起。
+        let rows = unknown_stmt
+            .query_map(params![company_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(
+                |(event_or_command_id, destination_id, attempts, project_id, target_id)| {
+                    // 引用的读取口径与待决面共用同一份实现（取最新一条 + 版本判定）。
+                    // 另写一份 SQL 的话，同一个对象在两个读面上迟早会给出两种状态。
+                    //
+                    // 主体标识用「事件 + 目的地」：同一个事件发往两个目的地是两条动作，
+                    // 只用事件标识会让两条共享同一份引用。
+                    let subject_id = crate::context_refs::resume_action_subject_id(
+                        &event_or_command_id,
+                        &destination_id,
+                    );
+                    let context_refs = super::context_refs::load_context_refs_on(
+                        conn,
+                        company_id,
+                        crate::context_refs::SUBJECT_RESUME_ACTION,
+                        &subject_id,
+                    )?;
+                    Ok(ResumeUnknownAction {
+                        event_or_command_id,
+                        destination_id,
+                        attempts: attempts as u32,
+                        project_id: project_id.clone(),
+                        target_id: if project_id.is_some() {
+                            target_id
+                        } else {
+                            None
+                        },
+                        context_refs,
+                    })
                 },
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+            )
+            .collect::<Result<Vec<_>, StoreError>>()?
+    };
 
     Ok(ResumeSnapshot {
         company_id: company_id.to_string(),

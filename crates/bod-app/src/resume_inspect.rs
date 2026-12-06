@@ -46,6 +46,13 @@ pub struct ResumeUnknownAction {
     /// Present only when the durable send binding agrees with the outbox and tracking item.
     pub project_id: Option<String>,
     pub target_id: Option<String>,
+    /// 上下文引用（P2 任务 3.1 前置）：这条未知动作引自哪条决定 / 哪份委任 / 哪个会话 /
+    /// 哪条源事件 / 哪个里程碑。
+    ///
+    /// 这一版不参与判定，也没有产品写入路径：没有登记时是 `absent`
+    /// （宿主查过、确实没登记），与「登记了但读不懂」的 `unsupported` 分开。
+    /// 它刻意不与 `authority_epoch` / `policy_version` 混写——那些是安全判定输入。
+    pub context_refs: crate::context_refs::ContextRefView,
 }
 
 impl ResumeSnapshot {

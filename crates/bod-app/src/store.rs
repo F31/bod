@@ -15,6 +15,8 @@ pub mod audit;
 pub mod bootstrap;
 pub mod budget;
 pub mod candidate_binding;
+/// 待决/接续的上下文引用（P2 任务 3.1 前置）：追加式，本版不参与判定。
+pub mod context_refs;
 /// 协调运行记录的读写（追加式，无 update/delete）。
 pub mod coordination;
 /// 任务研判的事实装配端口（只读：持 `&Connection`，不写库、不产生审计）。
@@ -186,6 +188,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/060_material_disposal_receipt.sql"),
     include_str!("../migrations/061_delivery_signoffs.sql"),
     include_str!("../migrations/062_delivery_rejections.sql"),
+    include_str!("../migrations/063_delivery_context_refs.sql"),
 ];
 
 /// 与 `MIGRATIONS` 一一对应的文件名，供迁移登记与 checksum 校验使用。
@@ -266,6 +269,8 @@ pub const MIGRATION_NAMES: &[&str] = &[
     // 061 是任务 1.8 ①：设备签署落库（绑定修订与摘要，追加式，不写 manifests）。
     "061_delivery_signoffs.sql",
     "062_delivery_rejections.sql",
+    // 063 是 P2 任务 3.1：待决/接续的上下文引用前置（追加式，本版不参与判定）。
+    "063_delivery_context_refs.sql",
 ];
 
 /// 已编译进二进制的迁移脚本（文件名 → SQL 正文）。
@@ -417,6 +422,12 @@ pub enum StoreError {
     /// 与 `Sql` 分开：重复回执是**调用方**的重放/双写，处置是「查回执」或「换键」，
     /// 不是去查磁盘。混进 `Sql` 会让一次重放看起来像数据库坏了。
     Signoff(signoff::SignoffError),
+    /// 上下文引用写不成（P2 任务 3.1 前置）：缺字段、主体类型不认识、版本不合法、
+    /// 五项全空、同一标识重复登记。
+    ///
+    /// 与 `Sql` 分开：这些都是**调用方**的形态错误，处置是「改请求」或「换标识」，
+    /// 不是去查磁盘。混进 `Sql` 会让一次重放看起来像数据库坏了。
+    ContextRefs(context_refs::ContextRefError),
 }
 
 impl StoreError {
@@ -451,6 +462,7 @@ impl StoreError {
             Self::Bootstrap(err) => Some(err.as_code()),
             Self::Disposal(err) => Some(err.code()),
             Self::Signoff(err) => Some(err.code()),
+            Self::ContextRefs(err) => Some(err.code()),
             Self::Io(_)
             | Self::Sql(_)
             | Self::Pragma(_)
@@ -495,6 +507,7 @@ impl StoreError {
             Self::Bootstrap(err) => Some(err.explain()),
             Self::Disposal(err) => Some(err.explain()),
             Self::Signoff(err) => Some(err.explain()),
+            Self::ContextRefs(err) => Some(err.explain()),
             Self::Io(_)
             | Self::Sql(_)
             | Self::Pragma(_)
@@ -544,6 +557,7 @@ impl fmt::Display for StoreError {
             Self::Bootstrap(err) => write!(f, "冷启动授权被拒: {}", err.explain()),
             Self::Disposal(err) => write!(f, "材料处置被拒: {}", err.explain()),
             Self::Signoff(err) => write!(f, "设备签署写入被拒: {}", err.explain()),
+            Self::ContextRefs(err) => write!(f, "上下文引用写入被拒: {}", err.explain()),
             Self::CoordinationFacts(err) => write!(f, "研判事实装配失败: {}", err.explain()),
             Self::CoordinationRun(err) => write!(f, "协调运行记录被拒: {}", err.explain()),
             Self::MissingDatabase(path) => write!(

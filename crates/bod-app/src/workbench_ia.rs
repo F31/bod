@@ -107,6 +107,13 @@ pub struct DecisionItem {
     /// 还没着落」。所以这一格由产生条目的那处按事实填，不从 `kind` 推导。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposition: Option<DecisionDisposition>,
+    /// 上下文引用（P2 任务 3.1 前置）：这条待决引自哪条决定 / 哪份委任 / 哪个会话 /
+    /// 哪条源事件 / 哪个里程碑。
+    ///
+    /// 这一版**不参与任何判定**，也没有产品写入路径：默认 `absent`（宿主查过，没登记）。
+    /// 它刻意与 `authority_epoch` / `expires_at` / `policy_version` 分开——那三个是安全
+    /// 判定输入，这五个只是引用；混在一处会让「引用了某份委任」被读成「持有该委任的授权」。
+    pub context_refs: crate::context_refs::ContextRefView,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -612,6 +619,7 @@ fn coverage_decision(
         timeline_headline: String::new(),
         // 覆盖缺口要人补一条观察才算数：宿主不会替人「看见」客户环境。
         disposition: Some(DecisionDisposition::Manual),
+        context_refs: crate::context_refs::ContextRefView::absent(),
     }
 }
 
@@ -643,6 +651,7 @@ fn send_decision(
             timeline_headline: String::new(),
             // 被拦的发送要人按阻断原因补证或重装草稿：这一条等的就是人的动作。
             disposition: Some(DecisionDisposition::Manual),
+            context_refs: crate::context_refs::ContextRefView::absent(),
         });
     }
     let unknown =
@@ -669,6 +678,7 @@ fn send_decision(
         timeline_headline: String::new(),
         // 发出去就失联：结果是「待核对」，不是「等人批」。界面据此隐藏直接重发。
         disposition: Some(DecisionDisposition::Reconcile),
+        context_refs: crate::context_refs::ContextRefView::absent(),
     })
 }
 
@@ -692,6 +702,7 @@ fn case_decision(case: &ReconciliationCase, action_open: impl Fn(&str) -> bool) 
         timeline_headline: String::new(),
         // 对账案件的下一步是「查证」，不是「再发一次」。
         disposition: Some(DecisionDisposition::Reconcile),
+        context_refs: crate::context_refs::ContextRefView::absent(),
     }
 }
 
@@ -735,6 +746,7 @@ fn question_decision(
         timeline_headline: String::new(),
         // 澄清问题只能由人答复：没有任何自动通道能替答「这个发布窗口是哪天」。
         disposition: Some(DecisionDisposition::Manual),
+        context_refs: crate::context_refs::ContextRefView::absent(),
     }
 }
 

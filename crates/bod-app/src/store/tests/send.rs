@@ -222,6 +222,63 @@ fn resume_identifies_only_consistently_bound_unknown_send_actions() {
         2,
         "公司级视图不应静默丢弃其他项目或未归属的未知动作"
     );
+
+    // P2 任务 3.1 前置：未知动作也要带上下文引用，且未登记时是「查过、没有」。
+    for action in &snapshot.unknown_actions {
+        assert_eq!(
+            action.context_refs.state,
+            crate::context_refs::ContextRefState::Absent,
+            "没登记时必须是 absent，不是一个空结构：{action:?}"
+        );
+        assert!(action.context_refs.decision_ref.is_none());
+    }
+
+    // 只给已绑定的那条登记引用：另一条不得被顺带点亮（读面按「事件 + 目的地」精确取）。
+    let subject_id =
+        crate::context_refs::resume_action_subject_id(&outcome.send_intent_id, "channel-acme");
+    store
+        .record_context_refs(&crate::store::context_refs::NewContextRefs {
+            ref_id: "ctx-resume-1",
+            company_id: COMPANY,
+            project_id: "project-1",
+            subject_kind: crate::context_refs::SUBJECT_RESUME_ACTION,
+            subject_id: &subject_id,
+            schema_version: 1,
+            columns: crate::context_refs::ContextRefColumns {
+                decision_ref: "",
+                mandate_ref: "mandate-9",
+                session_ref: "",
+                source_event_id: &outcome.send_intent_id,
+                milestone: "ms-3",
+            },
+            written_at_ms: 3_500,
+        })
+        .expect("接续动作的引用应可登记");
+    let after = store.inspect_resume(COMPANY, "project-1").expect("接续");
+    let lit = after
+        .unknown_actions
+        .iter()
+        .find(|a| a.destination_id == "channel-acme")
+        .expect("已绑定的未知动作仍在");
+    assert_eq!(
+        lit.context_refs.state,
+        crate::context_refs::ContextRefState::Present
+    );
+    assert_eq!(
+        lit.context_refs.source_event_id.as_deref(),
+        Some(outcome.send_intent_id.as_str())
+    );
+    assert_eq!(lit.context_refs.mandate_ref.as_deref(), Some("mandate-9"));
+    let untouched = after
+        .unknown_actions
+        .iter()
+        .find(|a| a.destination_id == "other-channel")
+        .expect("未绑定的未知动作仍在");
+    assert_eq!(
+        untouched.context_refs.state,
+        crate::context_refs::ContextRefState::Absent,
+        "同一公司的另一条未知动作不该被顺带点亮"
+    );
 }
 
 #[test]

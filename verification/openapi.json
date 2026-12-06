@@ -101,6 +101,66 @@
         "title": "AssignmentList",
         "type": "object"
       },
+      "ContextRefState": {
+        "description": "读面的状态。`Absent` 与 `Present` 必须分开：前者是「宿主查过，没有登记」，\n后者是「登记了」。把两者都写成空结构，界面就无法区分「旧记录」与「登记为空」。",
+        "enum": [
+          "absent",
+          "present",
+          "unsupported"
+        ],
+        "type": "string"
+      },
+      "ContextRefView": {
+        "description": "一条对象的上下文引用（读面形态）。\n\n五个字段平铺、各自可选：这样前端拿到的就是「哪几项有值」，不必再解一层嵌套；\n`skip_serializing_if` 让缺项整个键都不出现，前端 `undefined` 即「未知」。",
+        "properties": {
+          "decision_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mandate_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "milestone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "description": "登记时写入方声明的版本。`Absent` 时没有意义，故缺省不出现。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "session_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_event_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ContextRefState",
+            "description": "`absent` / `present` / `unsupported`。"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
       "CorrectionCoverage": {
         "description": "覆盖范围。取值只有 `partial`：没有渠道登记表时任何下游列表都不能证明穷举。\n\n调用方**没有** coverage 字段；这个枚举只出现在响应里。",
         "enum": [
@@ -238,6 +298,10 @@
           "blocking_actor": {
             "type": "string"
           },
+          "context_refs": {
+            "$ref": "#/components/schemas/ContextRefView",
+            "description": "上下文引用（P2 任务 3.1 前置）：这条待决引自哪条决定 / 哪份委任 / 哪个会话 /\n哪条源事件 / 哪个里程碑。\n\n这一版**不参与任何判定**，也没有产品写入路径：默认 `absent`（宿主查过，没登记）。\n它刻意与 `authority_epoch` / `expires_at` / `policy_version` 分开——那三个是安全\n判定输入，这五个只是引用；混在一处会让「引用了某份委任」被读成「持有该委任的授权」。"
+          },
           "customer_id": {
             "type": [
               "string",
@@ -319,7 +383,8 @@
           "available_actions",
           "expected_revision",
           "timeline",
-          "timeline_headline"
+          "timeline_headline",
+          "context_refs"
         ],
         "type": "object"
       },
@@ -2375,6 +2440,49 @@
         "title": "HealthResponse",
         "type": "object"
       },
+      "ImpactItemView": {
+        "description": "影响项结论。四态与领域同口径；`Uncontrolled` 不会被写成 `Cleared`。",
+        "properties": {
+          "area": {
+            "description": "`other-targets` / `shared-access` / `cache` / `index` / `backups` /\n`exported-copies` / `retention`。",
+            "type": "string"
+          },
+          "clearance": {
+            "description": "`cleared` / `pending` / `uncontrolled` / `unknown`。",
+            "type": "string"
+          },
+          "clearance_label": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "due_at_ms": {
+            "description": "只有 `pending` 有到期时刻；其余为 `null`，不填 0 冒充「到期」。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "redacted": {
+            "description": "因权限裁剪隐去了具体名称，只保留「有这件事」。",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "area",
+          "label",
+          "clearance",
+          "clearance_label",
+          "detail",
+          "redacted"
+        ],
+        "type": "object"
+      },
       "InstallationReceiptView": {
         "additionalProperties": false,
         "properties": {
@@ -2394,6 +2502,271 @@
           "at",
           "authorized"
         ],
+        "type": "object"
+      },
+      "MaterialDisposalPreviewView": {
+        "description": "处置预览。四项计数直接来自领域 `summary`，不在前端再算一遍。",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "action_label": {
+            "type": "string"
+          },
+          "blockers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cleared": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ImpactItemView"
+            },
+            "type": "array"
+          },
+          "last_recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecoveryRunView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "material_id": {
+            "type": "string"
+          },
+          "pending": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reads_open": {
+            "description": "最近一次恢复是否开放了对外读取。水位不可信时为 `false`。",
+            "type": "boolean"
+          },
+          "uncontrolled": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unknown": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "material_id",
+          "action",
+          "action_label",
+          "items",
+          "blockers",
+          "cleared",
+          "pending",
+          "uncontrolled",
+          "unknown",
+          "reads_open"
+        ],
+        "title": "MaterialDisposalPreviewView",
+        "type": "object"
+      },
+      "MaterialDisposalRequest": {
+        "properties": {
+          "action": {
+            "description": "`remove-reference` / `revoke-access` / `delete-material`。",
+            "type": "string"
+          },
+          "disposal_id": {
+            "description": "台账主键，由调用方生成。重放同一条不会写第二条台账。",
+            "type": "string"
+          },
+          "principal_id": {
+            "description": "只有撤销访问用；其余动作可给空串。",
+            "type": "string"
+          },
+          "reason": {
+            "description": "人可读说明，进台账不进审计。",
+            "type": "string"
+          },
+          "target_id": {
+            "description": "只有移除引用用；其余动作可给空串。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "target_id",
+          "principal_id",
+          "disposal_id",
+          "reason"
+        ],
+        "title": "MaterialDisposalRequest",
+        "type": "object"
+      },
+      "MaterialDisposalResponse": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "applied": {
+            "type": "boolean"
+          },
+          "disposal_id": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/ReceiptView"
+          },
+          "record_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replayed": {
+            "description": "`true` 表示这一条此前已执行，本次只回读回执。",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "disposal_id",
+          "action",
+          "applied",
+          "note",
+          "replayed",
+          "receipt"
+        ],
+        "title": "MaterialDisposalResponse",
+        "type": "object"
+      },
+      "MaterialReceiptView": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "cleared": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "irreversible": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ReceiptItemView"
+            },
+            "type": "array"
+          },
+          "observed_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "outcome": {
+            "description": "`applied` / `refused`。",
+            "type": "string"
+          },
+          "outcome_label": {
+            "type": "string"
+          },
+          "pending": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scheduled": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unconfirmed": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "outcome",
+          "outcome_label",
+          "items",
+          "observed_at_ms",
+          "cleared",
+          "pending",
+          "scheduled",
+          "irreversible",
+          "unconfirmed"
+        ],
+        "title": "ReceiptView",
+        "type": "object"
+      },
+      "MaterialRecoveryRequest": {
+        "properties": {
+          "backup_through_ms": {
+            "description": "备份水位（Unix ms）。为空或负数即「水位不可确认」，恢复后限制对外读取。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "title": "MaterialRecoveryRequest",
+        "type": "object"
+      },
+      "MaterialRecoveryResponse": {
+        "properties": {
+          "note": {
+            "type": "string"
+          },
+          "reads_open": {
+            "description": "`false` 时三种读面对所有人关门，直到下一次水位可信的恢复。",
+            "type": "boolean"
+          },
+          "replayed_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "replayed_through_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "watermark_known": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "run_id",
+          "watermark_known",
+          "replayed_count",
+          "replayed_through_ms",
+          "reads_open",
+          "note"
+        ],
+        "title": "MaterialRecoveryResponse",
         "type": "object"
       },
       "ObservationKind": {
@@ -2460,6 +2833,151 @@
           "principal_id"
         ],
         "title": "ProjectMemberRequest",
+        "type": "object"
+      },
+      "ReceiptItemView": {
+        "properties": {
+          "area": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "due_at_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "redacted": {
+            "type": "boolean"
+          },
+          "state": {
+            "description": "`cleared` / `pending` / `scheduled` / `irreversible` / `unconfirmed`。",
+            "type": "string"
+          },
+          "state_label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "area",
+          "label",
+          "state",
+          "state_label",
+          "detail",
+          "redacted"
+        ],
+        "type": "object"
+      },
+      "ReceiptView": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "cleared": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "irreversible": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ReceiptItemView"
+            },
+            "type": "array"
+          },
+          "observed_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "outcome": {
+            "description": "`applied` / `refused`。",
+            "type": "string"
+          },
+          "outcome_label": {
+            "type": "string"
+          },
+          "pending": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scheduled": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unconfirmed": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "outcome",
+          "outcome_label",
+          "items",
+          "observed_at_ms",
+          "cleared",
+          "pending",
+          "scheduled",
+          "irreversible",
+          "unconfirmed"
+        ],
+        "type": "object"
+      },
+      "RecoveryRunView": {
+        "properties": {
+          "actor_id": {
+            "type": "string"
+          },
+          "backup_through_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "opened_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "reads_state": {
+            "description": "`open` / `restricted`。",
+            "type": "string"
+          },
+          "replayed_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "replayed_through_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "watermark_known": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "run_id",
+          "opened_at_ms",
+          "backup_through_ms",
+          "replayed_through_ms",
+          "replayed_count",
+          "watermark_known",
+          "reads_state",
+          "actor_id"
+        ],
         "type": "object"
       },
       "ReleaseOperatorRequest": {
@@ -2589,6 +3107,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "context_refs": {
+            "$ref": "#/components/schemas/ContextRefView",
+            "description": "上下文引用（P2 任务 3.1 前置）：这条未知动作引自哪条决定 / 哪份委任 / 哪个会话 /\n哪条源事件 / 哪个里程碑。\n\n这一版不参与判定，也没有产品写入路径：没有登记时是 `absent`\n（宿主查过、确实没登记），与「登记了但读不懂」的 `unsupported` 分开。\n它刻意不与 `authority_epoch` / `policy_version` 混写——那些是安全判定输入。"
+          },
           "destination_id": {
             "type": "string"
           },
@@ -2612,7 +3134,8 @@
         "required": [
           "event_or_command_id",
           "destination_id",
-          "attempts"
+          "attempts",
+          "context_refs"
         ],
         "type": "object"
       },
@@ -4873,6 +5396,308 @@
           }
         ],
         "summary": "读取诊断上传前的载荷预览",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/privacy/materials/{id}/disposal-preview": {
+      "get": {
+        "description": "会话主体 + 材料所属项目成员或绑定客户；预览装配阶段按客户裁剪。只读：不写台账、不开读闸门、不确认处置。",
+        "operationId": "get_api_v1_privacy_materials_id_disposal_preview",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "remove-reference / revoke-access / delete-material",
+            "in": "query",
+            "name": "action",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "本次处置聚焦的目标；其他目标在装配阶段按权限裁剪",
+            "in": "query",
+            "name": "target_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaterialDisposalPreviewView"
+                }
+              }
+            },
+            "description": "逐项影响、四项计数与最近恢复批；不明的项保持不明"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "读取材料处置前的影响预览与恢复闸门",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/privacy/materials/{id}/disposals": {
+      "post": {
+        "description": "只认内部项目成员；客户协作者可读预览但不能执行。删除门禁在库层事务内重算，不信预览。",
+        "operationId": "post_api_v1_privacy_materials_id_disposals",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MaterialDisposalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaterialDisposalResponse"
+                }
+              }
+            },
+            "description": "处置结果与冻结回执；同一 disposal_id 重放只回读"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "description": "同一处置号被换成另一个动作"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "执行材料处置三动作之一并冻结回执",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/privacy/materials/{id}/disposals/{disposal_id}/receipt": {
+      "get": {
+        "description": "与预览同口径授权，另查回执所属材料：跨材料取回执按 404 处理，不泄漏另一份材料的存在。",
+        "operationId": "get_api_v1_privacy_materials_id_disposals_disposal_id_receipt",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "disposal_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaterialReceiptView"
+                }
+              }
+            },
+            "description": "处置当时的逐项结论，重连后与首次一致"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "读回一次处置的冻结回执",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/privacy/materials/{id}/recovery": {
+      "post": {
+        "description": "内部项目成员且为发布操作人；水位不可确认时仍全量重放，但限制对外读取。",
+        "operationId": "post_api_v1_privacy_materials_id_recovery",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MaterialRecoveryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaterialRecoveryResponse"
+                }
+              }
+            },
+            "description": "重放条数、水位判定与读取闸门"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "重放处置台账并按备份水位决定读取闸门",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }
