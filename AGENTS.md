@@ -1,7 +1,8 @@
 # AGENTS.md — bod 仓库协作边界
 
 > 本文件是给 Coding Agent 的硬边界声明。P0 已归档（2026-11-19），P1 已归档（2026-11-20），
-> P8 / P9 / P10 / P11 已归档（2026-11-25）；现行能力规格在 `openspec/specs/`（18 个 capability）；历史约定分别见
+> P8 / P9 / P10 / P11 已归档（2026-11-25），v16-slice1-alignment 已归档（2026-12-06）；
+> 现行能力规格在 `openspec/specs/`（23 个 capability）；历史约定分别见
 > `openspec/changes/archive/2026-11-19-p0-minimal-trusted-core/tasks.md` 与
 > `openspec/changes/archive/2026-11-20-p1-single-executor-delivery/tasks.md`；
 > 后续切片由 `openspec/changes/` 下对应 Change 驱动。修改本声明需同步现行规格。
@@ -30,7 +31,7 @@
 | 3 离线核验 | 未立（V05 无实现；`evidence_publication` 不是它） | 计划 |
 | 4 离线校准 | 未立（`feedback_knowledge` 仅测试） | 计划 |
 
-**规格库存的口径要点**：`openspec/specs/` 只含已归档的切片（P0 + P1 + P8 + P9 + P10 + P11，18 capability / 110 需求 / 152 场景）；
+**规格库存的口径要点**：`openspec/specs/` 只含已归档的切片（P0 + P1 + P8 + P9 + P10 + P11 + v16-slice1-alignment，23 capability / 128 需求 / 182 场景）；
 P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「条款 → 实现」的映射
 必须同时查 `specs/` 与 `changes/*/specs/`，只看 `specs/` 会得出「大部分能力都不存在」的错误结论。
 
@@ -38,7 +39,8 @@ P2—P7 的需求还在各自未归档 change 的 `specs/` delta 里。因此「
 
 - **阶段**：现行主线是切片 1 零 Agent 工作台，Change `openspec/changes/s1-zero-agent-workbench`
   （产品/架构 v1.5.3；客户端设计切片 1 · v0.3）。P0 已归档（2026-11-19，44/44）、P1 已归档
-  （2026-11-20）、P8/P9/P10/P11 已归档（2026-11-25）；现行合计 **18 个 capability / 110 条需求 / 152 个场景**
+  （2026-11-20）、P8/P9/P10/P11 已归档（2026-11-25），v16-slice1-alignment 已归档（2026-12-06）；
+  现行合计 **23 个 capability / 128 条需求 / 182 个场景**
   在 `openspec/specs/`。P2–P7 与 `resume-scope-and-delivery` 未归档，其缺口不阻塞切片 1，
   也不因切片 1 升 Supported。P0–P11 归档细目见下「已归档与并行未归档 Change」。
 - **当前推进**：`s1-zero-agent-workbench`。ADR-0011/0012/0013 已于 2026-11-29 `accepted`。

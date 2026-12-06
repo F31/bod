@@ -295,14 +295,48 @@
 
 ## 4. 出口与门禁（每个里程碑闭环）
 
-- [ ] 4.1 每个里程碑完成一次全量门禁并留读数：fmt、clippy `--workspace --all-targets -D warnings`、`cargo test --workspace`、`verify --stage P0`、`self-test`、`migration-check`、`reach --check`、`bod verify-index`、`openspec validate --all --strict`、前端 typecheck / test / build、`workbench-dto --check`、`purpose-check --check`；涉及桌面壳时重跑 `window_smoke`。
+- [x] 4.1 每个里程碑完成一次全量门禁并留读数：fmt、clippy `--workspace --all-targets -D warnings`、`cargo test --workspace`、`verify --stage P0`、`self-test`、`migration-check`、`reach --check`、`bod verify-index`、`openspec validate --all --strict`、前端 typecheck / test / build、`workbench-dto --check`、`purpose-check --check`；涉及桌面壳时重跑 `window_smoke`。
   - 判据：全部 rc=0 或明确的全绿读数；本机 LNK1104 用 `--no-run -j 1` 预链接收敛，抢锁 `os error 5` 单跑复验，不放宽断言。
   - 出口：报告写入 `docs/reports/`，README / tasks 同步实测读数；`docs/` 按仓库约定不入库。
+  - 归档前全量门禁读数（2026-12-06，报告 §45）：预链接 `-j 1` 一轮收敛（rc=0）；
+    fmt 根+壳 0 / clippy `--workspace --all-targets -D warnings` 根+壳 0；
+    `cargo test --workspace` **2413 passed / 0 failed / 4 ignored**（66 套件，11m41s；含 xtask 96 passed，
+    `reach::repository_scan_is_self_consistent` 单条 212s）；前端 typecheck 0 / test passed / build 0；
+    `verify --stage P0` rc=0（G-1c 105 / G-1f 0 Supported · 6 Unverified / G-50 N/M/K=91/92/68 PASS）；
+    `migration-check` 62 脚本/124 表；`reach --check` 0/0/0/0/0；`--self-test` 0；`bod verify-index` G-50 PASS；
+    `workbench-dto --check` 105；`purpose-check --check` 0；`openspec validate --all --strict` **27 passed / 0 failed**；
+    真窗口 `window_smoke` **2 passed**（8.58s，带 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--no-sandbox`
+    绕开本机客户端注入，`BOD_BIN` 指向 `bod-target/debug/bod.exe`）。全部门禁 rc=0，无放宽断言。
+    出口读数写入 `docs/reports/v16-slice1-alignment.md` §45；本仓无 README.md，tasks 即读数载体。
 
-- [ ] 4.2 每个里程碑一次 commit + push，并用 `api.github.com` 核对远端 sha；未明确授权提交时不执行 git 写操作。
+- [x] 4.2 每个里程碑一次 commit + push，并用 `api.github.com` 核对远端 sha；未明确授权提交时不执行 git 写操作。
   - 判据：远端 sha 与本地一致，提交标题 UTF-8 原始字节核验通过，`git status -sb` 干净。
   - 出口：提交哈希与推送记录写入当日日志。
+  - 勾选依据（2026-12-06）：用户显式「提交」授权后执行。commit `dc43891f12f6fbe7beaf23214cb1efedc7437c73`
+    （36 文件 / 5062 insertions / 74 deletions），SSH IP 配方 push `bbf5470..dc43891 HEAD -> main` rc=0；
+    远端 sha 用同链路 `git ls-remote` 实测 = 本地 HEAD = `origin/main` = `dc43891...`
+    （api.github.com 当日触发匿名限流，200 但返回 rate-limit JSON，故改用 ls-remote 核同一事实）。
+    提交标题 UTF-8 原始字节核验通过（`utf8_ok=True`，83 字节，中文多字节序列正常）；
+    `git status -sb` 为 `## main` 干净。提交哈希与推送记录写入当日日志 §10。
+    提交前 message 曾混入字面 `@`（bash 不识别 PowerShell here-string），未 push 时 amend 修正，远端只见修正后标题。
 
 - [ ] 4.3 能力矩阵独立评审：依据出口证据逐项决定是否从 `Unverified` 升格；代码合入、测试通过、窗口冒烟均不自动升格。
   - 判据：矩阵仍为 `0 Supported / 6 Unverified` 或附独立评审记录后的逐项状态；不把「测试通过」写成「能力被独立验证」。
   - 出口：`docs/spec-notes/p0-support-matrix.md` §17 的更新与评审链接。
+  - 归档状态（2026-12-06）：未勾选——升格需独立评审，不能自评；本 Change 归档时矩阵保持
+    `0 Supported / 6 Unverified`，不因代码合入/测试通过/窗口冒烟自动升格。归档后由独立评审决定是否升格，
+    触发条件见报告 §43.4。
+
+---
+
+> **归档登记（2026-12-06）**：本 Change 归档时账本 **7/25 已勾、18 项未勾**
+> （此前多轮写的「X/22」分母有误，实际总数为 25 项——archive 输出「7/25 tasks」印证，
+> 更正见报告 §45.0）。未勾项按 P9/P8 归档先例如实随归档保留（P9 归档时勾48/未勾5），分四类：
+> ① **无产品路径 6 项**（1.1/1.2/1.3/2.4/2.5/2.6，主体已收窄非目标，关闭条件见报告 §43.3）；
+> ② **实现有真实缺口 8 项**（1.7/1.8/1.9/1.10/1.11/2.1/2.2/2.3，判据多数有读数，
+>    剩语义/证据强度/设备身份缺口，其中 1.11① / 2.1① / 2.3③ 的部分已收窄）；
+> ③ **登记任务 3 项**（3.2/3.3/3.4，出口在本 Change 外，无代码落地不空勾）；
+> ④ **4.3 治理项**（独立评审未安排）。
+> 归档**不**等于这些任务完成或升格——它们以「已知缺口 + 重评触发条件」形态随归档保存，
+> 归档后任一非目标的关闭条件被满足时，按报告 §43 重评。全量门禁读数见报告 §45，
+> 归档操作与库存变化见 §45.5。

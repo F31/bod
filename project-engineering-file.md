@@ -2856,3 +2856,49 @@ CI 注释明写「版本与本地一致，避免漂移」。用 latest 会把 CI
 一目了然。这是真实治理交付，不制造假进展。账本停在 5/22 是诚实边界。
 
 **状态**：accepted（2026-12-06 执行）。本轮零代码、零勾选改动；openspec 沿用 §41 的 27/27。
+
+### 2026-12-06 追加：提交闭环——授权才写、push 前修正、sha 三方核对（只增不删）
+
+**背景**：用户显式「提交」授权后执行 4.2（读数见报告 §44），五轮累积改动一次 commit+push。
+
+**决策 1 — 未授权不写，授权后一次闭环。** 前八轮 HEAD 始终 `bbf5470`，本轮授权后
+`git add -A` → commit → push，不拆分、不遗留。commit `dc43891`（36 文件 / 5062 insertions）。
+
+**决策 2 — message 错误在 push 前修正，不把错标题推上去。** bash 的 `-m @'...'` 是 PowerShell
+here-string 语法，字面 `@` 混入标题；未 push 时 `git commit --amend` 修正，远端只见正确标题。
+amend 只用于「未共享的提交修正」，已 push 的提交不 amend。
+
+**决策 3 — 远端核对要核同一事实，工具限流就换等价路径。** `api.github.com` 匿名限流时返回
+http 200 + rate-limit JSON（不能把 `sha=?` 当成真值），改用同 SSH 链路 `git ls-remote` 核
+`refs/heads/main`，与本地 HEAD、`origin/main` 三方一致。推到 URL 不自动更新跟踪引用，
+显式 `git update-ref` 同步。
+
+**决策 4 — 提交 ≠ 能力升格。** 4.2 勾选（账本 6/22）只表示提交闭环；4.1「每个里程碑」门禁
+元任务归档前勾，4.3 升格需独立评审，能力矩阵仍 0 Supported / 6 Unverified。
+
+**状态**：accepted（2026-12-06 执行）。openspec 勾选后复验 27/27；本批文档不再提交（授权仅一次）。
+
+### 2026-12-06 追加：v16-slice1-alignment 归档——未勾项随归档保留（只增不删）
+
+**背景**：用户显式「归档」授权。执行 4.1 归档前全量门禁 + `openspec archive`（读数见报告 §45）。
+
+**决策 1 — 未勾项不阻塞归档，按 P9/P8 先例如实随归档保留。**
+P9 归档时勾48/未勾5，本 Change 归档时 7/25（未勾 18）——归档是 Change 生命周期终点，
+不是「所有任务完成」的声明。15 项分四类（非目标11/真实缺口8/登记3/4.3），
+以「已知缺口 + 重评触发条件」形态随归档保存，report §43 是重评索引。
+勾 4.1 只表示「归档前门禁全跑过」，不表示未勾项完成。
+
+**决策 2 — 归档必须跑最后一次全量门禁，且真窗口要重跑。**
+4.1 承诺「每个里程碑一次全量门禁」，归档是最后里程碑：2413 passed / 前端 165 / G-1c 105 /
+G-50 PASS / openspec 27/27 / 真窗口 2 passed（带 --no-sandbox 绕开本机注入）全绿才勾。
+单独重跑 xtask 因 `reach::repository_scan_is_self_consistent` 单条 212s 超时被 SIGTERM——
+全量已含其 96 passed，不误判为失败。
+
+**决策 3 — archive 的库存变化要同步 AGENTS.md，历史计数不追溯改写。**
+archive 把 5 个 spec delta create 入 main specs：capability 18→23、需求 110→128、场景 152→182。
+AGENTS.md 三处口径同步；工程档案里 P8 的「18/110/152」是当时真实读数，保留。
+归档后 openspec 校验 27→31 passed（5 新 capability 入库）、verify P0 G-50 引用数不变——
+证明归档只加规格、不破坏既有引用。
+
+**状态**：accepted（2026-12-06 执行）。归档为 `2026-12-06-v16-slice1-alignment`；
+未 commit/push（用户只授权归档，归档产生的文件变动留工作区待授权）。
