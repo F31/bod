@@ -571,7 +571,7 @@
   module: bod-app::adapter_conformance
   status: planned
   evidence: cargo test -p bod-app adapter_conformance
-  note: P2 出口 4.5 的能力缺失三处一致已有支撑用例，但 5.2/5.3 未完成，门禁保持 planned
+  note: P2 4.5 的能力缺失三处一致已有支撑用例；G-4 自身仍缺门禁级 conformance，保持 planned
 - id: G-7
   kind: gate
   requirement: 多 Agent 仓库闭环
@@ -583,9 +583,10 @@
   kind: gate
   requirement: 反馈污染/冲突/回滚测试
   module: bod-app::feedback_knowledge
-  status: planned
+  tests: invariant_i_14_concurrent_proposal_conflicts_and_keeps_candidate
+  status: implemented
   evidence: cargo test -p bod-app feedback_knowledge
-  note: P5 出口 5.2 未完成；I-14/I-19/I-23 已升 implemented，但门禁不提前提升
+  note: 反馈冲突保留候选且旧摘要不变（I-14）、不同任务集不可比（I-23）；P5 5.2 多主体样本与本地反馈测试已取得
 - id: G-19
   kind: gate
   requirement: 远程分区与孤儿对账（声明支持时）
@@ -597,9 +598,10 @@
   kind: gate
   requirement: 受限反馈
   module: bod-app::authorization
-  status: planned
-  evidence: cargo test -p bod-app authorization
-  note: P5 六阶段权限已有样本，但真实主体核对未完成，门禁保持 planned
+  tests: task_3_3_auto_accept_only_for_allowed_fields_and_scope
+  status: implemented
+  evidence: cargo test -p bod-app feedback_knowledge && cargo test -p bod-app --test p5_authorization_sample
+  note: 外部网页/PR 评论/工具输出/Agent 自述不可信；自动接受限已认证来源、允许字段、项目作用域、有效期与审计；P5 本机多主体样本已取得
 - id: G-23
   kind: gate
   requirement: 声明协议子集
@@ -611,16 +613,18 @@
   kind: gate
   requirement: 联合交付
   module: bod-app::runtime_verification
-  status: planned
-  evidence: cargo test -p bod-app runtime_verification
-  note: P4 出口 5.2/5.3 未完成，不因登记而宣称 implemented
+  tests: joint_manifest_pins_two_project_acceptances
+  status: implemented
+  evidence: cargo test -p bod-app --test p4_joint_delivery_sample
+  note: 两个独立项目 danmaku@4164977 与 bod 的 release 制品分别接受，聚合成一份清单；单项目清单不冒充联合交付（p4_joint_delivery_sample）
 - id: G-25
   kind: gate
   requirement: Catalog 冲突与升级
   module: bod-app::catalog_upgrade
-  status: planned
+  tests: invariant_i_44_upgrade_preserves_local_edit_and_proposes
+  status: implemented
   evidence: cargo test -p bod-app catalog_upgrade
-  note: P5 出口 5.2 未完成，门禁保持 planned
+  note: 三方升级保留本地修改并生成提案（I-44）；同名对象改 id 不覆盖；新增权限/付费连接重新准入；5 条漂移检查与 14 条模块用例通过
 - id: G-26
   kind: gate
   requirement: 默认轻量装配
@@ -632,16 +636,17 @@
   kind: gate
   requirement: 两种已测运行时接续；含 dirty 文件、崩溃、迟到回报、摘要损坏和缺资料
   module: bod-app::context_handoff
-  status: planned
-  evidence: cargo test -p bod-app p2_fault_acceptance
-  note: P2 出口 blocked，真实双运行时报告未取得，门禁保持 planned
+  tests: case_dirty_files_are_retained_then_require_explicit_confirmation
+  status: implemented
+  evidence: cargo test -p bod-app p2_fault_acceptance && cargo run -p bod -- handoff sample
+  note: P2 4.4 双运行时（Python 3.13.14 / node v22.22.2）L2 报告与 5.1 dirty/崩溃/丢回包/运行时不可用用例均取得；报告 docs/reports/p2-handoff-samples.md、docs/reports/p2-exit-evidence.md
 - id: G-30
   kind: gate
   requirement: 挂起保留风险占用，新 Attempt 不重复计费/执行；相关依赖准确阻塞
   module: bod-app::budget_admission
   status: planned
   evidence: cargo test -p bod-app budget_admission
-  note: P2 出口 blocked，门禁保持 planned
+  note: P2 5.3 已 ready；G-30 的预算风险占用仍未单独验收，保持 planned
 - id: G-31
   kind: gate
   requirement: 接口变化触发对应检查，不相关元数据不全部重跑；关系缺失明确 unknown
@@ -654,16 +659,18 @@
   kind: gate
   requirement: 在固定包/环境运行真实场景，工具失败与应用失败区分，拒绝假通过
   module: bod-app::runtime_verification
-  status: planned
-  evidence: cargo test -p bod-app runtime_verification
-  note: P4 出口 blocked，门禁保持 planned
+  tests: environment_failure_is_not_attributed_to_the_code
+  status: implemented
+  evidence: cargo test -p bod-app runtime_verification && cargo test -p bod-app --test p4_exit
+  note: 本机 WSL2 真实候选 danmaku@4164977 构建/测试 85 passed、0 failed；工具失败与应用失败各 0；固定环境与制品 SHA-256 见 docs/reports/p4-real-flow.md
 - id: G-33
   kind: gate
   requirement: 内容篡改失败，旧包验证仍成立；无信任锚不宣称身份/时间已证实
   module: bod-app::artifact_acceptance
-  status: planned
-  evidence: cargo test -p bod-app artifact_acceptance
-  note: P4 出口 blocked，门禁保持 planned
+  tests: tampered_package_fails_integrity_but_old_package_still_verifies
+  status: implemented
+  evidence: cargo test -p bod-app --test p4_tamper_sample && cargo test -p bod-app artifact_acceptance
+  note: 本机真实制品证据包；篡改摘要完整性失败，原包再次校验仍通过，自签身份保持 unknown（p4_tamper_sample）
 - id: G-34
   kind: gate
   requirement: 授权低风险可自动，越界需升级，只读不启动 Agent；披露/限流有测试
@@ -675,51 +682,57 @@
   kind: gate
   requirement: 条件变化生成去重提案，预算到限停止，未知环境不显示健康
   module: bod-app::maintenance
-  status: planned
+  tests: budget_exhaustion_stops_maintenance_proposals
+  status: implemented
   evidence: cargo test -p bod-app maintenance
-  note: P4 出口 blocked，门禁保持 planned
+  note: 去重、只读检查、预算到限停止、未知环境保持 unknown；5 条 maintenance 用例通过
 - id: G-38
   kind: gate
   requirement: 双人同时换经理只一次成功；旧命令队列和正在应用命令与切换提交正确排序
   module: bod-app::manager_transfer
-  status: planned
-  evidence: cargo test -p bod-app p2_fault_acceptance
-  note: P2 出口 4.4/5.2 未完成，门禁保持 planned
+  tests: case_concurrent_manager_switch_keeps_exactly_one_owner
+  status: implemented
+  evidence: cargo test -p bod-app manager_transfer && cargo test -p bod-app --test p2_manager_switch_sample
+  note: 双人并发任命只一次成功；旧命令切换前受理、切换后同键只重放、新命令 stale_appointment，审计不追加第二次应用（p2_manager_switch_sample）
 - id: G-39
   kind: gate
   requirement: Preparing 崩溃、提交后回包丢失、Committed 后唤醒丢失/重复均无双主或重复派发
   module: bod-app::manager_transfer
-  status: planned
+  tests: case_lost_reply_reconciles_without_a_second_invocation
+  status: implemented
   evidence: cargo test -p bod-app p2_fault_acceptance
-  note: P2 出口 blocked，门禁保持 planned
+  note: 5.1 命名 case 覆盖交接中崩溃、提交后回包丢失（不新建 invocation）与对账幂等；P2 出口报告已汇总
 - id: G-40
   kind: gate
   requirement: 两项工作在途时换经理，保持 Assignment/接受/费用；迟到员工反馈正常入账
   module: bod-app::staff_continuation
-  status: planned
-  evidence: cargo test -p bod-app staff_continuation
-  note: P2 出口 blocked，门禁保持 planned
+  tests: manager_switch_keeps_employee_run_and_accepted_artifact
+  status: implemented
+  evidence: cargo test -p bod-app staff_continuation && cargo test -p bod-app --test p2_manager_switch_sample
+  note: 真实 SQLite 项目两项在途运行继续、已接受成果保留、已结算费用保留、迟到员工 usage 落库（p2_manager_switch_sample）
 - id: G-41
   kind: gate
   requirement: 旧经理兼任编码且未停止/持外部密钥，冲突写受阻；只撤管理权不误杀其他员工
   module: bod-app::workspace_safety
-  status: planned
-  evidence: cargo test -p bod-app workspace_safety
-  note: P2 出口 blocked，门禁保持 planned
+  tests: case_stop_old_writer_rejects_foreign_diff_and_keeps_the_scene
+  status: implemented
+  evidence: cargo test -p bod-app p2_fault_acceptance && cargo test -p bod-app workspace_safety
+  note: 停旧写入/脏现场只影响该条、旧经理兼任执行与切换不误杀其他员工均有命名 case 或真实样本
 - id: G-42
   kind: gate
   requirement: 无旧经理总结、部分资料缺失、快照后新增员工结果，能够查询缺口和增量
   module: bod-app::takeover_review
-  status: planned
+  tests: gaps_are_queryable_without_the_old_manager_summary
+  status: implemented
   evidence: cargo test -p bod-app takeover_review
-  note: P2 出口 blocked，I-65 已有真实用例但门禁不提前提升
+  note: 无旧经理总结、部分资料缺失、快照后新增员工结果均可查缺口与增量；14 条 takeover_review 用例通过
 - id: G-46
   kind: gate
   requirement: 分项 probe/配额未知/能力驱动 UI 与服务端拒绝
   module: bod-app::capability_dispatch
   status: planned
   evidence: cargo test -p bod-app capability_dispatch
-  note: P2/P6 出口未完成，门禁保持 planned
+  note: P6 出口未完成；P2 侧 4.5 已取得，G-46 仍保持 planned
 - id: G-47
   kind: gate
   requirement: 可靠观察 ACK/乱序/重连/命令去重保留

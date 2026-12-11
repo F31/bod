@@ -11,7 +11,8 @@ const LOCK: &str = include_str!("../src/archive_coordination/lock.rs");
 const STAGE: &str = include_str!("../src/archive_coordination/stage.rs");
 const DELTA: &str = include_str!("../src/archive_coordination/delta.rs");
 const COMMIT: &str = include_str!("../src/archive_coordination/commit.rs");
-const TASKS: &str = include_str!("../../../openspec/changes/p3-change-collaboration/tasks.md");
+const TASKS: &str =
+    include_str!("../../../openspec/changes/archive/2026-12-07-p3-change-collaboration/tasks.md");
 const XTASK_ADMIT: &str = include_str!("../../../xtask/src/archive_admit.rs");
 const XTASK_STAGE: &str = include_str!("../../../xtask/src/archive_stage.rs");
 const XTASK_COMMIT: &str = include_str!("../../../xtask/src/archive_commit.rs");

@@ -69,3 +69,10 @@ ADR-0001 原文撤销条件是两条**同时**满足：
 ## 撤销条件
 
 本 ADR 随 ADR-0001 一起被重评。条件 A 或 B 成立时，新 ADR 同时处理 0001 与 0013。
+
+## 2026-12-10 补充：执行节点首版不用 Tokio/Axum
+
+bod-node（ADR-0015）首版沿用同步 I/O（ureq + rustls），不引入 Tokio/Axum。
+若 ACP SDK 需要异步，仅允许 `async-io`/`futures`，并在节点仓按复杂度准入记录依赖与撤销条件；
+接入后必须实跑 `cargo tree -e normal` 证明无 tokio，结果写入节点仓 ADR。
+条件 A/B 仍只按 ADR-0001/0013 的原判据评估，节点存在本身不构成条件 B。

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#101820" />
+    <title>bod mobile</title>
+    <style>
+      :root { color-scheme: dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+      body { margin: 0; min-height: 100vh; background: #101820; color: #e7edf3; display: grid; place-items: center; }
+      main { width: min(92vw, 28rem); padding: 1.5rem; border: 1px solid #2a3a48; border-radius: 1rem; background: #16232e; }
+      h1 { margin: 0 0 .5rem; font-size: 1.35rem; }
+      p { color: #a9bac8; line-height: 1.55; }
+      code { color: #9ed7ff; }
+      .badge { display: inline-block; margin-bottom: 1rem; padding: .25rem .55rem; border-radius: 999px; background: #25394a; color: #9ed7ff; font-size: .8rem; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="badge">Tauri 2 · Android</div>
+      <h1>bod mobile shell</h1>
+      <p>壳已启动。移动端不打开业务数据库，只连接宿主 HTTP/SSE。</p>
+      <p>下一步：配置宿主地址、主体会话与移动子集界面；当前没有连接宿主。</p>
+      <p><code>dev.bod.mobile</code></p>
+    </main>
+  </body>
+</html>

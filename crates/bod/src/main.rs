@@ -22,38 +22,52 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod channel_commands;
+mod management_commands;
 mod member_commands;
 mod repository_commands;
 mod smoke;
+mod subject_commands;
 mod tracking_writes;
 
 pub(crate) const USAGE: &str = "\
 用法:
-  bod repository register --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> [--json]
-  bod repository revoke --db <库> --company <公司> --project <项目> --repository-id <ID> [--json]
-  bod channel register --db <库> --company <公司> --project <项目> --channel-id <ID> --path <目的地目录> [--json]
-  bod channel revoke --db <库> --company <公司> --project <项目> --channel-id <ID> [--json]
+  bod repository register --project <项目> --repository-id <ID> --path <仓库> [--json]
+  bod repository revoke --project <项目> --repository-id <ID> [--json]
+  bod channel register --project <项目> --channel-id <ID> --path <目的地目录> [--descriptor <宿主>] [--correlation <id>] [--decided-at <RFC3339>] [--json]   经宿主登记本地文件渠道
+  bod channel revoke --project <项目> --channel-id <ID> [--descriptor <宿主>] [--correlation <id>] [--decided-at <RFC3339>] [--json]   经宿主撤销本地文件渠道
+  bod management appoint --project <项目> --manager <负责人> --grant-ref <授权> --command <命令>... [--scope <作用域>] [--expires-at <RFC3339>] [--descriptor <宿主>] [--json]
+  bod management revoke --appointment <委任 ID> --version <当前版本> [--descriptor <宿主>] [--json]
+  bod management status --project <项目> [--scope <作用域>] [--descriptor <宿主>] [--json]
+      负责人任命/撤任/查询：经宿主；epoch 由宿主分配，撤任必须带版本
   bod member add --project <项目> --principal <主体> [--kind user|agent] [--json]   经宿主登记项目成员
+  bod subject issue --principal <主体> [--kind user|agent] [--expires-at <毫秒>] [--descriptor <宿主>] [--json]
+      签发主体凭据：明文只显示一次。只接受宿主会话密钥（本机 OS 身份）；
+      凭据主体不能自我签发/撤销，也不接收 --db/--company/--as
+  bod subject revoke <credential_id> [--reason <文本>] [--json]   撤销凭据（幂等），旧令牌下一次请求即失效
+  bod subject list [--json]   列出 id/主体/状态/到期；不含摘要与明文
+  bod session mint   用长期主体凭据（BOD_SUBJECT_CREDENTIAL 或 --credential）换短期令牌
   bod member remove --project <项目> --principal <主体> [--json]   经宿主停用项目成员
   bod operator add --principal <主体> [--json]   经宿主登记发布操作人（公司范围）
   bod operator remove --principal <主体> [--json]   经宿主停用发布操作人
-      以上四条不接受 --db：写库的只有本机宿主（先 `bod serve --db <库>`），
-      --descriptor 可指定宿主描述文件（默认 $BOD_HOME/host.endpoint.json）
-  bod repository enqueue --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --target-ref <ref> --candidate <commit> --base-target <commit> --claims <JSON文件> [--json]
-  bod repository record-plan --db <库> --company <公司> --project <项目> --repository-id <ID> --file <JSON文件> [--json]
-  bod repository enqueue-plan --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --target-ref <ref> --base-target <commit> --plan <修订> --package <工作包> --candidate-revision <修订> [--json]
-  bod repository claim --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <版本> --target-head <调用方观察commit> [--json]
-  bod repository inspect --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
-  bod repository tree-check --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
-  bod repository host-check --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> --checks <JSON文件> [--timeout-ms <毫秒>] [--json]
-  bod repository record-verification --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> --checks <JSON文件> [--timeout-ms <毫秒>] [--json]
-  bod repository record-acceptance --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
-  bod repository redeem --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
-  bod repository update-ref --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
-  bod repository accept --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
-  bod repository consume --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
-  bod repository rebuild --db <库> --company <公司> --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --new-request <新请求> [--json]
-  bod repository retire-unbound --db <库> --company <公司> --project <项目> --repository-id <ID> --request <ID> --version <当前版本> --reason <原因> [--json]
+      以上六条不接受 --db / --company：写库的只有本机宿主（先 `bod serve --db <库>`），
+      公司由宿主的本机主体解析；--descriptor 可指定宿主描述文件（默认 $BOD_HOME/host.endpoint.json）
+  bod repository enqueue --project <项目> --repository-id <ID> --path <仓库> --request <ID> --target-ref <ref> --candidate <commit> --base-target <commit> --claims <JSON文件> [--json]
+  bod repository record-plan --project <项目> --repository-id <ID> --file <JSON文件> [--json]
+  bod repository enqueue-plan --project <项目> --repository-id <ID> --path <仓库> --request <ID> --target-ref <ref> --base-target <commit> --plan <修订> --package <工作包> --candidate-revision <修订> [--json]
+  bod repository claim --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <版本> --target-head <调用方观察commit> [--json]
+  bod repository inspect --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
+  bod repository tree-check --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
+  bod repository host-check --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> --checks <JSON文件> [--timeout-ms <毫秒>] [--json]
+  bod repository record-verification --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> --checks <JSON文件> [--timeout-ms <毫秒>] [--json]
+  bod repository record-acceptance --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
+  bod repository redeem --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
+  bod repository update-ref --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
+  bod repository accept --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
+  bod repository consume --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --merge <合并commit> [--json]
+  bod repository rebuild --project <项目> --repository-id <ID> --path <仓库> --request <ID> --version <当前版本> --new-request <新请求> [--json]
+  bod repository retire-unbound --project <项目> --repository-id <ID> --request <ID> --version <当前版本> --reason <原因> [--json]
+      repository 命令经宿主：用 --descriptor 指定描述文件（默认 $BOD_HOME/host.endpoint.json）；
+      不接受 --db / --company / --as；公司由宿主本机主体解析，仓库观察与 CAS 由宿主采集
   bod                              显示 headless 骨架信息
   bod config schema                列出配置字段、类型与默认值
   bod config explain               解释内置默认值、来源与语义
@@ -74,15 +88,16 @@ pub(crate) const USAGE: &str = "\
   bod handoff sample               在真实运行配置上跑 L2 接续样本，给出双运行时证据结论
   bod handoff sample --level l1    只要求 L1（不验重启后重放）
   bod handoff sample --root <dir>  指定样本工作目录（默认系统临时目录下带时间戳的子目录）
-  bod handoff sample --drill <dir> 引用真实演练记录里的人工耗时（唯一算 4.4 证据的来源）
+  bod handoff sample --drill <dir> 引用真实演练记录里的接管耗时（唯一算 4.4 证据的来源）
   bod handoff sample --human-minutes 2.5  口述值：写进报告但标注未附演练记录，不算 4.4 证据
   bod handoff sample --json        同上，输出机器可读结果
   bod handoff drill start --root <d> --operator <名> --task <类别>   开始一次真实演练计时
   bod handoff drill mark --root <d> --step <档位> [--note <文本>]   打一个档位（时间戳由系统写）
   bod handoff drill finish --root <d>   封存：由 last_action→handoff_done 算出接管就绪耗时
+  bod handoff drill export --root <d> --out <dir>   导出只读交接快照（handoff.md + 摘要）
   bod handoff drill show --root <d>     查看时间线与读数（--json 输出机器可读）
   bod handoff drill arm --root <d> --arm manual|bod --ready-seconds <s> --interruptions <n> \
-      --duplicate-runs <n> --manual-minutes <m>   记录 5.2 对照实验的一侧读数
+      --duplicate-runs <n> --manual-minutes <m> [--context-calls <n>]   记录 5.2 对照实验的一侧读数
   bod smoke                        跑通指派→执行→候选登记→重启找回的最小冒烟
   bod smoke --json                 同上，输出机器可读结果
   bod fault-matrix                 执行 P0 五个核心故障场景并输出实测报告
@@ -96,8 +111,9 @@ pub(crate) const USAGE: &str = "\
       每条给出可直接粘贴的 --gap；改组必须挂在一条真实缺口上（组级代次行的复合外键）
   bod coordination resume --db <path> --project <项目>   从持久记录装配接续视图（只读），
       列出当前代次、工作包、开放缺口与结果未知的外部动作；不写库、不派发
-  bod coordination regroup --db <path> --package <工作包> --revision <当前修订>
-      --next-revision <新修订>   跑一次协调运行：装配 → 研判 → 规划 → 提交（写命令）
+  bod coordination regroup --package <工作包> --revision <当前修订>
+      --next-revision <新修订> [--descriptor <描述文件>]   跑一次协调运行：装配 → 研判 → 规划 → 提交（写命令，经宿主）
+      不接受 --db / --company：库与公司由本机宿主决定；先 `bod serve --db <库>`
       退出码 0 表示「运行跑完并留下了记录」，**不表示改组成功**：看「结论」与 commit_outcome
       --evidence-revision <n>   本次依据的证据修订；不得低于触发缺口的 last_seen_revision
       --budget <范围类>:<范围>:<维度>[:<币种>]   预算维度由调用方给，命令不替你挑（§11.1）
@@ -115,8 +131,10 @@ pub(crate) const USAGE: &str = "\
       --revoke-grant <授权 ID>   可重复；释放时一并撤销的临时授权
       --allow-release   无人可接时允许放弃该包（默认不允许：失权不能悄悄变成放弃交付）
       --json   机器可读（branch / wiring / decision / commit_outcome / 前后代次 / 候选四类事实）
-  bod tier decide --db <path> --issue <工作包> --window <观察窗口>
-      [--required G0..G3]   判一次计算档位，并把结论写进 work_package_tiers（写命令）
+  bod tier decide --issue <工作包> --window <观察窗口> [--descriptor <描述文件>]
+      [--required G0..G3]   判一次计算档位，并把结论写进 work_package_tiers（写命令，经宿主）
+      不接受 --db / --company：库与公司由本机宿主决定；先 `bod serve --db <库>`，
+      --descriptor 指定宿主描述文件（默认 $BOD_HOME/host.endpoint.json）
       主体按本机账户认（USERNAME / USER / LOGNAME），**不提供 --as**：能改写主体
       就等于把审计归属交给调用方
       三列一起写：compute_tier / autonomy_level / risk_class；审计动作 change-compute-tier
@@ -170,12 +188,35 @@ pub(crate) const USAGE: &str = "\
       --target <客户>:<环境>[:<部署单元>]   可重复；已有目标按身份命中，缺的才新建
       --correlation <id> / --decided-at <RFC3339>   审计用
       --json   机器可读（含 link_id、appended、version、created_targets、replayed）
+  bod tracking accept --id <跟踪项> --target <客户>:<环境>[:<部署单元>] \
+      --artifact-revision <修订> --digest <摘要> --accepted-at <RFC3339> \
+      --signer <签署人> [--signer-role <角色>] [--note <文本>] --key <幂等键> [--descriptor <描述文件>]
+      登记客户签收回执（经宿主）；不写内部接受、不改覆盖判定
+  bod retention rotate --record <JSONL 路径> [--keep <N>]
+      保留最近 N 行，其余移入 <路径>.1；已有 .1 时拒绝覆盖
+  bod retention runs --record <JSONL 路径> [--limit <N>] [--fail-on-anomaly] [--json]
+      读取本地运行记录，列出最近运行；有坏行或执行时跳过项即报异常
+  bod retention sweep [--apply --confirm <计划摘要>] [--record <JSONL 路径>] [--descriptor <描述文件>] [--json]
+      到期材料删除入口（可交 cron）：默认打印计划与摘要；--apply 需摘要匹配，仍逐项走门禁
+  bod retention review [--descriptor <描述文件>] [--json]
+      只读到期复核：列出当前项目内已到保留期的材料与已导出副本；不删除、不写回执
+  bod impact edge --project <项目> --from <依赖方修订> --to <被依赖修订> \
+      --kind requires|implements|verifies|built_from|deployed_to --basis <依据> \
+      [--scope <范围>] [--descriptor <描述文件>] [--json]
+      登记显式依赖边（方向：from 依赖 to）；项目成员才可写
+  bod impact preview --project <项目> --revision <工作包修订> [--compare-to <旧修订>] [--descriptor <描述文件>] [--json]
+      只读影响预览：有依赖边时按边反向扩散，否则按工作包关联列候选影响面并写未知
+  bod tracking attach --id <跟踪项> --target <客户>:<环境>[:<部署单元>] --file <本地文件> \
+      --key <幂等键> [--file-name <展示名>] [--content-type <MIME>] [--descriptor <描述文件>]
+      登记附件引用（经宿主）：宿主先把字节写入 CAS，再登记材料与目标引用；不写内部接受
   bod tracking observe --id <跟踪项> --key <幂等键> [--descriptor <描述文件>]
       登记一条观察（写命令）：经本机宿主落库，不再自己打开数据库；
       没有宿主时回 BOD_HOST_UNAVAILABLE，不会退化成直连
       --target <客户>:<环境>[:<部署单元>] 恰好一个
       --kind deployment|rollback|manual-evidence   必填：部署与回滚是两件不同的事实
       --observed-at <RFC3339>   必填，业务时间（来源时间）；不默认取现在——晚到补录不能记成今天
+      --content-kind execution-report|test-result|customer-environment-observation|customer-signoff
+          内容语义（这条证据证明了什么）；省略为未分类，读侧不从来源渠道推断
       --source-kind connector|manual|internal   缺省：人工补证=manual，部署/回滚=connector
       --source-revision <修订 ID>   声称 connector 时必填（导入回执的 source_revision_id，
       形如 dsr-…；内容摘要不是 ID），否则「连接器观察」只是自报
@@ -262,6 +303,8 @@ pub(crate) const USAGE: &str = "\
   bod serve --company <id>         产品接口使用的公司（默认 company-default）
   bod serve --config <path>        读取 TOML 配置（未给时用内置默认；文件不合法则拒绝启动）
   bod serve --bootstrap-admin      把公司范围 ManageScope 授给本机账户（只成功一次；不接受主体参数）
+  bod serve --node-listen <addr>   另开节点接入监听（ADR-0016；建议 127.0.0.1:0，由 TLS 代理转发）
+  bod serve --node-public-url <u>  节点制品上传的公开 https 前缀（前置 TLS 代理地址）
   bod serve --allow-origin <o>     放行一个浏览器来源（如 http://127.0.0.1:4173），可重复；发布产物不应使用
   bod serve --json                 就绪后输出机器可读的一行（不含任何令牌）
   bod --help                       显示本帮助
@@ -502,8 +545,29 @@ fn run(args: &[String]) -> Result<String, String> {
         [cmd, rest @ ..] if cmd == "coordination" => coordination(rest),
         [cmd, rest @ ..] if cmd == "tier" => tier(rest),
         [cmd, rest @ ..] if cmd == "tracking" => tracking(rest),
+        [cmd, sub, rest @ ..] if cmd == "impact" && sub == "preview" => {
+            tracking_writes::impact_preview(rest)
+        }
+        [cmd, sub, rest @ ..] if cmd == "impact" && sub == "edge" => {
+            tracking_writes::impact_edge(rest)
+        }
+        [cmd, sub, rest @ ..] if cmd == "retention" && sub == "review" => {
+            tracking_writes::retention_review(rest)
+        }
+        [cmd, sub, rest @ ..] if cmd == "retention" && sub == "sweep" => {
+            tracking_writes::retention_sweep(rest)
+        }
+        [cmd, sub, rest @ ..] if cmd == "retention" && sub == "runs" => {
+            tracking_writes::retention_runs(rest)
+        }
+        [cmd, sub, rest @ ..] if cmd == "retention" && sub == "rotate" => {
+            tracking_writes::retention_rotate(rest)
+        }
         [cmd, rest @ ..] if cmd == "repository" => repository_commands::run(rest),
         [cmd, rest @ ..] if cmd == "channel" => channel_commands::run(rest),
+        [cmd, rest @ ..] if cmd == "management" => management_commands::run(rest),
+        [cmd, rest @ ..] if cmd == "subject" => subject_commands::run(rest),
+        [cmd, sub, rest @ ..] if cmd == "session" && sub == "mint" => subject_commands::mint(rest),
         [cmd, rest @ ..] if cmd == "member" => member_commands::member(rest),
         [cmd, rest @ ..] if cmd == "operator" => member_commands::operator(rest),
         [cmd, rest @ ..] if cmd == "sources" => sources(rest),
@@ -712,7 +776,17 @@ fn count_flag(flags: &[String], name: &str, action: &str) -> Result<u32, String>
         .map_err(|_| format!("{name} 需要非负整数，收到 {raw}\n\n{USAGE}"))
 }
 
-/// `bod handoff drill`：真实演练的秒表与对照记录（4.4 人工耗时 / 5.2 对照）。
+fn optional_count_flag(flags: &[String], name: &str) -> Result<Option<u32>, String> {
+    match flag_value(flags, name) {
+        Some(raw) => raw
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("{name} 需要非负整数，收到 {raw}\n\n{USAGE}")),
+        None => Ok(None),
+    }
+}
+
+/// `bod handoff drill`：真实演练的秒表与对照记录（4.4 接管耗时 / 5.2 对照）。
 ///
 /// 计时不留给人手填：演练者在动作发生时打一档，时间戳由系统时钟写入，读数由两端算出。
 fn handoff_drill(flags: &[String]) -> Result<String, String> {
@@ -723,8 +797,9 @@ fn handoff_drill(flags: &[String]) -> Result<String, String> {
     })?;
     let rest = &flags[1..];
     // 先抓拼错的参数：演练靠人手敲命令，静默忽略一个错字等于丢掉一档读数。
-    const KNOWN: [&str; 11] = [
+    const KNOWN: [&str; 13] = [
         "--root",
+        "--out",
         "--operator",
         "--task",
         "--step",
@@ -735,6 +810,7 @@ fn handoff_drill(flags: &[String]) -> Result<String, String> {
         "--interruptions",
         "--duplicate-runs",
         "--manual-minutes",
+        "--context-calls",
     ];
     for item in rest.iter().filter(|item| item.starts_with("--")) {
         let name = item.split('=').next().unwrap_or(item);
@@ -787,11 +863,15 @@ fn handoff_drill(flags: &[String]) -> Result<String, String> {
             let session = drill::finish(&root, now_ms())?;
             let minutes = session.handoff_minutes()?;
             Ok(format!(
-                "{}\n\n已封存：人工耗时 {minutes:.1} 分钟（由 last_action → handoff_done 的时间戳算出）\n\
+                "{}\n\n已封存：接管耗时 {minutes:.1} 分钟（由 last_action → handoff_done 的时间戳算出）\n\
                  下一步：`bod handoff sample --drill {}` 让接续样本报告引用这份读数\n",
                 drill::to_markdown(&session),
                 root.display()
             ))
+        }
+        "export" => {
+            let out = required_flag(rest, "--out", action)?;
+            drill::export(&root, &PathBuf::from(out))
         }
         "show" => {
             let session = drill::load(&root)?;
@@ -809,21 +889,26 @@ fn handoff_drill(flags: &[String]) -> Result<String, String> {
                 interruptions: count_flag(rest, "--interruptions", action)?,
                 duplicate_runs: count_flag(rest, "--duplicate-runs", action)?,
                 manual_minutes: number_flag(rest, "--manual-minutes", action)?,
+                context_calls: optional_count_flag(rest, "--context-calls")?,
             };
             let note = flag_value(rest, "--note").unwrap_or_default();
             let session = drill::record_arm(&root, arm, &metrics, note, now_ms())?;
             Ok(format!(
-                "已记录 {} 臂读数（接管就绪 {} s / 中断 {} / 重复 {} / 人工补充 {} min）\n\n{}",
+                "已记录 {} 臂读数（接管就绪 {} s / 中断 {} / 重复 {} / 上下文重建 {} min / 上下文调用 {}）\n\n{}",
                 arm.label(),
                 metrics.ready_seconds,
                 metrics.interruptions,
                 metrics.duplicate_runs,
                 metrics.manual_minutes,
+                metrics
+                    .context_calls
+                    .map(|item| item.to_string())
+                    .unwrap_or_else(|| "未记录".to_string()),
                 drill::to_markdown(&session)
             ))
         }
         other => Err(format!(
-            "未知动作 {other}；只接受 start / mark / finish / show / arm\n\n{USAGE}"
+            "未知动作 {other}；只接受 start / mark / finish / export / show / arm\n\n{USAGE}"
         )),
     }
 }
@@ -838,7 +923,7 @@ fn handoff_sample(flags: &[String]) -> Result<String, String> {
     let mut json = false;
     let mut root: Option<PathBuf> = None;
     let mut drill_root: Option<PathBuf> = None;
-    // 缺省是「脚本化，实测无人工介入」。真实读数只认演练记录（--drill）；
+    // 缺省是「脚本化，实测无操作者介入」。真实读数只认演练记录（--drill）；
     // --human-minutes 是徒手给的数字，报告会标成口述值、不算 4.4 证据。
     let mut claimed_minutes: Option<f64> = None;
     let mut index = 0;
@@ -1321,6 +1406,8 @@ fn tracking(flags: &[String]) -> Result<String, String> {
         Some("import-git") => return tracking_writes::import_git(&flags[1..]),
         Some("link") => return tracking_writes::link(&flags[1..]),
         Some("observe") => return tracking_writes::observe(&flags[1..]),
+        Some("accept") => return tracking_writes::accept(&flags[1..]),
+        Some("attach") => return tracking_writes::attach(&flags[1..]),
         Some("draft") => return tracking_writes::draft(&flags[1..]),
         Some("send") => return tracking_writes::send(&flags[1..]),
         Some("send-check") => return tracking_writes::send_check(&flags[1..]),
@@ -1614,29 +1701,6 @@ fn write_failure(err: &bod_app::store::StoreError, hint: String) -> String {
     }
 }
 
-/// 写命令的事务壳：成功就提交，失败就让 `UnitOfWork` 析构回滚，把错误原样交回。
-///
-/// 单独抽出来是为了让「拒绝留痕必须在事务之外」在调用点看得见：这里先结束事务，
-/// 调用方再补审计。顺序反过来的话，审计行会跟着业务行一起回滚——正是这条缺口
-/// 原本的样子。
-fn commit_or_rollback<T>(
-    store: &mut bod_app::store::SqliteStore,
-    body: impl FnOnce(&bod_app::store::UnitOfWork<'_>) -> Result<T, bod_app::store::StoreError>,
-) -> Result<T, bod_app::store::StoreError> {
-    let uow = store.transaction()?;
-    match body(&uow) {
-        Ok(value) => {
-            uow.commit()?;
-            Ok(value)
-        }
-        Err(err) => {
-            // 显式丢弃：`Drop` 里发的 ROLLBACK 才是这段事务真正的结局。
-            drop(uow);
-            Err(err)
-        }
-    }
-}
-
 /// `--target <客户>:<环境>[:<部署单元>]` → 一个目标。
 ///
 /// 分隔符选 `:` 而不是空白：目标身份三段里没有一段允许空格（`environment` 空白即拒绝），
@@ -1801,8 +1865,9 @@ fn default_database_path() -> std::path::PathBuf {
 /// `principal_id` 只用于启动说明与报告，**不参与判定**——判定读的是 `actor`。
 /// 读与写是同一把 `StoreTrackingRead` 锁；只读副本不把写端口交给 `HostServer`。
 struct DeliveryWiring {
-    read: std::sync::Arc<dyn bod_app::delivery_api::TrackingRead>,
-    write: std::sync::Arc<dyn bod_app::delivery_api::TrackingWrite>,
+    read: std::sync::Arc<bod_app::store::read_port::StoreTrackingRead>,
+    write: std::sync::Arc<bod_app::store::read_port::StoreTrackingRead>,
+    node: std::sync::Arc<bod_app::store::node_gateway::StoreNodeGateway>,
     actor: bod_app::delivery_api::DeliveryActor,
     principal_id: String,
 }
@@ -1839,6 +1904,7 @@ fn resolve_database(
 fn delivery_wiring(
     store: bod_app::store::SqliteStore,
     company: &str,
+    cas_root: Option<std::path::PathBuf>,
 ) -> Result<DeliveryWiring, String> {
     use bod_app::delivery_api::DeliveryActor;
 
@@ -1848,6 +1914,10 @@ fn delivery_wiring(
             .to_string()
     })?;
     let port = std::sync::Arc::new(bod_app::store::read_port::StoreTrackingRead::new(store));
+    let node = std::sync::Arc::new(bod_app::store::node_gateway::StoreNodeGateway::new(
+        port.clone(),
+        cas_root,
+    ));
     let actor = DeliveryActor {
         company_id: company.to_string(),
         principal: bod_app::authorization::Principal {
@@ -1859,6 +1929,7 @@ fn delivery_wiring(
     Ok(DeliveryWiring {
         read: port.clone(),
         write: port,
+        node,
         actor,
         principal_id,
     })
@@ -2006,6 +2077,8 @@ fn serve(flags: &[String]) -> Result<String, String> {
     let mut json = false;
     let mut readonly = false;
     let mut bootstrap_admin = false;
+    let mut node_public_url = "https://127.0.0.1".to_string();
+    let mut node_listen: Option<String> = None;
     // 浏览器来源白名单：默认只放行 Tauri 的两种来源，本地开发/实机留证要显式追加。
     let mut allow_origins: Vec<String> = Vec::new();
     let mut index = 0;
@@ -2044,6 +2117,26 @@ fn serve(flags: &[String]) -> Result<String, String> {
                     .get(index + 1)
                     .ok_or_else(|| "--config 需要一个 TOML 文件路径".to_string())?;
                 config_path = Some(value.clone());
+                index += 2;
+            }
+            "--node-listen" => {
+                let value = flags
+                    .get(index + 1)
+                    .ok_or_else(|| "--node-listen 需要一个地址".to_string())?;
+                node_listen = Some(value.clone());
+                index += 2;
+            }
+            "--node-public-url" => {
+                let value = flags
+                    .get(index + 1)
+                    .ok_or_else(|| "--node-public-url 需要一个 https 地址".to_string())?;
+                if !value.starts_with("https://") {
+                    return Err(
+                        "--node-public-url 必须是 https:// 地址：节点拒绝非 https 的上传地址"
+                            .to_string(),
+                    );
+                }
+                node_public_url = value.trim_end_matches('/').to_string();
                 index += 2;
             }
             "--json" => {
@@ -2126,6 +2219,25 @@ fn serve(flags: &[String]) -> Result<String, String> {
     let feed = std::sync::Arc::new(bod_app::event_stream::MemoryFeed::with_capacity(1024));
     let mut server = HostServer::bind_with_feed(&listen, &descriptor_path, now_ms(), feed.clone())
         .map_err(|err| format!("宿主启动失败：{err}"))?;
+    if node_listen.is_some() && node_public_url == "https://127.0.0.1" {
+        return Err(
+            "--node-listen 需要同时给 --node-public-url：节点只接受 https 上传地址，\
+             该地址应是前置 TLS 代理对外暴露的前缀（ADR-0016），不能由节点推导。"
+                .to_string(),
+        );
+    }
+    if let Some(node_listen) = node_listen.as_deref() {
+        server = server
+            .bind_node_listener(node_listen)
+            .map_err(|err| format!("节点监听启动失败：{err}"))?;
+    }
+    if let Some(path) = database.as_ref() {
+        let cas_root = path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("cas");
+        server = server.with_cas_root(cas_root);
+    }
     // 来源白名单必须在 `run` 之前定：它决定浏览器能不能读到跨源响应。
     for origin in &allow_origins {
         server.allow_origin(origin);
@@ -2141,7 +2253,15 @@ fn serve(flags: &[String]) -> Result<String, String> {
     // 产品接口装配（P8 7.6.2）：主体在**这里**定一次，请求无权改。
     let product_api = match (database.as_ref(), opened_store, replica) {
         (Some(path), Some(store), true) => {
-            let wiring = delivery_wiring(store, &company)?;
+            let wiring = delivery_wiring(
+                store,
+                &company,
+                database.as_ref().map(|path| {
+                    path.parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .join("cas")
+                }),
+            )?;
             let note = format!(
                 "产品接口：GET /api/v1/delivery-tracking/{{id}}（主体 {} / 公司 {company} / 库 {} 只读副本，不取写锁）",
                 wiring.principal_id,
@@ -2151,14 +2271,24 @@ fn serve(flags: &[String]) -> Result<String, String> {
             note
         }
         (Some(path), Some(store), false) => {
-            let wiring = delivery_wiring(store, &company)?;
+            let wiring = delivery_wiring(
+                store,
+                &company,
+                database.as_ref().map(|path| {
+                    path.parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .join("cas")
+                }),
+            )?;
             let epoch = epoch.expect("取锁成功则必有 epoch");
             let note = format!(
                 "产品接口：GET/POST /api/v1/delivery-*（主体 {} / 公司 {company} / 库 {} 可写 epoch={epoch}）",
                 wiring.principal_id,
                 path.display()
             );
-            server = server.with_writable_delivery(wiring.read, wiring.write, wiring.actor);
+            server = server
+                .with_writable_delivery(wiring.read, wiring.write, wiring.actor)
+                .with_node_gateway(wiring.node, node_public_url.clone());
             note
         }
         (None, None, false) => format!(
@@ -2196,6 +2326,7 @@ fn serve(flags: &[String]) -> Result<String, String> {
             "descriptor": descriptor_path.display().to_string(),
             "events_sequence": ready_sequence,
             "readonly": replica,
+            "node_address": server.node_address(),
         });
         println!("{line}");
         // 机器可读的那一行保持只有一个 JSON 对象；装配说明走 stderr。
@@ -2245,68 +2376,52 @@ fn tier(flags: &[String]) -> Result<String, String> {
     }
 }
 
-/// 13 个触发事实的合法名。
-///
-/// **必须校验**：拼错一个名字会被当成「没观察到」，于是结论从「缺能力」悄悄变成
-/// 「快路径」——命令不报错，只是给出另一个答案。这是最不该静默的一类错误。
-const TIER_TRIGGER_NAMES: &[&str] = &[
-    "deterministic-input",
-    "evidence-valid",
-    "required-checks-available",
-    "counter-evidence",
-    "evidence-gap",
-    "incumbent-eligible",
-    "capability-missing",
-    "authorization-missing",
-    "handover-requested",
-    "check-value-declining",
-    "window-exhausted",
-    "budget-exhausted",
-    "rounds-exhausted",
-];
-
-/// `bod tier decide`。
+/// `bod tier decide`：经宿主读当前档位、判定并写库。
 ///
 /// 三个「事实开关」的分工：`--trigger` 表示该事实成立，`--missing` 表示查过但没有这条记录，
 /// `--unknown` 表示记录在但不足以判定。**都没写的事实按「没观察到」处理**（`Known(false)`），
 /// 这是安全的默认方向——它只会让结论更保守，不会凭空触发一次升档。
+///
+/// 判定与写库都在宿主（ADR-0011）。本地先跑同一份校验，拼错事实名/恢复条件不成对时
+/// 不必连宿主就能报错；宿主再用同一份校验兜底。
 fn tier_decide(flags: &[String]) -> Result<String, String> {
-    use bod_app::domain::compute_tier::{
-        self, AutonomyLevel, ComputeTier, ResumeCondition, RiskClass, TierInput, Triggers,
-    };
-    use bod_app::domain::coordination::Fact;
-    use bod_app::store::tiers::TierChangeRequest;
+    use bod_app::tier_command::{TierCommand, TierDecisionReport, TierErrorResponse};
 
-    let mut db: Option<std::path::PathBuf> = None;
-    let mut company = "company-default".to_string();
+    let mut descriptor: Option<std::path::PathBuf> = None;
     let mut project: Option<String> = None;
     let mut issue: Option<String> = None;
     let mut correlation: Option<String> = None;
-    let mut required_raw: Option<String> = None;
-    let mut current_raw: Option<String> = None;
-    let mut ceiling_raw: Option<String> = None;
-    let mut autonomy_raw: Option<String> = None;
-    let mut risk_raw: Option<String> = None;
+    let mut required: Option<String> = None;
+    let mut current: Option<String> = None;
+    let mut ceiling: Option<String> = None;
+    let mut autonomy: Option<String> = None;
+    let mut risk: Option<String> = None;
     let mut window: Option<String> = None;
     let mut policy = "policy-r1".to_string();
     let mut resume_condition: Option<String> = None;
     let mut resume_owner: Option<String> = None;
     let mut decided_at: Option<String> = None;
     let mut fired: Vec<String> = Vec::new();
-    let mut unsettled: Vec<String> = Vec::new();
-    let mut absent: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
     let mut dry_run = false;
     let mut index = 0;
 
     while index < flags.len() {
         match flags[index].as_str() {
-            "--db" => {
-                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+            "--descriptor" => {
+                descriptor = Some(std::path::PathBuf::from(flag_arg(
+                    flags,
+                    index,
+                    "--descriptor",
+                )?));
                 index += 2;
             }
-            "--company" => {
-                company = flag_arg(flags, index, "--company")?;
-                index += 2;
+            "--db" | "--company" => {
+                return Err(tracking_writes::refuse_write_flag(
+                    "tier decide",
+                    flags[index].as_str(),
+                ));
             }
             "--project" => {
                 project = Some(flag_arg(flags, index, "--project")?);
@@ -2321,23 +2436,23 @@ fn tier_decide(flags: &[String]) -> Result<String, String> {
                 index += 2;
             }
             "--required" => {
-                required_raw = Some(flag_arg(flags, index, "--required")?);
+                required = Some(flag_arg(flags, index, "--required")?);
                 index += 2;
             }
             "--current" => {
-                current_raw = Some(flag_arg(flags, index, "--current")?);
+                current = Some(flag_arg(flags, index, "--current")?);
                 index += 2;
             }
             "--ceiling" => {
-                ceiling_raw = Some(flag_arg(flags, index, "--ceiling")?);
+                ceiling = Some(flag_arg(flags, index, "--ceiling")?);
                 index += 2;
             }
             "--autonomy" => {
-                autonomy_raw = Some(flag_arg(flags, index, "--autonomy")?);
+                autonomy = Some(flag_arg(flags, index, "--autonomy")?);
                 index += 2;
             }
             "--risk" => {
-                risk_raw = Some(flag_arg(flags, index, "--risk")?);
+                risk = Some(flag_arg(flags, index, "--risk")?);
                 index += 2;
             }
             "--window" => {
@@ -2365,11 +2480,11 @@ fn tier_decide(flags: &[String]) -> Result<String, String> {
                 index += 2;
             }
             "--unknown" => {
-                unsettled.push(flag_arg(flags, index, "--unknown")?);
+                unknown.push(flag_arg(flags, index, "--unknown")?);
                 index += 2;
             }
             "--missing" => {
-                absent.push(flag_arg(flags, index, "--missing")?);
+                missing.push(flag_arg(flags, index, "--missing")?);
                 index += 2;
             }
             "--dry-run" => {
@@ -2380,207 +2495,86 @@ fn tier_decide(flags: &[String]) -> Result<String, String> {
         }
     }
 
-    for name in fired.iter().chain(unsettled.iter()).chain(absent.iter()) {
-        if !TIER_TRIGGER_NAMES.contains(&name.as_str()) {
-            return Err(format!(
-                "未知的触发事实 {name}：可用的是 {}\n\n{USAGE}",
-                TIER_TRIGGER_NAMES.join(", ")
-            ));
-        }
-    }
-
-    let db = db.ok_or_else(|| format!("tier decide 需要 --db <数据库路径>\n\n{USAGE}"))?;
     let issue = issue.ok_or_else(|| format!("tier decide 需要 --issue <工作包>\n\n{USAGE}"))?;
-    // 主体从本机账户认，**不给命令行自报的口子**（与 `cli_principal` 同一条理由：
-    // 能改写主体就等于把审计归属交给调用方）。
-    let principal = cli_principal()?;
-    let actor = principal.id.as_str().to_string();
     let window =
         window.ok_or_else(|| format!("tier decide 需要 --window <观察窗口>\n\n{USAGE}"))?;
-
-    // 先打开库读当前档位：调用方手填 `--current` 是最容易错的一格——
-    // 填旧了会把「维持」判成「升档」，填新了会把「升档」判成「维持」。
-    // 所以默认从库里读，`--current` 只在需要显式覆盖时给。
-    // 代价：`--dry-run` 也会开库（不存在就建），因为它同样要知道当前档位才能判。
-    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
-        .map_err(|err| format!("打开数据库失败：{err}"))?;
-    let existing = store
-        .latest_tier(&issue)
-        .map_err(|err| format!("读当前档位失败：{err}"))?;
-
-    let tier_arg = |flag: &str, raw: Option<&str>| -> Result<Option<ComputeTier>, String> {
-        match raw {
-            None => Ok(None),
-            Some(text) => ComputeTier::parse(text)
-                .map(Some)
-                .ok_or_else(|| format!("{flag} 只能是 G0 / G1 / G2 / G3，收到 {text}\n\n{USAGE}")),
-        }
-    };
-
-    let triggers = Triggers {
-        deterministic_input: fact_value("deterministic-input", &fired, &absent, &unsettled),
-        evidence_valid: fact_value("evidence-valid", &fired, &absent, &unsettled),
-        required_checks_available: fact_value(
-            "required-checks-available",
-            &fired,
-            &absent,
-            &unsettled,
-        ),
-        counter_evidence: fact_value("counter-evidence", &fired, &absent, &unsettled),
-        evidence_gap: fact_value("evidence-gap", &fired, &absent, &unsettled),
-        incumbent_eligible: fact_value("incumbent-eligible", &fired, &absent, &unsettled),
-        capability_missing: fact_value("capability-missing", &fired, &absent, &unsettled),
-        authorization_missing: fact_value("authorization-missing", &fired, &absent, &unsettled),
-        handover_requested: fired.iter().any(|item| item == "handover-requested"),
-        check_value_declining: fact_value("check-value-declining", &fired, &absent, &unsettled),
-        window_exhausted: fact_value("window-exhausted", &fired, &absent, &unsettled),
-        budget_exhausted: fact_value("budget-exhausted", &fired, &absent, &unsettled),
-        rounds_exhausted: fact_value("rounds-exhausted", &fired, &absent, &unsettled),
-    };
-
-    // 恢复条件与责任人必须成对：只给一半的话，「写明责任人」这条要求会落空一半。
-    let resume = match (resume_condition, resume_owner) {
-        (None, None) => None,
-        (Some(condition), Some(owner)) => Some(ResumeCondition { condition, owner }),
-        _ => {
-            return Err(format!(
-                "--resume-condition 与 --resume-owner 必须同时给（只给一半等于没写恢复条件）\n\n{USAGE}"
-            ));
-        }
-    };
-
-    let input = TierInput {
-        required: match tier_arg("--required", required_raw.as_deref())? {
-            Some(tier) => Fact::Known(tier),
-            // 不给 --required 就是「判不了」：判不了不该被当成 G0，那会让结论偏乐观。
-            None => Fact::Missing,
-        },
-        current: match tier_arg("--current", current_raw.as_deref())? {
-            // 显式给了就用给的（用于演练或纠正库里明显不对的值）。
-            Some(tier) => Some(tier),
-            // 否则取库里那行的值：这才让「重复触发且无新证据 → 维持」自然成立，
-            // 而不是每次都要调用方自己记住上次是哪一档。
-            None => existing.as_ref().and_then(|row| row.compute_tier),
-        },
-        ceiling: tier_arg("--ceiling", ceiling_raw.as_deref())?,
-        autonomy: match autonomy_raw.as_deref() {
-            None => Fact::Missing,
-            Some(text) => Fact::Known(AutonomyLevel::parse(text).ok_or_else(|| {
-                format!("--autonomy 只能是 L1 / L2 / L3，收到 {text}\n\n{USAGE}")
-            })?),
-        },
-        risk: match risk_raw.as_deref() {
-            None => Fact::Missing,
-            Some(text) => Fact::Known(RiskClass::parse(text).ok_or_else(|| {
-                format!("--risk 只能是 low / medium / high，收到 {text}\n\n{USAGE}")
-            })?),
-        },
-        triggers,
+    let command = TierCommand {
+        issue_uid: issue,
+        project_id: project,
         observation_window: window,
         policy_revision: policy,
-        resume,
+        required,
+        current,
+        ceiling,
+        autonomy,
+        risk,
+        resume_condition,
+        resume_owner,
+        fired,
+        missing,
+        unknown,
+        dry_run,
+        correlation_id: correlation,
+        decided_at,
     };
+    bod_app::tier_command::validate_command(&command)
+        .map_err(|err| format!("{}（{}）\n\n{USAGE}", err.message, err.code))?;
+    let payload = serde_json::to_value(&command).map_err(|err| format!("序列化失败：{err}"))?;
+    let (_, status, text) =
+        tracking_writes::post_to_host(descriptor, "/api/v1/tier-decisions", &payload)?;
+    if status != 200 {
+        let error: TierErrorResponse =
+            serde_json::from_str(&text).map_err(|err| format!("宿主拒绝体不是 JSON：{err}"))?;
+        return Err(format!("{}（{}）", error.message, error.error));
+    }
+    let report: TierDecisionReport =
+        serde_json::from_str(&text).map_err(|err| format!("宿主回包不是判定结果：{err}"))?;
+    Ok(render_tier_report(&report))
+}
 
-    let decision = compute_tier::decide(&input);
-
+fn render_tier_report(report: &bod_app::tier_command::TierDecisionReport) -> String {
     let mut lines = vec![
-        format!(
-            "判定：{}（{}）",
-            decision.conversion.as_str(),
-            decision.disposition.as_str()
-        ),
-        match (input.current, decision.tier) {
-            (Some(before), Some(after)) => {
-                format!("档位：{} → {}", before.as_str(), after.as_str())
-            }
-            (None, Some(after)) => format!("档位：首次写定 {}", after.as_str()),
-            (_, None) => "档位：（待决，不写库）".to_string(),
+        format!("判定：{}（{}）", report.conversion, report.disposition),
+        match (report.current.as_deref(), report.tier.as_deref()) {
+            (Some(before), Some(after)) => format!("档位：{before} → {after}"),
+            (None, Some(after)) => format!("档位：首次写定 {after}"),
+            _ => "档位：（待决，不写库）".to_string(),
         },
         format!(
             "上限截断：{}",
-            if decision.capped_by_ceiling {
+            if report.capped_by_ceiling {
                 "是"
             } else {
                 "否"
             }
         ),
-        format!("依据：{}", decision.basis),
+        format!("依据：{}", report.basis),
         format!(
             "退出边界：保留 [{}]；更新 [{}]",
-            decision.exit.keeps.join(", "),
-            decision.exit.updates.join(", ")
+            report.keeps.join(", "),
+            report.updates.join(", ")
         ),
     ];
-    if let Some(key) = decision.exit.dedupe_key.as_deref() {
+    if let Some(key) = report.dedupe_key.as_deref() {
         lines.push(format!("去重键：{key}"));
     }
-    if let Some(text) = decision.exit.resume_condition.as_deref() {
+    if let Some(text) = report.resume_condition.as_deref() {
         lines.push(format!("恢复条件：{text}"));
     }
-
-    if dry_run {
-        lines.push("写入：跳过（--dry-run）".to_string());
-        return Ok(lines.join("\n"));
+    match report.skipped.as_deref() {
+        Some("dry-run") => lines.push("写入：跳过（--dry-run）".to_string()),
+        Some("pending") => lines.push("写入：跳过（结论是待决，不写库）".to_string()),
+        _ => {}
     }
-    if !decision.disposition.writes_tier() {
-        lines.push("写入：跳过（结论是待决，不写库）".to_string());
-        return Ok(lines.join("\n"));
+    if let Some(written) = &report.written {
+        lines.push(format!(
+            "写入：issue={} 代次={} 档位={}",
+            written.issue_uid,
+            written.generation,
+            written.compute_tier.as_deref().unwrap_or("（未写）")
+        ));
     }
-
-    let now = now_ms();
-    let decided_at = decided_at.unwrap_or_else(|| bod_app::conformance_report::utc_stamp(now));
-    let correlation = correlation.unwrap_or_else(|| format!("tier-{issue}-{now}"));
-    let uow = store
-        .transaction()
-        .map_err(|err| format!("开启事务失败：{err}"))?;
-    let request = TierChangeRequest {
-        company_id: company.as_str(),
-        project_id: project.as_deref(),
-        issue_uid: issue.as_str(),
-        actor: actor.as_str(),
-        correlation_id: correlation.as_str(),
-        decision: &decision,
-        decided_at: decided_at.as_str(),
-        recorded_at_ms: now,
-    };
-    let row = uow
-        .record_tier_change(&request)
-        .map_err(|err| match err.as_code() {
-            Some(code) => format!("写档位被拒（{code}）：{err}"),
-            None => format!("写档位失败：{err}"),
-        })?;
-    uow.commit()
-        .map_err(|err| format!("提交档位变化失败：{err}"))?;
-
-    lines.push(format!(
-        "写入：issue={} 代次={} 档位={}",
-        row.issue_uid,
-        row.generation,
-        row.compute_tier
-            .map(ComputeTier::as_str)
-            .unwrap_or("（未写）")
-    ));
-    Ok(lines.join("\n"))
-}
-
-/// 把一个事实名映射成三态。写在命令层而不是 `compute_tier` 里，
-/// 是因为「没写这个参数」只有命令行知道它的含义。
-fn fact_value(
-    name: &str,
-    fired: &[String],
-    absent: &[String],
-    unsettled: &[String],
-) -> bod_app::domain::coordination::Fact<bool> {
-    use bod_app::domain::coordination::Fact;
-    if fired.iter().any(|item| item == name) {
-        Fact::Known(true)
-    } else if absent.iter().any(|item| item == name) {
-        Fact::Missing
-    } else if unsettled.iter().any(|item| item == name) {
-        Fact::Unknown
-    } else {
-        Fact::Known(false)
-    }
+    lines.join("\n")
 }
 
 fn coordination(flags: &[String]) -> Result<String, String> {
@@ -2853,182 +2847,23 @@ fn gap_arg(key: &bod_app::store::gaps::GapKey) -> String {
 
 /// 解析 `--gap`。段内不得含冒号：`rule_revision` 与 `window_key` 都是调用方给的键，
 /// 若允许段内含冒号，「五段」就会变成「四段或六段」，而错误会拖到写库那一刻才暴露。
-fn parse_gap_arg(company: &str, raw: &str) -> Result<bod_app::store::gaps::GapKey, String> {
-    use bod_app::store::gaps::SubjectKind;
-
-    let parts: Vec<&str> = raw.split(':').collect();
-    let [kind, subject_id, rule_revision, trigger_source, window_key] = parts.as_slice() else {
-        return Err(format!(
-            "--gap 需要五段（主体类:主体:规则修订:触发来源:窗口），收到 {} 段：{raw}\n\
-             用 `bod coordination gaps --db <库> --package <工作包>` 可以拿到可直接粘贴的写法",
-            parts.len()
-        ));
-    };
-    let subject_kind = SubjectKind::parse(kind).ok_or_else(|| {
-        format!("--gap 的第一段只接受 work_package / issue / project，收到 {kind}")
-    })?;
-    if subject_id.is_empty()
-        || rule_revision.is_empty()
-        || trigger_source.is_empty()
-        || window_key.is_empty()
-    {
-        return Err(format!("--gap 的五段都不能为空：{raw}"));
-    }
-    Ok(bod_app::store::gaps::GapKey {
-        company_id: company.to_string(),
-        subject_kind,
-        subject_id: (*subject_id).to_string(),
-        rule_revision: (*rule_revision).to_string(),
-        trigger_source: (*trigger_source).to_string(),
-        window_key: (*window_key).to_string(),
-    })
-}
-
-/// 解析 `--budget`：`范围类:范围:维度[:币种]`。
+/// `bod coordination regroup`：经宿主跑一次协调运行。
 ///
-/// 为什么不给默认值：六种库存维度单位不可比（§11.1），替调用方挑一维等于替它决定
-/// 「这个包受哪一维预算约束」。挑错了不报错，只给一个**看起来合理**的结论。
-fn parse_budget_arg(
-    raw: &str,
-) -> Result<
-    (
-        bod_app::domain::budget::BudgetScopeKind,
-        String,
-        bod_app::domain::budget::Dimension,
-        String,
-    ),
-    String,
-> {
-    use bod_app::domain::budget::{BudgetScopeKind, Dimension};
-
-    let parts: Vec<&str> = raw.split(':').collect();
-    let (kind, scope, dimension, currency) = match parts.as_slice() {
-        [kind, scope, dimension] => (*kind, *scope, *dimension, ""),
-        [kind, scope, dimension, currency] => (*kind, *scope, *dimension, *currency),
-        _ => {
-            return Err(format!(
-                "--budget 需要三段或四段（范围类:范围:维度[:币种]），收到 {} 段：{raw}",
-                parts.len()
-            ));
-        }
-    };
-    let scope_kind = BudgetScopeKind::parse(kind).ok_or_else(|| {
-        format!(
-            "--budget 的范围类只接受 company / project / agent / run / work_package，收到 {kind}"
-        )
-    })?;
-    let dimension = Dimension::parse(dimension).ok_or_else(|| {
-        format!(
-            "--budget 的维度只接受 money_micros / tokens / calls / duration_ms / disk_bytes / \
-             concurrency，收到 {dimension}"
-        )
-    })?;
-    if dimension.requires_currency() && currency.trim().is_empty() {
-        return Err(format!(
-            "--budget 的维度 {} 需要币种（第四段）：金额类不与其它维度混算",
-            dimension.as_str()
-        ));
-    }
-    if !dimension.requires_currency() && !currency.trim().is_empty() {
-        return Err(format!(
-            "--budget 的维度 {} 不带币种，第四段必须为空",
-            dimension.as_str()
-        ));
-    }
-    if scope.trim().is_empty() {
-        return Err(format!("--budget 的第二段（范围 id）不能为空：{raw}"));
-    }
-    Ok((
-        scope_kind,
-        scope.to_string(),
-        dimension,
-        currency.to_string(),
-    ))
-}
-
-/// 规划要核的能力项：研判说「能力不满足」时，失败的那个槽名就是这一项。
-///
-/// 只有这一支给出非空列表：别的缺口（授权/容量/独立性/无现任）不是「能力不够」，
-/// 给一个空要求不是「已覆盖」，而是「本次没有能力要求要核」（见 `ReorgCandidate` 的文档）。
-fn required_capabilities(
-    snapshot: &bod_app::domain::coordination::CoordinationSnapshot,
-    assessment: &bod_app::domain::Assessment,
-) -> Result<Vec<String>, String> {
-    use bod_app::domain::coordination::{Capability, Fact, NextAction, UnmetCondition};
-
-    let NextAction::RequestAdjustment { unmet } = &assessment.next else {
-        return Ok(Vec::new());
-    };
-    if *unmet != UnmetCondition::Capability {
-        return Ok(Vec::new());
-    }
-    match &snapshot.incumbent.capability {
-        Fact::Known(Capability::Insufficient {
-            missing_capability, ..
-        }) => Ok(vec![missing_capability.clone()]),
-        Fact::Known(Capability::Expired { slot, .. }) => Ok(vec![slot.clone()]),
-        other => Err(format!(
-            "研判说「能力不满足」，但快照里没有失败的那个槽名（{other:?}）：\
-             规划要核的正是这一项，编不出来就不提交"
-        )),
-    }
-}
-
-/// 本次改组要盖号的包。`Release` 不改写修订（差量里没有新修订可落）。
-///
-/// 增援的新包 `expected_revision` 为 `None`：它还没有过任何一次改组，
-/// 库侧指针本来就是空的，填一个「我看到的修订」反而是假话。
-fn packages_for(
-    outcome: &bod_app::collaboration_plan::ReorgOutcome,
-    package_id: &str,
-    next_revision: &str,
-    current_revision: &str,
-    reinforcement: Option<&str>,
-) -> Vec<bod_app::store::generations::PackageAssignment> {
-    use bod_app::collaboration_plan::{DeltaKind, ReorgOutcome};
-    use bod_app::store::generations::PackageAssignment;
-
-    let ReorgOutcome::Changes(delta) = outcome else {
-        return Vec::new();
-    };
-    match delta.kind {
-        DeltaKind::Transfer => vec![PackageAssignment {
-            issue_uid: package_id.to_string(),
-            revision_id: Some(next_revision.to_string()),
-            expected_revision: Some(current_revision.to_string()),
-        }],
-        DeltaKind::Reinforcement => vec![PackageAssignment {
-            issue_uid: reinforcement.unwrap_or(package_id).to_string(),
-            revision_id: Some(next_revision.to_string()),
-            expected_revision: None,
-        }],
-        DeltaKind::Release => vec![PackageAssignment {
-            issue_uid: package_id.to_string(),
-            revision_id: None,
-            expected_revision: Some(current_revision.to_string()),
-        }],
-    }
-}
-
+/// 装配、研判、规划、提交全在宿主（ADR-0011）；本地用同一份命令校验先挡拼写错误，
+/// 不必连宿主就能报「--gap 缺段」「--expected-generation 不接受 0」。退出码 0 表示
+/// 运行跑完并留下记录，**不表示改组成功**：看 `提交：` 与 `commit_outcome`。
 fn coordination_regroup(flags: &[String]) -> Result<String, String> {
-    use bod_app::collaboration_plan::{ReorgInput, ReorgOutcome, ReorgPlan};
-    use bod_app::coordination_run::{Branch, TriggerKind};
-    use bod_app::domain::coordination::{
-        Fact, NextAction, TaskAssessment, TriggerReason, WorkPackageRef,
-    };
-    use bod_app::store::coordination_facts::{BudgetProbe, CoordinationFactsRequest};
-    use bod_app::store::generations::{RegroupRequest, RunContext, RunOutcome};
+    use bod_app::coordination_command::{RegroupCommand, RegroupErrorResponse, RegroupReport};
 
-    let mut db: Option<std::path::PathBuf> = None;
-    let mut company = "company-default".to_string();
+    let mut descriptor: Option<std::path::PathBuf> = None;
     let mut package: Option<String> = None;
     let mut revision: Option<String> = None;
     let mut next_revision: Option<String> = None;
     let mut evidence_revision: Option<i64> = None;
-    let mut budget_raw: Option<String> = None;
-    let mut trigger: Option<TriggerReason> = None;
-    let mut run_trigger: Option<TriggerKind> = None;
-    let mut gap_raw: Option<String> = None;
+    let mut budget: Option<String> = None;
+    let mut trigger: Option<String> = None;
+    let mut run_trigger: Option<String> = None;
+    let mut gap: Option<String> = None;
     let mut reinforcement: Option<String> = None;
     let mut temporary_grants: Vec<String> = Vec::new();
     let mut allow_release = false;
@@ -3038,13 +2873,19 @@ fn coordination_regroup(flags: &[String]) -> Result<String, String> {
     let mut index = 0;
     while index < flags.len() {
         match flags[index].as_str() {
-            "--db" => {
-                db = Some(std::path::PathBuf::from(flag_arg(flags, index, "--db")?));
+            "--descriptor" => {
+                descriptor = Some(std::path::PathBuf::from(flag_arg(
+                    flags,
+                    index,
+                    "--descriptor",
+                )?));
                 index += 2;
             }
-            "--company" => {
-                company = flag_arg(flags, index, "--company")?;
-                index += 2;
+            "--db" | "--company" => {
+                return Err(tracking_writes::refuse_write_flag(
+                    "coordination regroup",
+                    flags[index].as_str(),
+                ));
             }
             "--package" => {
                 package = Some(flag_arg(flags, index, "--package")?);
@@ -3067,37 +2908,19 @@ fn coordination_regroup(flags: &[String]) -> Result<String, String> {
                 index += 2;
             }
             "--budget" => {
-                budget_raw = Some(flag_arg(flags, index, "--budget")?);
+                budget = Some(flag_arg(flags, index, "--budget")?);
                 index += 2;
             }
             "--trigger" => {
-                let raw = flag_arg(flags, index, "--trigger")?;
-                trigger = Some(TriggerReason::parse(&raw).ok_or_else(|| {
-                    let values: Vec<&str> = TriggerReason::ALL
-                        .iter()
-                        .map(|item| item.as_str())
-                        .collect();
-                    format!(
-                        "--trigger 只接受研判侧的十种来源（{}），收到 {raw}",
-                        values.join(" / ")
-                    )
-                })?);
+                trigger = Some(flag_arg(flags, index, "--trigger")?);
                 index += 2;
             }
             "--run-trigger" => {
-                let raw = flag_arg(flags, index, "--run-trigger")?;
-                run_trigger = Some(TriggerKind::parse(&raw).ok_or_else(|| {
-                    let values: Vec<&str> =
-                        TriggerKind::ALL.iter().map(|item| item.as_str()).collect();
-                    format!(
-                        "--run-trigger 只接受运行记录的五种来源（{}），收到 {raw}",
-                        values.join(" / ")
-                    )
-                })?);
+                run_trigger = Some(flag_arg(flags, index, "--run-trigger")?);
                 index += 2;
             }
             "--gap" => {
-                gap_raw = Some(flag_arg(flags, index, "--gap")?);
+                gap = Some(flag_arg(flags, index, "--gap")?);
                 index += 2;
             }
             "--reinforcement-package" => {
@@ -3114,19 +2937,11 @@ fn coordination_regroup(flags: &[String]) -> Result<String, String> {
             }
             "--expected-generation" => {
                 let raw = flag_arg(flags, index, "--expected-generation")?;
-                let parsed = raw.parse::<u64>().map_err(|_| {
+                declared_generation = Some(raw.parse::<u64>().map_err(|_| {
                     format!(
                         "--expected-generation 需要正整数，收到 {raw}：代次是序号，不是任意整数"
                     )
-                })?;
-                // 代次从第 1 代起（`latest_generation` 无行时按 1 解释）。声明 0 必然判 stale，
-                // 而报错会说「规划时是第 0 代，当前是第 1 代」——把参数错误说成「代次变了」。
-                if parsed == 0 {
-                    return Err("--expected-generation 不接受 0：组织代次从第 1 代起，\
-                         声明 0 只会被读成「代次已变」而不是「参数写错」"
-                        .to_string());
-                }
-                declared_generation = Some(parsed);
+                })?);
                 index += 2;
             }
             "--in-flight-runs" => {
@@ -3149,7 +2964,6 @@ fn coordination_regroup(flags: &[String]) -> Result<String, String> {
         }
     }
 
-    let db = db.ok_or_else(|| format!("coordination regroup 需要 --db <数据库路径>\n\n{USAGE}"))?;
     let package = package
         .ok_or_else(|| format!("coordination regroup 需要 --package <工作包>\n\n{USAGE}"))?;
     let revision = revision.ok_or_else(|| {
@@ -3168,7 +2982,7 @@ fn coordination_regroup(flags: &[String]) -> Result<String, String> {
             "coordination regroup 需要 --evidence-revision <整数>：运行记录与证据围栏都读它\n\n{USAGE}"
         )
     })?;
-    let budget_raw = budget_raw.ok_or_else(|| {
+    let budget = budget.ok_or_else(|| {
         format!(
             "coordination regroup 需要 --budget <范围类:范围:维度[:币种]>：\
              预算维度不由命令替调用方挑\n\n{USAGE}"
@@ -3183,7 +2997,7 @@ fn coordination_regroup(flags: &[String]) -> Result<String, String> {
              它与研判侧的 --trigger 是两个值域，不互相映射（design D20 四）\n\n{USAGE}"
         )
     })?;
-    let gap_raw = gap_raw.ok_or_else(|| {
+    let gap = gap.ok_or_else(|| {
         format!(
             "coordination regroup 需要 --gap <主体类:主体:规则修订:触发来源:窗口>：\
              改组必须挂在一条真实缺口上\n\n{USAGE}"
@@ -3196,246 +3010,60 @@ fn coordination_regroup(flags: &[String]) -> Result<String, String> {
              （`runs` 与 `invocations` 的终态集合不同），所以由调用方明确给出，不默认成 0\n\n{USAGE}"
         )
     })?;
-    let gap = parse_gap_arg(&company, &gap_raw)?;
-    let budget_parts = parse_budget_arg(&budget_raw)?;
 
-    let principal = cli_principal()?;
-    let actor = principal.id.as_str().to_string();
-    let now = now_ms();
-    let mut store = bod_app::store::SqliteStore::open(&db, &BodConfig::default())
-        .map_err(|err| format!("coordination regroup 打开数据库失败：{err}"))?;
-
-    // ---- 事务外：装配 → 研判 → 规划（三步都只读） ----
-    let (snapshot, assessment, planning) = {
-        let port = store.coordination_facts();
-        let request = CoordinationFactsRequest {
-            company_id: &company,
-            package: WorkPackageRef::new(package.clone(), revision.clone()),
-            trigger,
-            evidence_revision: Fact::Known(evidence_revision.max(0) as u64),
-            // 本次命令**不读历史研判基线**：`coordination_runs` 里有上次运行的触发修订，
-            // 但「上次运行」是否等于「上次研判」需要一条明确口径，本项不替它定。
-            // 缺基线时研判给局部重验，这个方向是安全的（多验一次，不是少验一次）。
-            last_assessed_revision: Fact::Missing,
-            impact: vec![WorkPackageRef::new(package.clone(), revision.clone())],
-            budget: BudgetProbe {
-                scope_kind: budget_parts.0,
-                scope_id: &budget_parts.1,
-                dimension: budget_parts.2,
-                currency: &budget_parts.3,
-            },
-            now_ms: now,
-        };
-        let snapshot = port
-            .assemble(&request)
-            .map_err(|err| format!("装配失败：{}（{}）", err.explain(), err.as_code()))?;
-        let assessment = TaskAssessment::assess(&snapshot);
-        let planning = port
-            .planning_candidates(&company, &package)
-            .map_err(|err| format!("候选装配失败：{}（{}）", err.explain(), err.as_code()))?;
-        (snapshot, assessment, planning)
-    };
-
-    // ---- 规划：不调规划就能定的分支先定下来，`planning_calls` 才是真话 ----
-    let (outcome, planning_calls) = match ReorgPlan::settle_without_planning(&assessment) {
-        Some(outcome) => (outcome, 0),
-        None => {
-            let required = required_capabilities(&snapshot, &assessment)?;
-            let input = ReorgInput {
-                package_id: package.clone(),
-                // 现任只认认领记录：研判的回落（认领 → 被指派者）在库层做过一次，
-                // 但那一层已经决定这条分支走不走得下去——请求调整必然有认领。
-                current_assignee: match &snapshot.incumbent.claim {
-                    Fact::Known(claim) => Fact::Known(claim.claimant.as_str().to_string()),
-                    Fact::Missing => Fact::Missing,
-                    Fact::Unknown => Fact::Unknown,
-                },
-                current_revision: revision.clone(),
-                next_revision: next_revision.clone(),
-                required_capabilities: required,
-                // 范围键取项目 id：候选的 `granted_scopes` 就是按项目键投影的。
-                scope: planning.project_id.clone(),
-                candidates: planning.candidates.clone(),
-                reinforcement_package: reinforcement.clone(),
-                temporary_grants: temporary_grants.clone(),
-                allow_release,
-                in_flight_runs,
-            };
-            (ReorgPlan::plan(&assessment, &input), 1)
-        }
-    };
-
-    let branch = Branch::parse(assessment.next.branch_str()).ok_or_else(|| {
-        format!(
-            "内部分支 {} 不在 Branch 枚举里：运行记录写不下去，不猜一个",
-            assessment.next.branch_str()
-        )
-    })?;
-    // 代次 CAS 值：调用方声明优先，没声明才取本次装配的快照。
-    //
-    // 为什么两者可以不同：研判看的是**现状**（拿过期事实去研判，分支本身就会判错），
-    // 而 CAS 比的是**规划者做判断时看到的那一版**——那是调用方才知道的事。
-    // 混成一个值，就让「我规划时看到第 1 代」无处表达，D06 的「旧代次结果不能写入」
-    // 在命令层根本没有入口（只能在库层传一个旧值，那不算端到端）。
-    //
-    // 这个参数只**增加**拒绝：库层唯一的代次围栏不变（`expected != current` → `StaleGeneration`），
-    // 不传时行为与之前逐字一致。它不构成新的放行路径——声明值比当前值大，同样被拒。
-    let expected_generation = match declared_generation {
-        Some(declared) => declared,
-        None => match snapshot.generation {
-            Fact::Known(generation) => generation,
-            Fact::Missing | Fact::Unknown => {
-                return Err("组织代次读不出来：没有代次就没有可递交的 CAS 值".to_string());
-            }
-        },
-    };
-    let considered: Vec<String> = planning
-        .candidates
-        .iter()
-        .map(|candidate| candidate.principal_id.clone())
-        .collect();
-    let request = RegroupRequest {
-        company_id: company.clone(),
-        project_id: planning.project_id.clone(),
-        actor: actor.clone(),
-        gap,
+    let command = RegroupCommand {
+        package,
+        revision,
+        next_revision,
         evidence_revision,
-        expected_generation,
-        packages: packages_for(
-            &outcome,
-            &package,
-            &next_revision,
-            &revision,
-            reinforcement.as_deref(),
-        ),
-        candidates: considered,
-        // 排除理由只有一句：`choose` 的结论就是一句话（谁缺哪一项 / 几个明确不合格）。
-        // 不在这里逐人编造理由——那会变成第二份判定。
-        exclusions: match &outcome {
-            ReorgOutcome::Blocked { reason } => vec![reason.clone()],
-            _ => Vec::new(),
-        },
-        created_at_ms: now,
+        budget,
+        trigger,
+        run_trigger,
+        gap,
+        reinforcement_package: reinforcement,
+        revoke_grants: temporary_grants,
+        allow_release,
+        in_flight_runs: Some(in_flight_runs),
+        expected_generation: declared_generation,
     };
-    let run = RunContext {
-        run_id: format!("coord-{}-{}", std::process::id(), now),
-        trigger_kind: run_trigger,
-        branch,
-        planning_calls,
-        claim_id: match &snapshot.incumbent.claim {
-            Fact::Known(claim) => Some(claim.claim_id.as_str().to_string()),
-            _ => None,
-        },
-        recorded_at_ms: now,
-    };
-
-    // ---- 事务内：提交 + 同事务留痕（唯一入口） ----
-    let settled = commit_or_rollback(&mut store, |uow| {
-        // `recheck` 留空是有意的：授权复核（`dispatch_standing`）、证据围栏、修订围栏
-        // 与代次 CAS 全在库层，这里再传一个闭包只会变成「看起来复核过」。
-        uow.commit_regroup_with_run(&request, &outcome, &run, |_| Ok(()))
-    })
-    .map_err(|err| write_failure(&err, String::new()))?;
-
-    // 结论一律从**运行记录**读：它是库层根据同一次尝试写下的，
-    // 而不是命令这边对结果再解释一遍（解释两遍就会有两份会漂的结论）。
-    let record = match &settled {
-        RunOutcome::Settled { run, .. } | RunOutcome::Rejected { run, .. } => run,
-    };
-    let commit_outcome = record.draft.commit_outcome;
-    let note = record.draft.commit_note.clone();
-    let decision = match &outcome {
-        ReorgOutcome::Continue { note } => format!("不调整：{note}"),
-        ReorgOutcome::Blocked { reason } => format!("改不了：{reason}"),
-        ReorgOutcome::Changes(delta) => format!("{}：{}", delta.kind.as_str(), delta.note),
-    };
-    let unmet = match &assessment.next {
-        NextAction::RequestAdjustment { unmet } => Some(unmet.as_str()),
-        _ => None,
-    };
-    // 重验范围只在局部重验这一支有意义：`package` 是「只碰这个包」，
-    // `group` 是「依赖覆盖不足，要扩大复核」。A-T1 要的「直接重验**受影响目标**」
-    // 就落在这一格——不给它，「局部」与「扩大」在输出上无法区分。
-    let revalidation_scope = match &assessment.next {
-        NextAction::LocalRevalidate { scope } => Some(scope.as_str()),
-        _ => None,
-    };
-    let wiring = match assessment.wiring {
-        bod_app::domain::coordination::ActionWiring::Wired => "wired",
-        bod_app::domain::coordination::ActionWiring::DownstreamUnwired { .. } => {
-            "downstream-unwired"
-        }
-        bod_app::domain::coordination::ActionWiring::JudgmentUnwired { .. } => "judgment-unwired",
-    };
-
+    bod_app::coordination_command::validate_command(&command)
+        .map_err(|err| format!("{}（{}）\n\n{USAGE}", err.message, err.code))?;
+    let payload = serde_json::to_value(&command).map_err(|err| format!("序列化失败：{err}"))?;
+    let (_, status, text) =
+        tracking_writes::post_to_host(descriptor, "/api/v1/coordination/regroup", &payload)?;
+    if status != 200 {
+        let error: RegroupErrorResponse =
+            serde_json::from_str(&text).map_err(|err| format!("宿主拒绝体不是 JSON：{err}"))?;
+        return Err(format!("{}（{}）", error.message, error.error));
+    }
+    let report: RegroupReport =
+        serde_json::from_str(&text).map_err(|err| format!("宿主回执不是合法 JSON：{err}"))?;
     if json {
-        let candidates: Vec<serde_json::Value> = planning
-            .candidates
-            .iter()
-            .map(|candidate| {
-                serde_json::json!({
-                    "principal_id": &candidate.principal_id,
-                    "capability": list_fact(&candidate.capabilities),
-                    "granted_scopes": list_fact(&candidate.granted_scopes),
-                    "capacity": bool_fact(&candidate.capacity_available, "available", "saturated"),
-                    "independence": bool_fact(&candidate.independent, "independent", "conflict"),
-                })
-            })
-            .collect();
-        let rendered = serde_json::json!({
-            "run_id": &record.run_id,
-            "company_id": &company,
-            "project_id": &request.project_id,
-            "package": &package,
-            "revision": &revision,
-            "next_revision": &next_revision,
-            "trigger": trigger.as_str(),
-            "run_trigger": run_trigger.as_str(),
-            "branch": assessment.next.branch_str(),
-            "wiring": wiring,
-            "unmet": unmet,
-            "revalidation_scope": revalidation_scope,
-            "decision": decision,
-            // 研判依据逐项给出。待决分支（`pending`）没有 `unmet`——它本来就不是
-            // 「哪一项不合格」，而是「判不了」；这时唯一能说明卡在哪的就是这份依据。
-            // 只给不合格那一项是不够的：读的人需要看到「前面几项是查过的」。
-            "basis": assessment
-                .basis
-                .iter()
-                .map(|item| serde_json::json!({
-                    "field": item.field,
-                    "observed": item.observed,
-                }))
-                .collect::<Vec<_>>(),
-            "candidates": candidates,
-            "commit_outcome": commit_outcome.as_str(),
-            "commit_note": &note,
-            "generation_before": record.draft.generation_before,
-            "generation_after": record.draft.generation_after,
-            // 调用方声明的 CAS 值（`null` = 没声明、用的是本次快照）。
-            // 与前后代次分开给，否则「声明旧值被拒」会被读成「库里的代次没动」。
-            "generation_declared": declared_generation,
-        });
+        let rendered =
+            serde_json::to_string(&report).map_err(|err| format!("序列化失败：{err}"))?;
         return Ok(format!("{rendered}\n"));
     }
 
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "协调运行 {}：{company} / {} / {package}@{revision} → {next_revision}",
-        record.run_id, request.project_id
+        "协调运行 {}：{} / {} / {}@{} → {}",
+        report.run_id,
+        report.company_id,
+        report.project_id,
+        report.package,
+        report.revision,
+        report.next_revision
     );
     let _ = writeln!(
         out,
-        "  研判：分支 {}（接线 {wiring}）；触发 {}（运行来源 {}）",
-        assessment.next.branch_str(),
-        trigger.as_str(),
-        run_trigger.as_str()
+        "  研判：分支 {}（接线 {}）；触发 {}（运行来源 {}）",
+        report.branch, report.wiring, report.trigger, report.run_trigger
     );
-    if let Some(unmet) = unmet {
+    if let Some(unmet) = &report.unmet {
         let _ = writeln!(out, "  缺口类别：{unmet}");
     }
-    if let Some(scope) = revalidation_scope {
+    if let Some(scope) = &report.revalidation_scope {
         // 两种范围的处置不同：包级只重验本包，组级说明依赖覆盖不足、要扩大复核（A-T1 原文）。
         let _ = writeln!(
             out,
@@ -3448,82 +3076,61 @@ fn coordination_regroup(flags: &[String]) -> Result<String, String> {
             }
         );
     }
-    // 依据逐项写出，而不是只在「不合格」那一支给一个类别：待决（`pending`）既没有
-    // 不合格项也没有类别，别的分支也可能有第二项值得看。不打印依据时，
-    // 「预算耗尽」与「能力判不了」在屏幕上长得一样——P01 要求「返回缺口」，
-    // 一个说不清缺在哪的回话不算返回了缺口。
-    if !assessment.basis.is_empty() {
-        let rendered: Vec<String> = assessment
+    // 依据逐项写出：待决（`pending`）既没有不合格项也没有类别，唯一能说明卡在哪的就是这份依据。
+    if !report.basis.is_empty() {
+        let rendered: Vec<String> = report
             .basis
             .iter()
             .map(|item| format!("{}={}", item.field, item.observed))
             .collect();
         let _ = writeln!(out, "  研判依据：{}", rendered.join("；"));
     }
-    let _ = writeln!(out, "  规划：{decision}");
-    if planning.candidates.is_empty() {
+    let _ = writeln!(out, "  规划：{}", report.decision);
+    if report.candidates.is_empty() {
         let _ = writeln!(out, "  候选：0 人（本项目没有活跃成员）");
     } else {
-        let _ = writeln!(out, "  候选：{} 人", planning.candidates.len());
-        for candidate in &planning.candidates {
+        let _ = writeln!(out, "  候选：{} 人", report.candidates.len());
+        for candidate in &report.candidates {
             let _ = writeln!(
                 out,
                 "    {} 能力 {} / 授权 {} / 容量 {} / 独立性 {}",
                 candidate.principal_id,
-                list_fact(&candidate.capabilities),
-                list_fact(&candidate.granted_scopes),
-                bool_fact(&candidate.capacity_available, "available", "saturated"),
-                bool_fact(&candidate.independent, "independent", "conflict")
+                candidate.capability,
+                candidate.granted_scopes,
+                candidate.capacity,
+                candidate.independence
             );
         }
     }
     let _ = writeln!(
         out,
         "  组织代次：{} → {}",
-        record.draft.generation_before, record.draft.generation_after
+        report.generation_before, report.generation_after
     );
     // 声明值单独一行：不加这一行，「提交被拒」与「代次没动」看起来是同一件事。
-    if let Some(declared) = declared_generation {
+    if let Some(declared) = report.generation_declared {
         let _ = writeln!(
             out,
             "  代次声明：第 {declared} 代（调用方给的 CAS 值；库层提交前读到的是第 {} 代）",
-            record.draft.generation_before
+            report.generation_before
         );
     }
-    if note.is_empty() {
-        let _ = writeln!(out, "  提交：{}", commit_outcome.as_str());
+    if report.commit_note.is_empty() {
+        let _ = writeln!(out, "  提交：{}", report.commit_outcome);
     } else {
-        let _ = writeln!(out, "  提交：{}（{note}）", commit_outcome.as_str());
+        let _ = writeln!(
+            out,
+            "  提交：{}（{}）",
+            report.commit_outcome, report.commit_note
+        );
     }
-    if commit_outcome != bod_app::coordination_run::CommitOutcome::Committed {
+    if report.commit_outcome != "committed" {
         let _ = writeln!(
             out,
             "  权威状态没有被写入；这次运行本身已记进 coordination_runs（run_id 见上）。"
         );
     }
     Ok(out)
-}
-
-/// 三态列表事实的显示：`missing` / `unknown` / 命中的键（空列表显示 `none`）。
-fn list_fact(fact: &bod_app::domain::coordination::Fact<Vec<String>>) -> String {
-    match fact {
-        bod_app::domain::coordination::Fact::Known(values) if values.is_empty() => {
-            "none".to_string()
-        }
-        bod_app::domain::coordination::Fact::Known(values) => values.join(","),
-        bod_app::domain::coordination::Fact::Missing => "missing".to_string(),
-        bod_app::domain::coordination::Fact::Unknown => "unknown".to_string(),
-    }
-}
-
-/// 三态布尔事实的显示：值用调用方给的词，缺依据时如实写缺什么。
-fn bool_fact(fact: &bod_app::domain::coordination::Fact<bool>, yes: &str, no: &str) -> String {
-    match fact {
-        bod_app::domain::coordination::Fact::Known(true) => yes.to_string(),
-        bod_app::domain::coordination::Fact::Known(false) => no.to_string(),
-        bod_app::domain::coordination::Fact::Missing => "missing".to_string(),
-        bod_app::domain::coordination::Fact::Unknown => "unknown".to_string(),
-    }
 }
 
 fn main() {

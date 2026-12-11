@@ -5,8 +5,8 @@
  * 1. **三件事分开**。规格要求「执行完成 / 测试通过 / 现场生效 MUST 分列」。
  *    模板里合成一个「状态」很容易，合成之后就再也看不出「外部已完成、现场仍是旧版」，
  *    而这恰恰是最需要被看见的一种交付状态。
- * 2. **没有来源的话不说**。本仓没有客户验收回执的存储，所以界面不给「客户已使用」，
- *    并且在现场未生效时明确写「不得据此说客户已用」。
+ * 2. **没有来源的话不说**。客户签收现在有独立回执；签收不等于「已使用」，
+ *    也不等于内部接受。没有回执时明确写缺失，不用部署观察或内部验收补齐。
  *
  * 不依赖 Vue：`node --test` 直接覆盖这些判断。
  */
@@ -113,6 +113,10 @@ export interface TargetCard {
   /** 现场没生效时，界面上不许出现「客户已使用」。 */
   readonly customerUsedClaim: false;
   readonly claimNote: string;
+  /** 客户签收回执；没有就明确写没有。 */
+  readonly acceptance: string;
+  /** 附件元数据；没有就明确写没有。 */
+  readonly attachments: string;
 }
 
 /**
@@ -177,10 +181,32 @@ export function targetCard(detail: TargetDetail): TargetCard {
     tone: field.deployment === "observed" ? "ok" : "warn",
   };
 
+  const receipts = detail.acceptance_receipts ?? [];
+  const acceptance =
+    receipts.length === 0
+      ? "没有客户签收回执；不用部署观察、内部接受或外发回执替代。"
+      : receipts
+          .map(
+            (receipt) =>
+              `${receipt.signer}${receipt.signer_role ? `（${receipt.signer_role}）` : ""} 于 ${receipt.accepted_at} 签收 ${receipt.artifact_revision}（${receipt.digest}）`,
+          )
+          .join("；");
+  const attachments = detail.attachments ?? [];
+  const attachmentText =
+    attachments.length === 0
+      ? "没有附件引用；附件不是内部接受，也不是覆盖证据。"
+      : attachments
+          .map(
+            (item) =>
+              `${item.file_name}（${item.content_type}，${item.size_bytes} 字节，${item.content_digest.slice(0, 12)}…）于 ${item.uploaded_at}`,
+          )
+          .join("；");
   const claimNote =
-    field.deployment === "observed"
-      ? "现场已观察，但本仓没有客户验收回执的来源：可以说「已部署到现场」，不能说「客户已验收使用」。"
-      : "现场未生效：不得给出「客户已使用」的验收回执。";
+    receipts.length > 0
+      ? `有 ${receipts.length} 条客户签收回执；签收是客户事实，不等于「已使用」或内部已接受。`
+      : field.deployment === "observed"
+        ? "现场已观察，但没有客户签收回执：可以说「已部署到现场」，不能说「客户已验收使用」。"
+        : "现场未生效且没有客户签收回执：不得给出「客户已使用」的验收回执。";
 
   return {
     customerId: detail.target.customer_id,
@@ -194,6 +220,8 @@ export function targetCard(detail: TargetDetail): TargetCard {
     lines: [distributionLine, verificationLine, fieldLine],
     customerUsedClaim: false,
     claimNote,
+    acceptance,
+    attachments: attachmentText,
   };
 }
 

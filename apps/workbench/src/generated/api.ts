@@ -3,15 +3,67 @@
 // 漂移检查：`cargo xtask workbench-dto --check`（`xtask verify --stage P0` 的 [G-1c] 跑同一条）。
 // 字段名保持契约的 snake_case：前端不做驼峰转换，少一层映射就少一处漂移点。
 // 整数统一映射为 number：超过 2^53 的 uint64 会丢精度，不得在界面侧依赖精确相等。
-// 组件数：105。
+// 组件数：195。
+
+export interface AcceptanceReceiptView {
+  accepted_at: string;
+  artifact_revision: string;
+  digest: string;
+  note: string;
+  receipt_id: string;
+  signer: string;
+  signer_role: string;
+  target: TargetRef;
+}
 
 export type Applicability =
   | "current"
   | "superseded";
 
+export interface AppointManagerRequest {
+  appointed_at?: string | null;
+  audience?: string | null;
+  commands?: Array<string>;
+  expires_at?: string | null;
+  grant_ref: string;
+  manager_agent_id: string;
+  project_id: string;
+  scope?: string | null;
+}
+
 export interface ArtifactRef {
   artifact_revision?: string | null;
   digest?: string | null;
+}
+
+export interface Assignment {
+  adapter_id: string;
+  assignment_id: string;
+  attempt: number;
+  context: { digest: sha256ref; format: string; package_ref: string; size: number };
+  decision_timeout_ms: number;
+  generation: number;
+  idempotency_key: string;
+  isolation_required: isolationLevel;
+  lease: { expires_at: rfc3339; lease_id: string };
+  message: string;
+  project_id: projectId;
+  run_id: runId;
+  run_token: string;
+  run_token_expires_at: rfc3339;
+  scope: { allowed_actions: Array<"file.write" | "file.delete" | "terminal.exec" | "network">; allowed_paths: Array<string> };
+  session_strategy: sessionStrategy;
+  trigger: "manual" | "schedule" | "event";
+  work_package_id: string;
+  work_package_revision: number;
+  workspace: { base_revision: string; path_hint?: string; repo_ref?: string };
+}
+
+export interface AssignmentAvailable {
+  message: string;
+  node_id: nodeId;
+  project_ids?: Array<projectId>;
+  request_id: requestId;
 }
 
 export type AssignmentFormKind =
@@ -38,6 +90,65 @@ export interface AssignmentList {
   items: Array<AssignmentItem>;
   total: number;
 }
+
+export interface AttachmentView {
+  attachment_id: string;
+  content_digest: string;
+  content_type: string;
+  file_name: string;
+  size_bytes: number;
+  target: TargetRef;
+  uploaded_at: string;
+}
+
+export interface BackupRetentionRequest {
+  retain_until: string;
+}
+
+export interface BackupRetentionView {
+  backup_id: string;
+  replayed: boolean;
+  retain_until_ms: number;
+}
+
+export interface BasisObservation {
+  field: string;
+  observed: string;
+}
+
+export interface Cancel {
+  assignment_id: string;
+  message: string;
+  reason: string;
+  request_id: requestId;
+  run_id: runId;
+}
+
+export interface CandidateView {
+  capability: string;
+  capacity: string;
+  granted_scopes: string;
+  independence: string;
+  principal_id: string;
+}
+
+export interface CheckRequest {
+  argv: Array<string>;
+  label: string;
+}
+
+export interface ClaimRequest {
+  attempt: string;
+  kind: string;
+  note?: string;
+  value: string;
+}
+
+export type ContentKind =
+  | "execution-report"
+  | "test-result"
+  | "customer-environment-observation"
+  | "customer-signoff";
 
 export type ContextRefState =
   | "absent"
@@ -89,6 +200,26 @@ export type CoverageVerdictCode =
   | "pending-install"
   | "stale"
   | "unknown";
+
+export interface CredentialErrorResponse {
+  error: string;
+  message: string;
+}
+
+export interface CredentialListResponse {
+  credentials: Array<CredentialView>;
+}
+
+export interface CredentialView {
+  created_at_ms: number;
+  credential_id: string;
+  expires_at_ms?: number | null;
+  principal_id: string;
+  principal_kind: string;
+  revoked_at_ms?: number | null;
+  revoked_reason: string;
+  status: string;
+}
 
 export type DecisionDisposition = string;
 
@@ -202,6 +333,39 @@ export type DeliverableVerdict =
   | "stale"
   | "unknown";
 
+export interface DeliveryAcceptanceReceiptRequest {
+  accepted_at: string;
+  artifact_revision: string;
+  correlation_id?: string | null;
+  digest: string;
+  idempotency_key: string;
+  note?: string;
+  signer: string;
+  signer_role?: string;
+  target: TargetRef;
+  tracking_id: string;
+}
+
+export interface DeliveryAcceptanceReceiptResponse {
+  receipt: AcceptanceReceiptView;
+  replayed: boolean;
+}
+
+export interface DeliveryAttachmentRequest {
+  content_hex: string;
+  content_type: string;
+  correlation_id?: string | null;
+  file_name: string;
+  idempotency_key: string;
+  target: TargetRef;
+  tracking_id: string;
+}
+
+export interface DeliveryAttachmentResponse {
+  attachment: AttachmentView;
+  replayed: boolean;
+}
+
 export interface DeliveryCorrectionRequest {
   affected: Array<TargetRef>;
   correlation_id?: string | null;
@@ -279,6 +443,7 @@ export interface DeliveryLinkResponse {
 
 export interface DeliveryObservationRequest {
   artifact?: ArtifactRef | null;
+  content_kind?: ContentKind | null;
   correlation_id?: string | null;
   decided_at?: string | null;
   delegation_id?: string | null;
@@ -471,6 +636,11 @@ export type DistributionReview =
   | "prepared"
   | "pending-review";
 
+export interface DownlinkItem {
+  cursor: number;
+  message: Cancel | Revoke | IntentDecision | AssignmentAvailable;
+}
+
 export interface DraftCitation {
   evidence_revision: string;
   observed_at: string;
@@ -531,16 +701,71 @@ export type DraftStatus =
   | "draft"
   | "pending-review";
 
+export interface DueBackupView {
+  backup_id: string;
+  retain_until_ms: number;
+}
+
+export interface DueCopyView {
+  copy_id: string;
+  destination: string;
+  material_id: string;
+  retain_until_ms: number;
+}
+
+export interface DueMaterialView {
+  material_id: string;
+  project_id: string;
+  retain_until_ms: number;
+}
+
 export interface ErrorResponse {
   error: string;
   reason?: string | null;
 }
 
 export interface EvidenceStamp {
+  content_kind?: ContentKind | null;
   observed_at: string;
   restricted?: boolean;
   revision: string;
   source: string;
+}
+
+export interface ExportedCopyRequest {
+  customer_id?: string;
+  destination: string;
+  exported_at: string;
+  retain_until?: string | null;
+}
+
+export interface ExportedCopyView {
+  copy_id: string;
+  customer_id: string;
+  destination: string;
+  exported_at_ms: number;
+  material_id: string;
+  replayed: boolean;
+  retain_until_ms?: number | null;
+}
+
+export type FileChannelOperation =
+  | "register"
+  | "revoke";
+
+export interface FileChannelRequest {
+  channel_id: string;
+  correlation_id?: string | null;
+  decided_at?: string | null;
+  operation: FileChannelOperation;
+  path?: string | null;
+  project_id: string;
+}
+
+export interface FileChannelResponse {
+  channel_id: string;
+  correlation_id: string;
+  status: string;
 }
 
 export interface GitCommitImportView {
@@ -573,6 +798,32 @@ export interface HealthResponse {
   protocol: string;
 }
 
+export interface ImpactEdgeRequest {
+  basis: string;
+  correlation_id?: string | null;
+  decided_at?: string | null;
+  from_revision: string;
+  kind: string;
+  project_id: string;
+  scope?: string;
+  to_revision: string;
+}
+
+export interface ImpactEdgeResponse {
+  edge: ImpactEdgeView;
+  replayed: boolean;
+}
+
+export interface ImpactEdgeView {
+  basis: string;
+  edge_id: string;
+  from_revision: string;
+  kind: string;
+  project_id: string;
+  scope: string;
+  to_revision: string;
+}
+
 export interface ImpactItemView {
   area: string;
   clearance: string;
@@ -583,10 +834,92 @@ export interface ImpactItemView {
   redacted: boolean;
 }
 
+export interface ImpactPreviewView {
+  affected_targets: Array<ImpactTargetView>;
+  cost_basis: string;
+  issue_uid?: string | null;
+  project_id: string;
+  revalidation_targets: Array<ImpactTargetView>;
+  revision_diff?: ImpactRevisionDiffView | null;
+  unknowns: Array<string>;
+  work_package_revision: string;
+}
+
+export interface ImpactRevisionDiffView {
+  acceptance_changed: boolean;
+  acceptance_revision?: string | null;
+  compare_to: string;
+  note: string;
+  spec_changed: boolean;
+  spec_revision?: string | null;
+}
+
+export interface ImpactTargetView {
+  basis: string;
+  revalidation: string;
+  status: string;
+  target: TargetRef;
+  tracking_id: string;
+  via?: Array<string>;
+}
+
 export interface InstallationReceiptView {
   at: string;
   authorized: boolean;
   by: string;
+}
+
+export interface IntentDecision {
+  allow_expires_at?: rfc3339;
+  attempt: number;
+  decided_at: rfc3339;
+  decision: "allow" | "deny";
+  generation: number;
+  intent_id: string;
+  message: string;
+  node_id: nodeId;
+  reason_code: "approved" | "denied_by_user" | "denied_policy" | "denied_timeout" | "cancelled";
+  request_digest: sha256ref;
+  request_event_id: string;
+  request_id: requestId;
+  run_id: runId;
+}
+
+export interface IssueCommand {
+  expires_at_ms?: number | null;
+  principal_id: string;
+  principal_kind?: string;
+}
+
+export interface IssuedCredential {
+  created_at_ms: number;
+  credential: string;
+  credential_id: string;
+  expires_at_ms?: number | null;
+  principal_id: string;
+  principal_kind: string;
+}
+
+export interface ManagementAppointmentView {
+  appointed_at: string;
+  appointed_by: string;
+  appointment_id: string;
+  audience: string;
+  authority_epoch: number;
+  commands: Array<string>;
+  expires_at?: string | null;
+  grant_ref: string;
+  manager_agent_id: string;
+  scope: string;
+  status: string;
+  version: number;
+}
+
+export interface ManagementScopeView {
+  appointments: Array<ManagementAppointmentView>;
+  authority_epoch?: number | null;
+  current_appointment_id?: string | null;
+  scope: string;
 }
 
 export interface MaterialDisposalPreviewView {
@@ -648,10 +981,208 @@ export interface MaterialRecoveryResponse {
   watermark_known: boolean;
 }
 
+export interface NodeArtifactTicket {
+  expires_at: rfc3339;
+  max_bytes: number;
+  message: string;
+  method: string;
+  name: string;
+  request_id: requestId;
+  sha256: sha256hex;
+  size: number;
+  target: { attempt: number; generation: number; project_id: projectId; run_id: runId };
+  ticket_id: string;
+  upload_credential: string;
+  upload_url: string;
+}
+
+export interface NodeArtifactTicketRequest {
+  attempt: number;
+  generation: number;
+  media_type?: string;
+  message: string;
+  name: string;
+  node_id: nodeId;
+  request_id: requestId;
+  run_id: runId;
+  sha256: sha256hex;
+  size: number;
+}
+
+export interface NodeAssignment {
+  adapter_id: string;
+  assignment_id: string;
+  attempt: number;
+  context: { digest: sha256ref; format: string; package_ref: string; size: number };
+  decision_timeout_ms: number;
+  generation: number;
+  idempotency_key: string;
+  isolation_required: isolationLevel;
+  lease: { expires_at: rfc3339; lease_id: string };
+  message: string;
+  project_id: projectId;
+  run_id: runId;
+  run_token: string;
+  run_token_expires_at: rfc3339;
+  scope: { allowed_actions: Array<"file.write" | "file.delete" | "terminal.exec" | "network">; allowed_paths: Array<string> };
+  session_strategy: sessionStrategy;
+  trigger: "manual" | "schedule" | "event";
+  work_package_id: string;
+  work_package_revision: number;
+  workspace: { base_revision: string; path_hint?: string; repo_ref?: string };
+}
+
+export interface NodeBatchAck {
+  accepted_through: number;
+  error?: error;
+  historical_through?: number;
+  message: string;
+  next_expected: number;
+  request_id: requestId;
+}
+
+export interface NodeClaim {
+  adapter_id?: string;
+  message: string;
+  node_id: nodeId;
+  project_ids: Array<projectId>;
+  request_id: requestId;
+}
+
+export interface NodeDownlinkPoll {
+  cursor: number;
+  items: Array<DownlinkItem>;
+  message: string;
+}
+
+export interface NodeKeyRotate {
+  message: string;
+  new_key_id: string;
+  new_public_key: ed25519PublicKey;
+  node_id: nodeId;
+  old_key_id: string;
+  proof: ed25519Signature;
+  request_id: requestId;
+}
+
+export interface NodeKeyRotated {
+  active_key_ids: Array<string>;
+  message: string;
+  node_id: nodeId;
+  request_id: requestId;
+  retired_key_ids: Array<string>;
+}
+
+export interface NodeLeaseRenew {
+  current_sequence: number;
+  lease_id: string;
+  message: string;
+  node_id: nodeId;
+  request_id: requestId;
+}
+
+export interface NodeLeaseRenewed {
+  accepted_through: number;
+  expires_at: rfc3339;
+  lease_id: string;
+  message: string;
+  node_id: nodeId;
+  request_id: requestId;
+  run_token: string;
+  run_token_expires_at: rfc3339;
+}
+
+export interface NodePairingRequest {
+  contract_revision: contractRevision;
+  key_id: string;
+  message: string;
+  node_id: nodeId;
+  node_version: string;
+  pairing_code: string;
+  platform: platform;
+  protocol_version: string;
+  public_key: ed25519PublicKey;
+  request_id: requestId;
+}
+
+export interface NodePairingStatus {
+  contract_revision?: contractRevision;
+  device_token?: string;
+  error?: error;
+  heartbeat_interval_secs?: number;
+  key_id?: string;
+  message: string;
+  node_id: nodeId;
+  request_id: requestId;
+  server_time?: rfc3339;
+  state: "pending" | "approved" | "rejected" | "expired";
+}
+
+export interface NodeRegister {
+  adapters: Array<adapterDescriptor>;
+  contract_revision: contractRevision;
+  key_id: string;
+  max_concurrent_runs?: number;
+  message: string;
+  node_id: nodeId;
+  node_version: string;
+  parallel_project_scope?: "same-project";
+  platform: platform;
+  projects_offered: Array<projectId>;
+  protocol_version: string;
+  public_key: ed25519PublicKey;
+  request_id: requestId;
+}
+
+export interface NodeRegistered {
+  accepted: boolean;
+  assignments?: Array<Assignment>;
+  contract_revision: contractRevision;
+  error?: error;
+  heartbeat_interval_secs?: number;
+  host_capabilities: Array<hostCapability>;
+  max_concurrent_runs?: number;
+  message: string;
+  min_supported_node_revision?: contractRevision;
+  parallel_project_scope?: "same-project";
+  protocol_version: string;
+  request_id: requestId;
+  server_time: rfc3339;
+}
+
+export interface NodeResult {
+  attempt: number;
+  error?: error;
+  evidence_refs: Array<{ digest: sha256ref; kind: "artifact-manifest" | "log" | "report"; uri?: string }>;
+  generation: number;
+  message: string;
+  request_id: requestId;
+  run_id: runId;
+  status: "Completed" | "Failed" | "Cancelled" | "Unknown";
+  usage?: { "gen_ai.usage.input_tokens"?: number; "gen_ai.usage.output_tokens"?: number };
+}
+
+export interface NodeUploadAccepted {
+  ok: boolean;
+}
+
 export type ObservationKind =
   | "deployment"
   | "rollback"
   | "manual-evidence";
+
+export interface PlanItemRequest {
+  assignee: string;
+  claims?: Array<ClaimRequest>;
+  package_id: string;
+  requirements?: Array<string>;
+}
+
+export interface PlanRequest {
+  inputs_digest: string;
+  items: Array<PlanItemRequest>;
+  revision_id: string;
+}
 
 export interface PrincipalChangeResponse {
   changed: boolean;
@@ -700,8 +1231,86 @@ export interface RecoveryRunView {
   watermark_known: boolean;
 }
 
+export interface RegroupCommand {
+  allow_release?: boolean;
+  budget: string;
+  evidence_revision: number;
+  expected_generation?: number | null;
+  gap: string;
+  in_flight_runs?: number | null;
+  next_revision: string;
+  package: string;
+  reinforcement_package?: string | null;
+  revision: string;
+  revoke_grants?: Array<string>;
+  run_trigger: string;
+  trigger: string;
+}
+
+export interface RegroupErrorResponse {
+  error: string;
+  message: string;
+}
+
+export interface RegroupReport {
+  basis: Array<BasisObservation>;
+  branch: string;
+  candidates: Array<CandidateView>;
+  commit_note: string;
+  commit_outcome: string;
+  company_id: string;
+  decision: string;
+  generation_after: number;
+  generation_before: number;
+  generation_declared?: number | null;
+  next_revision: string;
+  package: string;
+  project_id: string;
+  revalidation_scope?: string | null;
+  revision: string;
+  run_id: string;
+  run_trigger: string;
+  trigger: string;
+  unmet?: string | null;
+  wiring: string;
+}
+
 export interface ReleaseOperatorRequest {
   principal_id: string;
+}
+
+export interface RepositoryCommandErrorResponse {
+  error: string;
+  message: string;
+}
+
+export interface RepositoryCommandRequest {
+  base_target?: string | null;
+  candidate_head?: string | null;
+  candidate_revision?: string | null;
+  checks?: Array<CheckRequest> | null;
+  claims?: Array<ClaimRequest> | null;
+  correlation_id?: string | null;
+  expected_version?: number | null;
+  json?: boolean;
+  merge_commit?: string | null;
+  new_request?: string | null;
+  operation: string;
+  package_id?: string | null;
+  path?: string | null;
+  plan?: PlanRequest | null;
+  plan_revision_id?: string | null;
+  project_id: string;
+  reason?: string | null;
+  repository_id: string;
+  request_id?: string | null;
+  target_head?: string | null;
+  target_ref?: string | null;
+  timeout_ms?: number | null;
+}
+
+export interface RepositoryCommandResponse {
+  output: string;
 }
 
 export interface ResumeGap {
@@ -738,6 +1347,32 @@ export interface ResumeUnknownAction {
   target_id?: string | null;
 }
 
+export interface RetentionReviewView {
+  due_backups: Array<DueBackupView>;
+  due_copies: Array<DueCopyView>;
+  due_materials: Array<DueMaterialView>;
+  reviewed_at_ms: number;
+  unknowns: Array<string>;
+}
+
+export interface Revoke {
+  key_ids?: Array<string>;
+  message: string;
+  node_id: nodeId;
+  reason: string;
+  request_id: requestId;
+}
+
+export interface RevokeCommand {
+  credential_id: string;
+  reason?: string;
+}
+
+export interface RevokeManagerRequest {
+  decided_at?: string | null;
+  expected_version: number;
+}
+
 export interface SendCheckRequest {
   correlation_id?: string | null;
   decided_at?: string | null;
@@ -765,6 +1400,13 @@ export interface SendReconcileResponse {
   note: string;
   result: string;
   send_intent_id: string;
+}
+
+export interface SessionResponse {
+  credential_id: string;
+  expires_at_ms: number;
+  principal_id: string;
+  token: string;
 }
 
 export interface ShutdownResponse {
@@ -804,7 +1446,9 @@ export interface TargetCoverage {
 }
 
 export interface TargetDetail {
+  acceptance_receipts?: Array<AcceptanceReceiptView>;
   artifact?: TargetArtifact | null;
+  attachments?: Array<AttachmentView>;
   distribution?: TargetDistribution | null;
   field: TargetField;
   reason?: string | null;
@@ -840,6 +1484,52 @@ export interface TargetRef {
 export interface TargetVerification {
   conclusion: VerificationCode;
   evidence_revision?: string | null;
+}
+
+export interface TierCommand {
+  autonomy?: string | null;
+  ceiling?: string | null;
+  correlation_id?: string | null;
+  current?: string | null;
+  decided_at?: string | null;
+  dry_run?: boolean;
+  fired?: Array<string>;
+  issue_uid: string;
+  missing?: Array<string>;
+  observation_window: string;
+  policy_revision?: string;
+  project_id?: string | null;
+  required?: string | null;
+  resume_condition?: string | null;
+  resume_owner?: string | null;
+  risk?: string | null;
+  unknown?: Array<string>;
+}
+
+export interface TierDecisionReport {
+  basis: string;
+  capped_by_ceiling: boolean;
+  conversion: string;
+  current?: string | null;
+  dedupe_key?: string | null;
+  disposition: string;
+  keeps: Array<string>;
+  resume_condition?: string | null;
+  skipped?: string | null;
+  tier?: string | null;
+  updates: Array<string>;
+  written?: TierWrittenRow | null;
+}
+
+export interface TierErrorResponse {
+  error: string;
+  message: string;
+}
+
+export interface TierWrittenRow {
+  compute_tier?: string | null;
+  generation: number;
+  issue_uid: string;
 }
 
 export interface TimelineNode {
@@ -901,3 +1591,68 @@ export interface WorkbenchDecisionResponse {
   dispatched: boolean;
   replayed: boolean;
 }
+
+export interface adapterDescriptor {
+  adapter_id: string;
+  capabilities: Array<"fs" | "terminal" | "observe" | "cancel" | "artifacts">;
+  digest?: string;
+  evidence_level: evidenceLevel;
+  isolation_level: isolationLevel;
+  limitations?: Array<string>;
+  platform?: platform;
+  protocol: "acp" | "a2a" | "cli";
+  session_strategies?: Array<sessionStrategy>;
+  signature?: { key_id: string; signature: ed25519Signature };
+  version: string;
+}
+
+export type contractRevision = number;
+
+export type ed25519PublicKey = string;
+
+export type ed25519Signature = string;
+
+export interface error {
+  code: "BOD_NODE_PROTOCOL_INCOMPATIBLE" | "BOD_NODE_REVISION_UNSUPPORTED" | "BOD_NODE_NOT_PAIRED" | "BOD_NODE_PAIRING_REJECTED" | "BOD_NODE_PAIRING_EXPIRED" | "BOD_NODE_TOKEN_INVALID" | "BOD_NODE_TOKEN_EXPIRED" | "BOD_NODE_DEVICE_REVOKED" | "BOD_NODE_KEY_REVOKED" | "BOD_NODE_LEASE_EXPIRED" | "BOD_NODE_GENERATION_STALE" | "BOD_NODE_SCOPE_MISMATCH" | "BOD_NODE_SIGNATURE_INVALID" | "BOD_NODE_SEQUENCE_GAP" | "BOD_NODE_IDEMPOTENCY_CONFLICT" | "BOD_NODE_TICKET_EXPIRED" | "BOD_NODE_DIGEST_MISMATCH" | "BOD_NODE_PAYLOAD_TOO_LARGE" | "BOD_NODE_OVERLOADED" | "BOD_NODE_AUTH_REJECTED" | "BOD_NODE_ASSIGNMENT_UNSUPPORTED" | "BOD_NODE_CONTEXT_UNAVAILABLE" | "BOD_NODE_AGENT_AUTH_REQUIRED" | "BOD_NODE_RESOURCE_EXHAUSTED";
+  message: string;
+}
+
+export type evidenceLevel =
+  | "declared"
+  | "probed"
+  | "conformance";
+
+export type hostCapability =
+  | "artifact_upload"
+  | "decision_downlink"
+  | "key_rotation"
+  | "memory_readonly";
+
+export type isolationLevel =
+  | "none"
+  | "process"
+  | "os-account"
+  | "sandbox-light"
+  | "sandbox-heavy";
+
+export type nodeId = string;
+
+export interface platform {
+  arch: string;
+  os: "windows" | "macos" | "linux";
+}
+
+export type projectId = string;
+
+export type requestId = string;
+
+export type rfc3339 = string;
+
+export type runId = string;
+
+export type sessionStrategy =
+  | "per-attempt";
+
+export type sha256hex = string;
+
+export type sha256ref = string;

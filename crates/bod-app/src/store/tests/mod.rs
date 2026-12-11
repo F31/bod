@@ -6,6 +6,8 @@
 //! **按域分文件**：每个子模块只放自己那一段，跨域复用的夹具留在本文件末尾的
 //! 「公共夹具」区。加用例时先找域、再加到对应文件——不要往本文件里塞测试。
 
+mod acceptance;
+mod attachment;
 mod audit;
 mod context_refs;
 mod coordination_facts;
@@ -18,6 +20,7 @@ mod evidence;
 mod file_upload;
 mod gaps;
 mod generations;
+mod impact;
 mod import;
 mod link;
 mod observation;
@@ -99,6 +102,7 @@ fn delivery_observation(
         tracking_id: "dt-1".to_string(),
         target_id: target_id.to_string(),
         kind,
+        content_kind: None,
         source_kind: if kind == ObservationKind::ManualEvidence {
             "manual"
         } else {

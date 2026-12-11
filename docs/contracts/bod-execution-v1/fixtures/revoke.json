@@ -1,0 +1,6 @@
+{
+  "message": "Revoke",
+  "request_id": "req-20261210-0004",
+  "node_id": "node-builder-01",
+  "reason": "device-revoked-by-approver"
+}

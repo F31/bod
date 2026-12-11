@@ -12,7 +12,7 @@ use crate::model::{Phase, Principal, PrincipalKind, Scope};
 // ---------------------------------------------------------------------------
 
 /// SHA-256（FIPS 180-4）。自实现以避免为单个哈希引入新依赖（G-1 依赖准入）。
-pub fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -94,9 +94,18 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         state[7] = state[7].wrapping_add(h);
     }
 
+    let mut out = [0u8; 32];
+    for (index, word) in state.iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = sha256(bytes);
     let mut out = String::with_capacity(64);
-    for word in state {
-        out.push_str(&format!("{word:08x}"));
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
     }
     out
 }

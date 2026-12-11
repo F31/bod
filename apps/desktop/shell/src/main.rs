@@ -63,8 +63,11 @@ fn main() {
         .ok()
         .and_then(|guard| guard.attached.as_ref().map(|a| a.session_key.clone()));
     let app = smoke::install(
-        tauri::Builder::default()
-            .invoke_handler(tauri::generate_handler![connection_status, host_session]),
+        tauri::Builder::default().invoke_handler(tauri::generate_handler![
+            connection_status,
+            host_session,
+            subject_session
+        ]),
         session_key,
     )
     .build(tauri::generate_context!())
@@ -142,6 +145,89 @@ fn host_session() -> Result<HostSession, String> {
         address: attached.descriptor.address.clone(),
         session_key: attached.session_key.clone(),
     })
+}
+
+/// 短期主体会话令牌。长期凭据由壳自己读取，**不过桥**。
+#[derive(serde::Serialize)]
+struct SubjectSession {
+    token: String,
+    expires_at_ms: i64,
+}
+
+/// 工作台需要以某个成员身份提交时调用：壳读长期凭据，换 10 分钟令牌。
+///
+/// 没有配置凭据时返回 `None`，前端继续用宿主会话密钥（单用户部署）。
+/// 配置了但换不到令牌时返回错误——不静默退回宿主账户，那会把「以谁的名义」
+/// 悄悄换成另一个人。
+#[tauri::command]
+fn subject_session() -> Result<Option<SubjectSession>, String> {
+    let Some(credential) = read_subject_credential()? else {
+        return Ok(None);
+    };
+    let client = bod_app::host_client::HostClient::attach(
+        &descriptor_path(),
+        bod_app::host_client::HostClient::DEFAULT_TIMEOUT,
+    )
+    .map_err(|err| format!("连宿主失败：{}（{}）", err.explain(), err.code()))?;
+    let (status, text) = client
+        .post_json_as("/api/v1/sessions", &credential, "")
+        .map_err(|err| format!("换令牌失败：{}（{}）", err.explain(), err.code()))?;
+    if status != 200 {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        let code = parsed["error"]
+            .as_str()
+            .unwrap_or("BOD_SUBJECT_SESSION_REJECTED");
+        return Err(format!("主体凭据换令牌被拒绝（{code}）"));
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "宿主回执不是合法 JSON".to_string())?;
+    let token = value["token"].as_str().ok_or("回执没有令牌")?.to_string();
+    let expires_at_ms = value["expires_at_ms"].as_i64().ok_or("回执没有到期时间")?;
+    smoke::record_subject_token(&token);
+    Ok(Some(SubjectSession {
+        token,
+        expires_at_ms,
+    }))
+}
+
+/// 读长期主体凭据：`BOD_SUBJECT_CREDENTIAL` 优先，否则取描述文件旁 `subjects/` 下
+/// 唯一的 `bodsub_...` 文件。明文不进日志、错误文案与回包。
+fn read_subject_credential() -> Result<Option<String>, String> {
+    if let Ok(value) = std::env::var("BOD_SUBJECT_CREDENTIAL") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return Ok(Some(value.to_string()));
+        }
+    }
+    let dir = descriptor_path()
+        .parent()
+        .map(|parent| parent.join("subjects"))
+        .unwrap_or_else(|| PathBuf::from("subjects"));
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(None),
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        if !entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        let text = text.trim();
+        if text.starts_with("bodsub_") {
+            found.push(text.to_string());
+        }
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.into_iter().next()),
+        _ => Err("subjects 目录下有多个主体凭据：用 BOD_SUBJECT_CREDENTIAL 指定一个".to_string()),
+    }
 }
 
 /// 启动时只做一件事：连上已有宿主，没有可用的才启动一个。

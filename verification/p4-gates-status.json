@@ -1,0 +1,9 @@
+{
+  "change": "p4-runtime-delivery",
+  "gates": {
+    "G-24": "implemented",
+    "G-32": "implemented",
+    "G-33": "implemented",
+    "G-35": "implemented"
+  }
+}

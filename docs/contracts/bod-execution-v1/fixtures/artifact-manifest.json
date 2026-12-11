@@ -1,0 +1,27 @@
+{
+  "_type": "https://in-toto.io/Statement/v1",
+  "subject": [
+    {
+      "name": "services/api/handler.rs",
+      "size": 4096,
+      "digest": {
+        "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+      },
+      "mediaType": "text/plain"
+    }
+  ],
+  "predicateType": "https://slsa.dev/provenance/v1",
+  "predicate": {
+    "buildType": "bod/artifact-candidate/v1",
+    "builder": { "id": "node-builder-01" },
+    "invocation": { "run_id": "run-0001", "attempt": 1, "generation": 3 },
+    "materials": [
+      {
+        "uri": "https://example.invalid/proj-demo.git#a1b2c3d4",
+        "digest": {
+          "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+        }
+      }
+    ]
+  }
+}

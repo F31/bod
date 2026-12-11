@@ -15,7 +15,7 @@
  */
 
 /** 一级入口。顺序即界面上的顺序。 */
-export const ENTRIES = ["assign", "decisions", "deliverables", "settings"] as const;
+export const ENTRIES = ["assign", "decisions", "deliverables", "nodes", "settings"] as const;
 export type Entry = (typeof ENTRIES)[number];
 
 export const DEFAULT_ENTRY: Entry = "assign";
@@ -28,6 +28,7 @@ export const ENTRY_LABELS: Record<Entry, string> = {
   assign: "交办",
   decisions: "待我决定",
   deliverables: "交付物",
+  nodes: "执行节点",
   settings: "数据与连接",
 };
 

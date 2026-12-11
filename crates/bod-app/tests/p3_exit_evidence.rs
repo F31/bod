@@ -3,12 +3,14 @@
 
 use std::collections::BTreeSet;
 
-const TASKS: &str = include_str!("../../../openspec/changes/p3-change-collaboration/tasks.md");
+const TASKS: &str =
+    include_str!("../../../openspec/changes/archive/2026-12-07-p3-change-collaboration/tasks.md");
 const GATES: &str = include_str!("../../../verification/gates.yaml");
 const REVIEW: &str = include_str!("../../../reviews/p3-six-four-rereview.md");
 const FINAL: &str = include_str!("../../../reviews/p3-six-four-final.md");
 const NARROW: &str = include_str!("../../../reviews/p3-six-three-narrowing.md");
-const DESIGN: &str = include_str!("../../../openspec/changes/p3-change-collaboration/design.md");
+const DESIGN: &str =
+    include_str!("../../../openspec/changes/archive/2026-12-07-p3-change-collaboration/design.md");
 
 fn task_state(id: &str) -> Option<bool> {
     for line in TASKS.lines() {

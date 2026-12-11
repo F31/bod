@@ -46,21 +46,91 @@ impl StoreTrackingRead {
     }
 
     /// 在同一把锁里执行一次写入。handler 是 `&HostServer`，连接靠 Mutex 给出 `&mut`。
+    ///
+    /// 大多数写端口用 `StoreError`；档位这类命令有自己的稳定码与 4xx/409 映射，
+    /// 用 `with_store_mut_typed` 保留原始错误类型，避免把判定信息压成通用 StoreError。
     pub fn with_store_mut<T>(
         &self,
         write: impl FnOnce(&mut SqliteStore) -> Result<T, super::StoreError>,
     ) -> Result<T, super::StoreError> {
-        let mut guard = self.store.lock().map_err(|_| {
+        self.with_store_mut_typed(write, || {
             super::StoreError::Facts(StageFactsError::Unreadable {
                 group: "connection",
                 detail: "写连接互斥量中毒：上一次持锁期间发生 panic".to_string(),
             })
-        })?;
+        })
+    }
+
+    pub fn with_store_mut_typed<T, E>(
+        &self,
+        write: impl FnOnce(&mut SqliteStore) -> Result<T, E>,
+        on_poison: impl FnOnce() -> E,
+    ) -> Result<T, E> {
+        let mut guard = match self.store.lock() {
+            Ok(guard) => guard,
+            Err(_) => return Err(on_poison()),
+        };
         write(&mut guard)
     }
 }
 
 impl TrackingRead for StoreTrackingRead {
+    fn retention_review(
+        &self,
+        company_id: &str,
+        principal: &Principal,
+        now_ms: i64,
+    ) -> Result<Option<crate::retention_review::RetentionReviewView>, StageFactsError> {
+        self.with_store(|store| {
+            let facts =
+                StageFactsPort::new(store.read_connection()).assemble(company_id, &principal.id)?;
+            if facts.revoked_at_revision.is_some() || facts.members.is_empty() {
+                return Ok(None);
+            }
+            store
+                .retention_review(company_id, principal.id.as_str(), now_ms)
+                .map(Some)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "retention",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
+    fn impact_preview(
+        &self,
+        company_id: &str,
+        project_id: &str,
+        work_package_revision: &str,
+        compare_to: Option<&str>,
+        principal: &Principal,
+    ) -> Result<Option<crate::impact_preview::ImpactPreviewView>, StageFactsError> {
+        self.with_store(|store| {
+            let facts =
+                StageFactsPort::new(store.read_connection()).assemble(company_id, &principal.id)?;
+            if facts.revoked_at_revision.is_some()
+                || !facts
+                    .members
+                    .iter()
+                    .any(|(project, member)| project == project_id && member == &principal.id)
+            {
+                return Ok(None);
+            }
+            store
+                .preview_impact(&crate::impact_preview::ImpactPreviewQuery {
+                    company_id: company_id.to_string(),
+                    project_id: project_id.to_string(),
+                    work_package_revision: work_package_revision.to_string(),
+                    compare_to: compare_to.map(str::to_string),
+                })
+                .map(Some)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "impact",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
     fn project_resume(
         &self,
         company_id: &str,
@@ -123,6 +193,25 @@ impl TrackingRead for StoreTrackingRead {
                     detail: err.to_string(),
                 })?;
             Ok(ProjectResumeRead::Visible(snapshot))
+        })
+    }
+
+    fn management_scope_view(
+        &self,
+        company_id: &str,
+        principal: &Principal,
+        scope: &crate::manager_transfer::ManagementScope,
+        at: &str,
+    ) -> Result<Option<crate::management_api::ManagementScopeView>, StageFactsError> {
+        self.with_store(|store| {
+            match crate::management_api::scope_view(store, company_id, principal, scope, at) {
+                Ok(view) => Ok(view),
+                Err(err) if matches!(err.status, 403 | 404) => Ok(None),
+                Err(err) => Err(StageFactsError::Unreadable {
+                    group: "management",
+                    detail: err.to_string(),
+                }),
+            }
         })
     }
 
@@ -347,6 +436,65 @@ impl TrackingRead for StoreTrackingRead {
                     detail: err.to_string(),
                 })?;
             Ok((open, runs.into_iter().last()))
+        })
+    }
+    fn subject_credential(
+        &self,
+        company_id: &str,
+        credential_id: &str,
+    ) -> Result<Option<crate::subject_credential::CredentialRow>, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .subject_credential(company_id, credential_id)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "subject_credentials",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
+    fn subject_credentials(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<crate::subject_credential::CredentialRow>, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .list_subject_credentials(company_id)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "subject_credentials",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
+    fn active_subject_credential_count(
+        &self,
+        company_id: &str,
+        now_ms: i64,
+    ) -> Result<i64, StageFactsError> {
+        self.with_store(|store| {
+            store
+                .active_subject_credential_count(company_id, now_ms)
+                .map_err(|err| StageFactsError::Unreadable {
+                    group: "subject_credentials",
+                    detail: err.to_string(),
+                })
+        })
+    }
+
+    fn authenticate_subject_credential(
+        &self,
+        company_id: &str,
+        presented: &str,
+        now_ms: i64,
+    ) -> Result<Option<crate::subject_credential::CredentialRow>, StageFactsError> {
+        self.with_store(|store| {
+            crate::subject_credential::authenticate(store, company_id, presented, now_ms).map_err(
+                |err| StageFactsError::Unreadable {
+                    group: "subject_credentials",
+                    detail: err.to_string(),
+                },
+            )
         })
     }
 }

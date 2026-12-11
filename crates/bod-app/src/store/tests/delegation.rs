@@ -63,6 +63,7 @@ fn observe(key: &str, delegation: Option<&str>) -> RecordObservationCommand {
         target: target("acme"),
         delegation_id: delegation.map(str::to_string),
         kind: ObservationKind::Deployment,
+        content_kind: None,
         source_kind: "manual",
         source_ref: String::new(),
         source_revision_id: None,
@@ -140,6 +141,68 @@ fn delegation_requires_an_existing_target_and_is_idempotent() {
     assert!(!replay.recorded, "重放没有再写一行");
     assert_eq!(replay.delegation_id, first);
     assert_eq!(count(&store, "observation_delegations"), 1);
+}
+
+#[test]
+fn authority_epoch_change_blocks_new_observations_and_keeps_history() {
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
+    seed(&mut store);
+    store
+        .insert_scope_head(&crate::manager_transfer::ScopeHeadRow {
+            company_id: COMPANY.to_string(),
+            scope_key: "project:project-1".to_string(),
+            current_appointment_id: "appt-1".to_string(),
+            authority_epoch: 1,
+            version: 1,
+            updated_at: "2026-11-23T09:00:00Z".to_string(),
+            recorded_at_ms: NOW,
+        })
+        .expect("作用域头");
+    let id = create(&mut store, &delegate("k-d-epoch", "alice", FUTURE_EXPIRY));
+
+    let mut first = observe("k-obs-epoch-1", Some(&id));
+    first.observed_at_ms = NOW;
+    record(&mut store, &first, NOW);
+    assert_eq!(count(&store, "delivery_observations"), 1);
+
+    let head = store
+        .get_scope_head(COMPANY, "project:project-1")
+        .expect("读头")
+        .expect("头存在");
+    store
+        .update_scope_head_cas(
+            &crate::manager_transfer::ScopeHeadRow {
+                company_id: COMPANY.to_string(),
+                scope_key: "project:project-1".to_string(),
+                current_appointment_id: "appt-2".to_string(),
+                authority_epoch: 2,
+                version: 2,
+                updated_at: "2026-11-23T09:30:00Z".to_string(),
+                recorded_at_ms: NOW + 1,
+            },
+            head.version,
+        )
+        .expect("推进 epoch");
+
+    let mut second = observe("k-obs-epoch-2", Some(&id));
+    second.observed_at_ms = NOW + 2;
+    let err = with_uow(&mut store, |uow| {
+        uow.record_delivery_observation(&second, NOW + 2)
+    })
+    .expect_err("换代后旧委任不得写观察");
+    assert!(
+        matches!(
+            err,
+            StoreError::Delegation(DelegationError::AuthorityEpochChanged {
+                recorded: 1,
+                current: 2,
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    assert_eq!(count(&store, "delivery_observations"), 1, "历史观察保留");
+    assert_eq!(count(&store, "observation_delegation_links"), 1);
 }
 
 #[test]

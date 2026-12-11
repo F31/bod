@@ -10,8 +10,9 @@
 use bod_app::config::BodConfig;
 use bod_app::store::SqliteStore;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const COMPANY: &str = "company-default";
 const PROJECT: &str = "project-alpha";
@@ -145,14 +146,66 @@ fn seed_complete(path: &Path) {
     );
 }
 
+struct Host {
+    child: std::process::Child,
+    descriptor: PathBuf,
+    dir: PathBuf,
+}
+
+impl Host {
+    fn start(db: &Path) -> Self {
+        let dir = db.with_extension("host");
+        std::fs::create_dir_all(&dir).expect("建宿主目录");
+        let descriptor = dir.join("host.endpoint.json");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bod"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--descriptor"])
+            .arg(&descriptor)
+            .arg("--db")
+            .arg(db)
+            .env("USERNAME", "cli-actor")
+            .env("USER", "cli-actor")
+            .env("LOGNAME", "cli-actor")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("应能启动 bod serve");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if descriptor.is_file() {
+                return Self {
+                    child,
+                    descriptor,
+                    dir,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("宿主未在 20 s 内写出描述文件");
+    }
+
+    fn descriptor(&self) -> &str {
+        self.descriptor.to_str().expect("描述文件路径是 UTF-8")
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// 跑一次协调运行。缺口五段：主体类:主体:规则修订:触发来源:窗口。
-fn regroup(path: &Path, extra: &[&str]) -> (i32, String, String) {
-    let db = path.to_str().expect("路径应是合法 UTF-8");
+fn regroup(host: &Host, extra: &[&str]) -> (i32, String, String) {
     let mut args = vec![
         "coordination",
         "regroup",
-        "--db",
-        db,
+        "--descriptor",
+        host.descriptor(),
         "--package",
         ISSUE,
         "--revision",
@@ -182,8 +235,9 @@ fn a_complete_package_settles_without_planning() {
     // A-T1 的骨架：现任适格、证据修订变了 → 局部重验，**不调规划**，代次不前进。
     let path = db_path();
     seed_complete(&path);
+    let host = Host::start(&path);
 
-    let (code, stdout, stderr) = regroup(&path, &[]);
+    let (code, stdout, stderr) = regroup(&host, &[]);
     assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
 
     assert_eq!(
@@ -239,9 +293,10 @@ fn the_same_input_triggered_twice_adds_no_generation() {
     // 而「第二遍也没前进」只有在两遍都留下运行记录时才看得出来。
     let path = db_path();
     seed_complete(&path);
+    let host = Host::start(&path);
 
     for round in 1..=2 {
-        let (code, stdout, stderr) = regroup(&path, &[]);
+        let (code, stdout, stderr) = regroup(&host, &[]);
         assert_eq!(code, 0, "第 {round} 轮 stdout={stdout}\nstderr={stderr}");
         assert!(
             stdout.contains("\"wiring\":\"wired\""),
@@ -372,8 +427,9 @@ fn a_t1_one_rollback_revalidates_locally_and_reuses_the_other_conclusion() {
     let before = tracking_view_json(&path);
     let observations_before = number(&path, "SELECT COUNT(*) FROM delivery_observations");
     let verifications_before = number(&path, "SELECT COUNT(*) FROM verification_records");
+    let host = Host::start(&path);
 
-    let (code, stdout, stderr) = regroup(&path, &[]);
+    let (code, stdout, stderr) = regroup(&host, &[]);
     assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
 
     // ① 一行运行记录，分支与规划次数。

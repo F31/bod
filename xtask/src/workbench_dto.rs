@@ -216,6 +216,21 @@ pub fn generate(contract: &Value) -> Result<String, String> {
     Ok(out)
 }
 
+/// TypeScript 对象键：合法标识符原样，否则用 JSON 字符串字面量。
+/// 契约里 `gen_ai.usage.input_tokens` 这类带点的键必须加引号，否则生成物无法编译。
+fn ts_key(key: &str) -> String {
+    let mut chars = key.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_' || ch == '$')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$');
+    if valid {
+        key.to_string()
+    } else {
+        serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""))
+    }
+}
+
 fn write_component(
     out: &mut String,
     name: &str,
@@ -275,7 +290,7 @@ fn write_component(
         } else {
             "?"
         };
-        writeln!(out, "  {key}{optional}: {field};").expect("写字符串不会失败");
+        writeln!(out, "  {}{optional}: {field};", ts_key(key)).expect("写字符串不会失败");
     }
     writeln!(out, "}}").expect("写字符串不会失败");
     Ok(())
@@ -402,7 +417,7 @@ fn ts_type(schema: &Value, names: &[&String], location: &str) -> Result<String, 
                 } else {
                     "?"
                 };
-                fields.push(format!("{key}{optional}: {field}"));
+                fields.push(format!("{}{optional}: {field}", ts_key(key)));
             }
             format!("{{ {} }}", fields.join("; "))
         }
@@ -553,9 +568,23 @@ mod tests {
         );
         assert_eq!(
             drifted.unwrap(),
-            105,
+            152,
             "组件数变了就说明契约换了，读数要一起更新\
-             （105 = 86 + V16-T1 的 DecisionRevisionConflict + 2.2 的 DecisionDisposition\
+             （152 = 149 + 备份保留期的 BackupRetentionRequest / BackupRetentionView / DueBackupView；\
+             149 = 146 + 到期复核的 RetentionReviewView / DueMaterialView / DueCopyView；\
+             146 = 144 + 已导出副本的 ExportedCopyRequest / ExportedCopyView；\
+             144 = 143 + 影响修订差异的 ImpactRevisionDiffView；\
+             143 = 140 + 依赖边的 ImpactEdgeRequest / ImpactEdgeResponse / ImpactEdgeView；\
+             140 = 138 + 影响预览的 ImpactPreviewView / ImpactTargetView；\
+             138 = 135 + 附件的 DeliveryAttachmentRequest / DeliveryAttachmentResponse / AttachmentView；\
+             135 = 132 + 客户签收的 DeliveryAcceptanceReceiptRequest / DeliveryAcceptanceReceiptResponse / AcceptanceReceiptView；\
+             132 = 131 + 观察内容语义的 ContentKind；\
+             131 = 124 + repository 命令的 RepositoryCommandRequest / ClaimRequest / PlanRequest / PlanItemRequest / CheckRequest / RepositoryCommandResponse / RepositoryCommandErrorResponse；\
+             124 = 117 + 主体凭据的 IssueCommand / IssuedCredential / CredentialView / CredentialListResponse / RevokeCommand / SessionResponse / CredentialErrorResponse；\
+             117 = 112 + 协调改组的 RegroupCommand / RegroupReport / RegroupErrorResponse / BasisObservation / CandidateView；\
+             112 = 108 + 档位命令的 TierCommand / TierDecisionReport / TierWrittenRow\
+             / TierErrorResponse；108 = 105 + 唯一写者收口 1a 的 FileChannelRequest / FileChannelResponse\
+             / FileChannelOperation；105 = 86 + V16-T1 的 DecisionRevisionConflict + 2.2 的 DecisionDisposition\
              + 1.8 ① 的 SignoffEntry + 1.8 ① 写入口的 DeliverySignoffRequest / DeliverySignoffResponse\
              + 2.3 的 TimelineNode / TimelineNodeState\
              + 3.1 的 ContextRefView / ContextRefState\

@@ -143,6 +143,13 @@ pub fn local_principal_id() -> Option<String> {
 }
 
 /// 令牌来源：`RandomState` 由 OS 熵初始化；P0 只用它做本机凭据，不当作密码学承诺。
+fn wall_clock_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn random_token(label: &str) -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
@@ -209,6 +216,8 @@ pub struct HostServer {
     descriptor: HostDescriptor,
     descriptor_path: PathBuf,
     session_key: String,
+    /// 主体会话令牌的签名密钥。只在本进程内存里；重启即失效（ADR-0014）。
+    signing_key: String,
     /// 事件源：`GET /_bod/events` 的 SSE 基线订阅从这里读（P6 2.6 / RM06）。
     feed: std::sync::Arc<dyn crate::event_stream::EventFeed>,
     /// Host/Origin 白名单（CR-007）。每个请求进入 handler 前都要过这一关。
@@ -238,6 +247,16 @@ pub struct HostServer {
     privacy: crate::config::PrivacyConfig,
     /// 当前占用线程的 SSE 订阅数（ADR-0013 条件 A）。
     subscribers: crate::event_stream::SubscriberGauge,
+    /// 验证报告 CAS 根。`record-verification` 由宿主写入，CLI 不再接触。
+    cas_root: Option<PathBuf>,
+    /// 节点接入点端口；未装配时 `/_bod/node/*` 一律 401。
+    node: Option<std::sync::Arc<dyn crate::node_gateway::NodeGateway>>,
+    /// 制品 ticket 的公开上传地址前缀（TLS 代理后的地址）。
+    node_public_url: String,
+    /// 节点接入的独立监听（ADR-0016）。未配置时节点路由仍可挂在控制面端口上做测试。
+    node_listener: Option<TcpListener>,
+    node_policy: Option<crate::host_guard::HostPolicy>,
+    node_address: Option<String>,
 }
 
 /// 产品接口装配：读端口必有，写端口只在可写宿主上出现。
@@ -287,6 +306,7 @@ impl HostServer {
             descriptor,
             descriptor_path: descriptor_path.to_path_buf(),
             session_key: random_token("session"),
+            signing_key: random_token("subject-token"),
             feed,
             policy,
             stopping: AtomicBool::new(false),
@@ -294,9 +314,71 @@ impl HostServer {
             accepts_product_writes: false,
             privacy: crate::config::PrivacyConfig::default(),
             subscribers: crate::event_stream::SubscriberGauge::new(),
+            cas_root: None,
+            node: None,
+            node_public_url: "https://127.0.0.1".to_string(),
+            node_listener: None,
+            node_policy: None,
+            node_address: None,
         };
         write_descriptor(descriptor_path, &server.descriptor)?;
         Ok(server)
+    }
+
+    /// 装配宿主拥有的验证报告 CAS 根（`record-verification` 用）。
+    ///
+    /// 必须在 `run` 之前调用；只在可写宿主上装配。CLI 不传 CAS 路径。
+    pub fn with_cas_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.cas_root = Some(root.into());
+        self
+    }
+
+    /// 装配节点接入点。必须在 `run` 之前调用；只读副本不装配。
+    pub fn with_node_gateway(
+        mut self,
+        gateway: std::sync::Arc<dyn crate::node_gateway::NodeGateway>,
+        public_url: impl Into<String>,
+    ) -> Self {
+        self.node = Some(gateway);
+        self.node_public_url = public_url.into();
+        self
+    }
+
+    /// 绑定节点接入的独立监听。必须在 `run` 之前调用。
+    ///
+    /// 首版允许回环地址；非回环地址仍需要 ADR-0016 的显式白名单，不能靠通配绑定。
+    pub fn bind_node_listener(mut self, listen: &str) -> Result<Self, HostError> {
+        let listener = TcpListener::bind(listen)
+            .map_err(|err| HostError::Io(format!("节点监听 {listen} 失败：{err}")))?;
+        let address = listener
+            .local_addr()
+            .map_err(|err| HostError::Io(err.to_string()))?
+            .to_string();
+        let policy =
+            crate::host_guard::HostPolicy::for_node_ingress(&address).map_err(HostError::Io)?;
+        self.node_listener = Some(listener);
+        self.node_policy = Some(policy);
+        self.node_address = Some(address);
+        Ok(self)
+    }
+
+    pub fn node_address(&self) -> Option<&str> {
+        self.node_address.as_deref()
+    }
+
+    pub(crate) fn node_gateway(
+        &self,
+    ) -> Option<&std::sync::Arc<dyn crate::node_gateway::NodeGateway>> {
+        self.node.as_ref()
+    }
+
+    pub(crate) fn node_public_url(&self) -> &str {
+        &self.node_public_url
+    }
+
+    /// 当前 CAS 根；只读副本或未装配时为 `None`。
+    pub fn cas_root(&self) -> Option<&Path> {
+        self.cas_root.as_deref()
     }
 
     /// 追加允许的 Origin（本地开发服务器用）。默认只放行 Tauri 的两种来源。
@@ -402,6 +484,64 @@ impl HostServer {
         self.delivery.as_ref().map(|mount| &mount.actor)
     }
 
+    pub(crate) fn subject_signing_key(&self) -> &str {
+        &self.signing_key
+    }
+
+    pub(crate) fn instance_id(&self) -> &str {
+        self.descriptor.instance_id.as_str()
+    }
+
+    /// 解析本次请求的主体。返回 `(主体, 是否允许纯会话密钥)`。
+    ///
+    /// 过期/撤销/伪造/跨公司一律 `Err(())`（对外 401，不细分）；
+    /// 有有效凭据即关掉 OS 身份回退（ADR-0014 第 6 条）。
+    fn resolve_subject(
+        &self,
+        request: &Request,
+    ) -> Result<(Option<crate::http_router::AuthenticatedSubject>, bool), ()> {
+        let Some(mount) = self.delivery.as_ref() else {
+            return Ok((None, true));
+        };
+        let company = mount.actor.company_id.as_str();
+        let now = wall_clock_ms();
+        let reader = mount.read.as_ref();
+        if let Some(token) = request.bearer_token() {
+            if token.starts_with(crate::subject_credential::TOKEN_PREFIX) {
+                let claims = crate::subject_credential::verify_token(
+                    token,
+                    &self.signing_key,
+                    &self.descriptor.instance_id,
+                    now,
+                )
+                .ok_or(())?;
+                if claims.co != company {
+                    return Err(());
+                }
+                let row = reader
+                    .subject_credential(company, &claims.cid)
+                    .map_err(|_| ())?
+                    .ok_or(())?;
+                if !row.is_active(now) {
+                    return Err(());
+                }
+                let subject = crate::http_router::AuthenticatedSubject {
+                    company_id: company.to_string(),
+                    principal: row.principal().ok_or(())?,
+                };
+                return Ok((Some(subject), true));
+            }
+            if token.starts_with(crate::subject_credential::CREDENTIAL_PREFIX) {
+                // 长期凭据只在换令牌路由使用；这里不当已认证主体。
+                return Ok((None, true));
+            }
+        }
+        let active = reader
+            .active_subject_credential_count(company, now)
+            .map_err(|_| ())?;
+        Ok((None, active == 0))
+    }
+
     /// 当前 Host/Origin 白名单，供测试与诊断读取。
     pub fn policy(&self) -> &crate::host_guard::HostPolicy {
         &self.policy
@@ -417,27 +557,63 @@ impl HostServer {
 
     /// 阻塞服务。返回 `Ok(())` 表示收到授权停止；描述文件随之移除。
     pub fn run(self) -> Result<(), HostError> {
-        for incoming in self.listener.incoming() {
+        let server = std::sync::Arc::new(self);
+        let node_listener = server
+            .node_listener
+            .as_ref()
+            .map(|listener| listener.try_clone())
+            .transpose()
+            .map_err(|err| HostError::Io(err.to_string()))?;
+        if let Some(listener) = node_listener {
+            let server = std::sync::Arc::clone(&server);
+            let policy = server.node_policy.clone().expect("节点监听与策略同时装配");
+            std::thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    if server.stopping.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(stream) = incoming else {
+                        continue;
+                    };
+                    if let Err(err) = server.handle_with(stream, &policy, true) {
+                        tracing::warn!(
+                            target: "bod.node_ingress",
+                            error = %err,
+                            "节点连接失败"
+                        );
+                    }
+                }
+            });
+        }
+        let listener = server
+            .listener
+            .try_clone()
+            .map_err(|err| HostError::Io(err.to_string()))?;
+        for incoming in listener.incoming() {
             let Ok(stream) = incoming else {
                 continue;
             };
-            if let Err(err) = self.handle(stream) {
-                // 单连接出错不影响宿主；错误里不含凭据。
+            if let Err(err) = server.handle_with(stream, &server.policy, false) {
                 tracing::warn!(
                     target: "bod.control_plane",
                     error = %err,
                     "控制面连接失败"
                 );
             }
-            if self.stopping.load(Ordering::SeqCst) {
+            if server.stopping.load(Ordering::SeqCst) {
                 break;
             }
         }
-        let _ = std::fs::remove_file(&self.descriptor_path);
+        let _ = std::fs::remove_file(&server.descriptor_path);
         Ok(())
     }
 
-    fn handle(&self, mut stream: TcpStream) -> Result<bool, HostError> {
+    fn handle_with(
+        &self,
+        mut stream: TcpStream,
+        policy: &crate::host_guard::HostPolicy,
+        node_only: bool,
+    ) -> Result<bool, HostError> {
         let started = Instant::now();
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -446,12 +622,11 @@ impl HostServer {
         let correlation_id = next_correlation_id(&self.descriptor.instance_id);
         let method = request.method.clone();
         let path = request.path_only().to_string();
-
         // CR-007：Host/Origin 在路由与鉴权之前先过。拒绝发生在这一层，
         // 后面的 handler 就不会被攻击者可控的请求碰到。
         let hosts = request.header_values("host");
         let origins = request.header_values("origin");
-        if let Err(rejection) = self.policy.check(&hosts, &origins) {
+        if let Err(rejection) = policy.check(&hosts, &origins) {
             log_request(
                 &correlation_id,
                 &method,
@@ -474,7 +649,11 @@ impl HostServer {
         // 通过 Host/Origin 校验才谈得上回显。`cors_origin` 只认恰好一个白名单来源，
         // 没有 Origin 的客户端（CLI、Tauri 的 Rust 侧）得到 `None`。
         // 取成 owned：`request` 随后要 move 进路由，借用会跨不过那道边界。
-        let cors = self.policy.cors_origin(&origins).map(str::to_string);
+        let cors = policy.cors_origin(&origins).map(str::to_string);
+        if node_only && !path.starts_with("/_bod/node/") {
+            respond(&mut stream, 404, r#"{"error":"BOD_NOT_FOUND"}"#, None)?;
+            return Ok(!self.stopping.load(Ordering::SeqCst));
+        }
 
         // 浏览器预检：必须在路由之前短路。走到路由表只会得到 404（没有 OPTIONS 条目），
         // 浏览器据此判定预检失败，页面永远发不出真正的请求。这里也不触发任何写。
@@ -523,12 +702,44 @@ impl HostServer {
         // 两张路由表按前缀分流，而不是「先查控制面再查产品接口」：后者要把
         // `Request` 克隆一份才能重试，且会让「哪些路径归产品接口」变成隐式结果。
         // 前缀与路由表的一致性由 `openapi_contract` 的测试守着。
-        let routes = if path.starts_with(crate::delivery_api::PREFIX) {
+        let product = path.starts_with(crate::delivery_api::PREFIX);
+        let (subject, session_auth_allowed) = if product {
+            match self.resolve_subject(&request) {
+                Ok(value) => value,
+                Err(()) => {
+                    log_request(
+                        &correlation_id,
+                        &method,
+                        &path,
+                        401,
+                        RequestOutcome::DeniedAuth,
+                        started.elapsed(),
+                    );
+                    respond_dto(
+                        &mut stream,
+                        401,
+                        &ErrorResponse::code(crate::delivery_api::DENIED_CODE),
+                        cors.as_deref(),
+                    )?;
+                    return Ok(!self.stopping.load(Ordering::SeqCst));
+                }
+            }
+        } else {
+            (None, true)
+        };
+        let routes = if product {
             crate::delivery_api::routes()
         } else {
             ROUTES
         };
-        match crate::http_router::dispatch(routes, self, &self.session_key, request) {
+        match crate::http_router::dispatch(
+            routes,
+            self,
+            &self.session_key,
+            subject,
+            session_auth_allowed,
+            request,
+        ) {
             Outcome::Reply(Reply::Json { status, value }) => {
                 log_request(
                     &correlation_id,
@@ -539,6 +750,29 @@ impl HostServer {
                     started.elapsed(),
                 );
                 respond(&mut stream, status, &value.to_string(), cors.as_deref())?;
+            }
+            Outcome::Reply(Reply::Bytes {
+                status,
+                content_type,
+                headers,
+                body,
+            }) => {
+                log_request(
+                    &correlation_id,
+                    &method,
+                    &path,
+                    status,
+                    outcome_for_json_status(status),
+                    started.elapsed(),
+                );
+                respond_bytes(
+                    &mut stream,
+                    status,
+                    content_type,
+                    &headers,
+                    &body,
+                    cors.as_deref(),
+                )?;
             }
             Outcome::Reply(Reply::Upgrade { handle }) => {
                 log_request(
@@ -703,6 +937,55 @@ fn log_request(
     }
 }
 
+fn node_schema_pairing_request() -> serde_json::Value {
+    crate::node_api::schema("PairingRequest")
+}
+fn node_schema_pairing_status() -> serde_json::Value {
+    crate::node_api::schema("PairingStatus")
+}
+fn node_schema_register() -> serde_json::Value {
+    crate::node_api::schema("Register")
+}
+fn node_schema_registered() -> serde_json::Value {
+    crate::node_api::schema("Registered")
+}
+fn node_schema_claim() -> serde_json::Value {
+    crate::node_api::schema("Claim")
+}
+fn node_schema_assignment() -> serde_json::Value {
+    crate::node_api::schema("Assignment")
+}
+fn node_schema_lease_renew() -> serde_json::Value {
+    crate::node_api::schema("LeaseRenew")
+}
+fn node_schema_lease_renewed() -> serde_json::Value {
+    crate::node_api::schema("LeaseRenewed")
+}
+fn node_schema_batch_ack() -> serde_json::Value {
+    crate::node_api::schema("BatchAck")
+}
+fn node_schema_ticket_request() -> serde_json::Value {
+    crate::node_api::schema("ArtifactTicketRequest")
+}
+fn node_schema_ticket() -> serde_json::Value {
+    crate::node_api::schema("ArtifactTicket")
+}
+fn node_schema_upload_accepted() -> serde_json::Value {
+    serde_json::json!({"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean", "const": true}}})
+}
+fn node_schema_result() -> serde_json::Value {
+    crate::node_api::schema("Result")
+}
+fn node_schema_key_rotate() -> serde_json::Value {
+    crate::node_api::schema("KeyRotate")
+}
+fn node_schema_key_rotated() -> serde_json::Value {
+    crate::node_api::schema("KeyRotated")
+}
+fn node_schema_downlink() -> serde_json::Value {
+    crate::node_api::schema("DownlinkPoll")
+}
+
 /// 控制面路由表。**加端点只改这里**，不需要动 `handle`。
 ///
 /// 顺序不敏感：`http_router::match_route` 先扫静态模式再扫参数模式，
@@ -816,6 +1099,413 @@ static ROUTES: &[Route<HostServer>] = &[
             )],
         },
         handler: route_shutdown,
+    },
+    // ---- bod-execution/v1 节点接入点（P6 2.10—2.16）----
+    // 令牌位置：配对码/设备令牌/运行令牌/上传凭据都在 Authorization 头（配对请求体里的
+    // pairing_code 是唯一例外，由 handler 读取）；因此全部是 InHandler。
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/pairing",
+        auth: Auth::InHandler("BOD_NODE_PAIRING_REJECTED"),
+        note: "配对码在请求体 pairing_code；校验通过后登记待批准公钥",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "提交节点配对请求",
+            request: Some(ContractBody::json(
+                "NodePairingRequest",
+                node_schema_pairing_request,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "PairingStatus",
+                Some(ContractBody::json(
+                    "NodePairingStatus",
+                    node_schema_pairing_status,
+                )),
+            )],
+        },
+        handler: crate::node_api::pairing_request,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/_bod/node/pairing/{request_id}",
+        auth: Auth::InHandler("BOD_NODE_PAIRING_REJECTED"),
+        note: "Authorization Bearer 携带配对码；批准后设备令牌只在一次响应里出现",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "查询配对状态",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "PairingStatus",
+                Some(ContractBody::json(
+                    "NodePairingStatus",
+                    node_schema_pairing_status,
+                )),
+            )],
+        },
+        handler: crate::node_api::pairing_status,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/register",
+        auth: Auth::InHandler("BOD_NODE_TOKEN_INVALID"),
+        note: "设备令牌只经 Authorization 头；公钥必须与配对记录一致",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "注册节点与适配器",
+            request: Some(ContractBody::json("NodeRegister", node_schema_register)),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "Registered",
+                Some(ContractBody::json("NodeRegistered", node_schema_registered)),
+            )],
+        },
+        handler: crate::node_api::register,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/claim",
+        auth: Auth::InHandler("BOD_NODE_TOKEN_INVALID"),
+        note: "设备令牌；按项目与适配器交集原子认领，一台节点同时只有一个在途 Assignment",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "原子领取任务",
+            request: Some(ContractBody::json("NodeClaim", node_schema_claim)),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "Assignment 或 ClaimEmpty",
+                Some(ContractBody::json("NodeAssignment", node_schema_assignment)),
+            )],
+        },
+        handler: crate::node_api::claim,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/lease/renew",
+        auth: Auth::InHandler("BOD_NODE_TOKEN_INVALID"),
+        note: "运行令牌；续租同时重签运行令牌，旧令牌立即失效",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "续租并重签运行令牌",
+            request: Some(ContractBody::json(
+                "NodeLeaseRenew",
+                node_schema_lease_renew,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "LeaseRenewed",
+                Some(ContractBody::json(
+                    "NodeLeaseRenewed",
+                    node_schema_lease_renewed,
+                )),
+            )],
+        },
+        handler: crate::node_api::renew,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/events",
+        auth: Auth::InHandler("BOD_NODE_TOKEN_INVALID"),
+        note: "运行令牌；先验批次与逐事件签名，再判幂等与四元组水位",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "提交签名事件批次",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "BatchAck",
+                Some(ContractBody::json("NodeBatchAck", node_schema_batch_ack)),
+            )],
+        },
+        handler: crate::node_api::events,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/artifacts/ticket",
+        auth: Auth::InHandler("BOD_NODE_TOKEN_INVALID"),
+        note: "运行令牌；票据绑定节点、运行、代次、文件名、大小与摘要，上传凭据一次性",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "申请制品上传票据",
+            request: Some(ContractBody::json(
+                "NodeArtifactTicketRequest",
+                node_schema_ticket_request,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "ArtifactTicket",
+                Some(ContractBody::json("NodeArtifactTicket", node_schema_ticket)),
+            )],
+        },
+        handler: crate::node_api::artifact_ticket,
+    },
+    Route {
+        method: Method::Put,
+        pattern: "/_bod/node/artifacts/upload/{ticket_id}",
+        auth: Auth::InHandler("BOD_NODE_TOKEN_INVALID"),
+        note: "一次性上传凭据只经 Authorization 头；URL 本身不含凭据",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "上传制品内容",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "上传成功",
+                Some(ContractBody::json(
+                    "NodeUploadAccepted",
+                    node_schema_upload_accepted,
+                )),
+            )],
+        },
+        handler: crate::node_api::artifact_upload,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/result",
+        auth: Auth::InHandler("BOD_NODE_TOKEN_INVALID"),
+        note: "运行令牌；Completed 仍只是候选结果，宿主不在此处验收",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "提交运行结果",
+            request: Some(ContractBody::json("NodeResult", node_schema_result)),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "已记录",
+                Some(ContractBody::json("NodeBatchAck", node_schema_batch_ack)),
+            )],
+        },
+        handler: crate::node_api::result,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/_bod/node/context/{run_id}",
+        auth: Auth::InHandler("BOD_NODE_TOKEN_INVALID"),
+        note: "运行令牌；响应带 Bod-Content-Digest，非本运行或摘要不符拒绝",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "取回 bod-context/v1 上下文包",
+            request: None,
+            query: &[
+                crate::http_router::QueryParam {
+                    name: "attempt",
+                    description: "尝试号",
+                    required: true,
+                },
+                crate::http_router::QueryParam {
+                    name: "generation",
+                    description: "代次",
+                    required: true,
+                },
+            ],
+            responses: &[ContractResponse::new(200, "application/octet-stream", None)],
+        },
+        handler: crate::node_api::context,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/keys/rotate",
+        auth: Auth::InHandler("BOD_NODE_TOKEN_INVALID"),
+        note: "设备令牌 + 旧私钥签名 proof；新公钥登记后旧钥结清，旧钥签名的批次此后拒绝",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "轮换节点签名公钥",
+            request: Some(ContractBody::json("NodeKeyRotate", node_schema_key_rotate)),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "KeyRotated",
+                Some(ContractBody::json(
+                    "NodeKeyRotated",
+                    node_schema_key_rotated,
+                )),
+            )],
+        },
+        handler: crate::node_api::rotate_key,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/_bod/node/poll",
+        auth: Auth::InHandler("BOD_NODE_TOKEN_INVALID"),
+        note: "设备令牌；长轮询应答与 SSE 共用同一游标",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "拉取下行消息",
+            request: None,
+            query: &[crate::http_router::QueryParam {
+                name: "cursor",
+                description: "最后确认游标",
+                required: false,
+            }],
+            responses: &[ContractResponse::new(
+                200,
+                "DownlinkPoll",
+                Some(ContractBody::json("NodeDownlinkPoll", node_schema_downlink)),
+            )],
+        },
+        handler: crate::node_api::poll,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/_bod/node/stream",
+        auth: Auth::InHandler("BOD_NODE_TOKEN_INVALID"),
+        note: "设备令牌；SSE 与 poll 共用游标，事件名为消息名",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "订阅节点下行消息",
+            request: None,
+            query: &[crate::http_router::QueryParam {
+                name: "cursor",
+                description: "最后确认游标",
+                required: false,
+            }],
+            responses: &[ContractResponse::new(
+                200,
+                "text/event-stream",
+                Some(ContractBody::EventStream),
+            )],
+        },
+        handler: crate::node_api::stream,
+    },
+    // 宿主内管理入口：配对码、批准、任务入队与意图裁定。只认本机会话密钥。
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/pairing-codes",
+        auth: Auth::Bearer("BOD_NODE_ADMIN_DENIED"),
+        note: "只有本机管理会话能生成配对码；码只返回一次，库中只存哈希",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "生成一次性配对码",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(200, "配对码与到期时间", None)],
+        },
+        handler: crate::node_api::mint_pairing_code,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/_bod/node/pairings",
+        auth: Auth::Bearer("BOD_NODE_ADMIN_DENIED"),
+        note: "待批准列表含公钥指纹，不含私钥或令牌",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "列出待批准配对",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(200, "待批准列表", None)],
+        },
+        handler: crate::node_api::list_pairings,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/pairings/{request_id}/approve",
+        auth: Auth::Bearer("BOD_NODE_ADMIN_DENIED"),
+        note: "批准人核对公钥指纹后授权项目；设备令牌由节点轮询取走",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "批准配对",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(200, "已批准", None)],
+        },
+        handler: crate::node_api::approve_pairing,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/pairings/{request_id}/reject",
+        auth: Auth::Bearer("BOD_NODE_ADMIN_DENIED"),
+        note: "拒绝后节点停止，不自动重试",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "拒绝配对",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(200, "已拒绝", None)],
+        },
+        handler: crate::node_api::reject_pairing,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/assignments",
+        auth: Auth::Bearer("BOD_NODE_ADMIN_DENIED"),
+        note: "任务入队仍由宿主单写；节点只能通过 Claim 取得，不能自报项目或租约",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "为节点接入点排队一个 Assignment",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(201, "已入队", None)],
+        },
+        handler: crate::node_api::enqueue_assignment,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/assignments/{assignment_id}/cancel",
+        auth: Auth::Bearer("BOD_NODE_ADMIN_DENIED"),
+        note: "Cancel 只表示请求已送达；节点仍须以状态事件与 Result 确认是否停止",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "请求取消节点任务",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(200, "Cancel", None)],
+        },
+        handler: crate::node_api::cancel_assignment,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/nodes/{node_id}/revoke",
+        auth: Auth::Bearer("BOD_NODE_ADMIN_DENIED"),
+        note: "缺 key_ids 撤销整个设备并关闭通道；带 key_ids 只撤销列出的签名公钥",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "撤销节点或公钥",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(200, "Revoke", None)],
+        },
+        handler: crate::node_api::revoke_node,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/_bod/node/intents",
+        auth: Auth::Bearer("BOD_NODE_ADMIN_DENIED"),
+        note: "待决意图只读；裁定必须走下一端点，不能由节点自报",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "列出意图",
+            request: None,
+            query: &[crate::http_router::QueryParam {
+                name: "run_id",
+                description: "按运行筛选",
+                required: false,
+            }],
+            responses: &[ContractResponse::new(200, "意图列表", None)],
+        },
+        handler: crate::node_api::list_intents,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/_bod/node/intents/{intent_id}/decide",
+        auth: Auth::Bearer("BOD_NODE_ADMIN_DENIED"),
+        note: "裁定由宿主分配 intent_id 并绑定 request_digest；allow 必须带到期时间",
+        contract: Contract {
+            status: crate::http_router::Implementation::Served,
+            summary: "裁定意图",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(200, "已裁定", None)],
+        },
+        handler: crate::node_api::decide_intent,
     },
 ];
 
@@ -1072,6 +1762,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, HostError> {
         path,
         headers,
         body: String::new(),
+        body_bytes: Vec::new(),
     };
     let length: usize = request
         .header("content-length")
@@ -1087,7 +1778,8 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, HostError> {
         }
         body.extend_from_slice(&chunk[..read]);
     }
-    request.body = String::from_utf8_lossy(&body[..body.len().min(length)]).to_string();
+    request.body_bytes = body[..body.len().min(length)].to_vec();
+    request.body = String::from_utf8_lossy(&request.body_bytes).to_string();
     Ok(request)
 }
 
@@ -1125,7 +1817,7 @@ fn cors_headers(cors: Option<&str>) -> String {
 fn respond_preflight(stream: &mut TcpStream, cors: Option<&str>) -> Result<(), HostError> {
     let response = format!(
         "HTTP/1.1 204 No Content\r\n{}\
-Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
 Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
 Access-Control-Max-Age: 600\r\n\
 Content-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1146,12 +1838,18 @@ fn respond(
 ) -> Result<(), HostError> {
     let reason = match status {
         200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        413 => "Payload Too Large",
         422 => "Unprocessable Entity",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
         501 => "Not Implemented",
         _ => "Error",
     };
@@ -1167,7 +1865,49 @@ fn respond(
     Ok(())
 }
 
-/// 发一个请求并读回状态码与响应体。
+fn respond_bytes(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    cors: Option<&str>,
+) -> Result<(), HostError> {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let extra: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{extra}{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        cors_headers(cors),
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|err| HostError::Io(err.to_string()))?;
+    stream
+        .write_all(body)
+        .map_err(|err| HostError::Io(err.to_string()))?;
+    let _ = stream.flush();
+    Ok(())
+}
+
+/// 发一个请求并读回状态码与响应头/体。
 ///
 /// `pub(crate)`：CLI 侧的宿主客户端（`host_client`）要用同一套连接与超时语义。
 /// 另起一份实现会让「探活成功但请求超时」这类现象在两处给出不同答案。
@@ -1725,7 +2465,8 @@ mod tests {
             "按来源分叉的响应必须声明 Vary：{response}"
         );
         assert!(
-            response.contains("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS"),
+            response
+                .contains("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS"),
             "允许的方法要写全，否则写请求过不了预检：{response}"
         );
         assert!(
@@ -1820,9 +2561,7 @@ mod tests {
     #[test]
     fn handle_does_not_branch_on_product_paths() {
         let src = include_str!("host_handshake.rs");
-        let start = src
-            .find("fn handle(&self, mut stream: TcpStream)")
-            .expect("handle 应存在");
+        let start = src.find("fn handle_with(").expect("handle 应存在");
         let rest = &src[start..];
         let end = rest
             .find("\n/// 请求结局")
@@ -1980,5 +2719,88 @@ mod tests {
         .unwrap();
         let error = read_descriptor(&path).unwrap_err();
         assert!(matches!(error, HostError::Descriptor(_)));
+    }
+    #[test]
+    fn node_listener_has_its_own_policy_and_only_node_routes() {
+        use crate::node_gateway::{NodeGateway, random_token};
+
+        let path = temp_descriptor("node-listener");
+        let store =
+            crate::store::SqliteStore::in_memory(&crate::config::BodConfig::default()).unwrap();
+        let port = std::sync::Arc::new(crate::store::read_port::StoreTrackingRead::new(store));
+        let gateway = std::sync::Arc::new(crate::store::node_gateway::StoreNodeGateway::new(
+            port, None,
+        ));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let code = gateway.mint_pairing_code(600_000, 5, now).unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut server = HostServer::bind("127.0.0.1:0", &path, 1_000).unwrap();
+        let control = server.address();
+        let instance = server.instance_id_for_test();
+        server = server
+            .with_node_gateway(gateway, "https://example.invalid")
+            .bind_node_listener("127.0.0.1:0")
+            .unwrap();
+        let node = server.node_address().unwrap().to_string();
+        std::thread::spawn(move || {
+            let _ = server.run();
+        });
+        let attached = probe(&path, Duration::from_secs(2)).unwrap();
+        assert_eq!(attached.descriptor.instance_id, instance);
+
+        // 节点端口不暴露控制面路由。
+        let (status, _) = roundtrip(
+            &node,
+            Duration::from_secs(2),
+            &format!("GET /_bod/health HTTP/1.1\r\nHost: {node}\r\nConnection: close\r\n\r\n"),
+        )
+        .unwrap();
+        assert_eq!(status, 404);
+
+        // 浏览器 Origin 不在节点策略里，必须在进路由前被拒。
+        let (status, body) = post_json(
+            &node,
+            "/_bod/node/pairing",
+            &format!(
+                r#"{{"message":"PairingRequest","request_id":"pair-http","node_id":"node-http","node_version":"0.1.0","protocol_version":"bod-execution/v1","contract_revision":1,"platform":{{"os":"linux","arch":"x86_64"}},"key_id":"node-key-http","public_key":"ed25519:{}","pairing_code":"{code}"}}"#,
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            ),
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        // 没有 Origin，Host 命中节点策略，进入 handler；配对码有效则返回 pending。
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("PairingStatus"), "{body}");
+
+        let (status, _) = post_json(
+            &control,
+            "/_bod/node/pairings/pair-http/approve",
+            r#"{"project_ids":["proj-http"],"role":"executor"}"#,
+            Some(&attached.session_key),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+
+        let (status, body) = roundtrip(
+            &node,
+            Duration::from_secs(2),
+            &format!(
+                "GET /_bod/node/pairing/pair-http HTTP/1.1\r\nHost: {node}\r\nAuthorization: Bearer {code}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert!(body.contains("\"state\":\"approved\""), "{body}");
+        assert!(body.contains("boddev_"), "{body}");
+
+        request_shutdown(&control, &attached.session_key, Duration::from_secs(2)).unwrap();
+        let _ = random_token("x");
     }
 }

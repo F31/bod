@@ -50,20 +50,31 @@ fn reject(rejection: RecordRejection) -> RouteError {
     RouteError::new(rejection.http_status(), rejection.as_code())
 }
 
-fn read_ports(server: &HostServer) -> Result<(&DeliveryActor, &dyn TrackingRead), RouteError> {
-    let actor = server
-        .delivery_actor()
-        .ok_or_else(|| reject(RecordRejection::ApiDenied))?;
+fn read_ports<'a>(
+    server: &'a HostServer,
+    endpoint: &EndpointRequest,
+) -> Result<(DeliveryActor, &'a dyn TrackingRead), RouteError> {
+    let actor = match &endpoint.subject {
+        Some(subject) => DeliveryActor {
+            company_id: subject.company_id.clone(),
+            principal: subject.principal.clone(),
+        },
+        None => server
+            .delivery_actor()
+            .cloned()
+            .ok_or_else(|| reject(RecordRejection::ApiDenied))?,
+    };
     let reader = server
         .tracking_read()
         .ok_or_else(|| reject(RecordRejection::ApiDenied))?;
     Ok((actor, reader))
 }
 
-fn write_ports(
-    server: &HostServer,
-) -> Result<(&DeliveryActor, &dyn TrackingWrite, &dyn TrackingRead), RouteError> {
-    let (actor, reader) = read_ports(server)?;
+fn write_ports<'a>(
+    server: &'a HostServer,
+    endpoint: &EndpointRequest,
+) -> Result<(DeliveryActor, &'a dyn TrackingWrite, &'a dyn TrackingRead), RouteError> {
+    let (actor, reader) = read_ports(server, endpoint)?;
     let writer = server
         .tracking_write()
         .ok_or_else(|| reject(RecordRejection::ApiDenied))?;
@@ -198,6 +209,44 @@ pub struct RecoveryRunView {
     /// `open` / `restricted`。
     pub reads_state: String,
     pub actor_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportedCopyRequest {
+    pub destination: String,
+    #[serde(default)]
+    pub customer_id: String,
+    /// RFC 3339；离开系统的时间。
+    pub exported_at: String,
+    /// 可选 RFC 3339；缺省表示没有登记保留期。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_until: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BackupRetentionRequest {
+    /// RFC 3339；必须晚于现在。
+    pub retain_until: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupRetentionView {
+    pub backup_id: String,
+    pub retain_until_ms: i64,
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExportedCopyView {
+    pub copy_id: String,
+    pub material_id: String,
+    pub destination: String,
+    pub customer_id: String,
+    pub exported_at_ms: i64,
+    pub retain_until_ms: Option<i64>,
+    pub replayed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -368,6 +417,110 @@ fn validate_text(value: &str, field: &'static str) -> Result<String, RouteError>
 
 // ---------------------------------------------------------------- handlers
 
+/// `POST /api/v1/privacy/backups/{id}/retention`。
+pub fn set_backup_retention(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::{Permission, RecordRejection, Scope as AuthScope};
+
+    let (actor, writer, reader) = write_ports(server, &endpoint)?;
+    let backup_id = endpoint
+        .param("id")
+        .ok_or_else(|| reject(RecordRejection::NotFound))?;
+    let facts = reader
+        .stage_facts(&actor.company_id, &actor.principal)
+        .map_err(|_| RouteError::new(503, "BOD_FACTS_UNAVAILABLE"))?;
+    let company_scope = AuthScope {
+        company_id: crate::domain::DomainId::new(actor.company_id.as_str()),
+        project_id: None,
+        issue_id: None,
+    };
+    if !facts.has_active_grant_in_scope(
+        &actor.principal.id,
+        Permission::ManageScope,
+        &company_scope,
+    ) {
+        return Err(reject(RecordRejection::ScopeDenied));
+    }
+    let body: BackupRetentionRequest = parse_json(&endpoint)?;
+    let (_, retain_until_ms) = crate::delivery_observation::parse_observed_at(&body.retain_until)
+        .map_err(|_| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
+    let now = now_ms();
+    let command = crate::material_disposal::BackupRetentionCommand {
+        company_id: actor.company_id.clone(),
+        backup_id: backup_id.to_string(),
+        retain_until_ms,
+        actor_id: actor.principal.id.as_str().to_string(),
+        correlation_id: format!("http-{now}"),
+        decided_at: crate::conformance_report::utc_stamp(now),
+    };
+    match writer.set_backup_retention(&command, now) {
+        Ok(view) => json_ok(&view),
+        Err(crate::store::StoreError::Disposal(
+            crate::store::material_disposal::DisposalError::RetentionAlreadyRegistered,
+        )) => Err(RouteError::new(409, "BACKUP_RETENTION_ALREADY_REGISTERED")),
+        Err(_) => Err(reject(RecordRejection::NotFound)),
+    }
+}
+
+/// `POST /api/v1/privacy/materials/{id}/exported-copies`。
+pub fn record_exported_copy(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+
+    let (actor, writer, reader) = write_ports(server, &endpoint)?;
+    let material_id = endpoint
+        .param("id")
+        .ok_or_else(|| reject(RecordRejection::NotFound))?;
+    let scope = reader
+        .material_scope(&actor.company_id, material_id)
+        .map_err(|err| RouteError::new(err.http_status(), "BOD_FACTS_UNAVAILABLE"))?
+        .ok_or_else(|| reject(RecordRejection::NotFound))?;
+    let facts = reader
+        .stage_facts(&actor.company_id, &actor.principal)
+        .map_err(|_| RouteError::new(503, "BOD_FACTS_UNAVAILABLE"))?;
+    if !facts
+        .members
+        .iter()
+        .any(|(project, member)| project == &scope.project_id && member == &actor.principal.id)
+    {
+        return Err(reject(RecordRejection::ScopeDenied));
+    }
+    let body: ExportedCopyRequest = parse_json(&endpoint)?;
+    let (_, exported_at_ms) = crate::delivery_observation::parse_observed_at(&body.exported_at)
+        .map_err(|_| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?;
+    let retain_until_ms = match body.retain_until.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            crate::delivery_observation::parse_observed_at(raw)
+                .map_err(|_| RouteError::new(422, "BOD_INVALID_ARGUMENT"))?
+                .1,
+        ),
+        _ => None,
+    };
+    let now = now_ms();
+    let command = crate::material_disposal::ExportedCopyCommand {
+        company_id: actor.company_id.clone(),
+        material_id: material_id.to_string(),
+        destination: body.destination,
+        customer_id: body.customer_id,
+        exported_at_ms,
+        retain_until_ms,
+        actor_id: actor.principal.id.as_str().to_string(),
+        correlation_id: format!("http-{now}"),
+        decided_at: crate::conformance_report::utc_stamp(now),
+    };
+    match writer.record_exported_copy(&command, now) {
+        Ok(view) => json_ok(&view),
+        Err(crate::store::StoreError::Disposal(
+            crate::store::material_disposal::DisposalError::MaterialNotFound,
+        )) => Err(reject(RecordRejection::NotFound)),
+        Err(_) => Err(RouteError::new(500, "BOD_MATERIAL_COPY_UNWRITABLE")),
+    }
+}
+
 /// `GET /api/v1/privacy/materials/{id}/disposal-preview`。
 ///
 /// 只读：装配预览、查最近恢复批，不写台账、不开读闸门。查看预览不等于确认处置。
@@ -375,7 +528,8 @@ pub fn preview_disposal(
     server: &HostServer,
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
-    let (actor, reader) = read_ports(server)?;
+    let (actor_owned, reader) = read_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let material_id = endpoint
         .param("id")
         .ok_or_else(|| reject(RecordRejection::NotFound))?;
@@ -424,7 +578,8 @@ pub fn execute_disposal(
     server: &HostServer,
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
-    let (actor, writer, reader) = write_ports(server)?;
+    let (actor_owned, writer, reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let material_id = endpoint
         .param("id")
         .ok_or_else(|| reject(RecordRejection::NotFound))?
@@ -489,7 +644,8 @@ pub fn execute_disposal(
 
 /// `GET /api/v1/privacy/materials/{id}/disposals/{disposal_id}/receipt`。
 pub fn read_receipt(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
-    let (actor, reader) = read_ports(server)?;
+    let (actor_owned, reader) = read_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let material_id = endpoint
         .param("id")
         .ok_or_else(|| reject(RecordRejection::NotFound))?;
@@ -521,7 +677,8 @@ pub fn recover_disposals(
     server: &HostServer,
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
-    let (actor, writer, reader) = write_ports(server)?;
+    let (actor_owned, writer, reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let material_id = endpoint
         .param("id")
         .ok_or_else(|| reject(RecordRejection::NotFound))?

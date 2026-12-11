@@ -504,6 +504,60 @@ pub fn revoke_delegation(
     }
 }
 
+/// 客户签收：先走与其它写入口同一道 `access_record`（成员 + 目标粒度），
+/// 再落独立回执。客户签收不写内部接受、不改覆盖判定。
+pub(crate) fn record_acceptance_receipt(
+    store: &mut SqliteStore,
+    actor: &Principal,
+    command: &crate::delivery_acceptance::AcceptanceReceiptCommand,
+    now_ms: i64,
+) -> Result<crate::delivery_acceptance::AcceptanceReceiptOutcome, StoreError> {
+    let Some(mut record) = load_tracking_record(store, &command.company_id, &command.tracking_id)?
+    else {
+        return Err(RecordRejection::NotFound.into());
+    };
+    record = record.for_customer(command.target.customer_id.as_str());
+    let facts = store.stage_facts(&command.company_id, &actor.id)?;
+    admit_submit(&facts, actor, &record, &command.decided_at)?;
+    store.record_delivery_acceptance_receipt(command, now_ms)
+}
+
+/// 附件登记：与其它写入口同一道 `access_record`（成员 + 目标粒度）。
+/// 字节已由宿主写入 CAS；这里只登记材料与目标引用。
+pub(crate) fn register_attachment(
+    store: &mut SqliteStore,
+    actor: &Principal,
+    command: &crate::delivery_attachment::AttachmentCommand,
+    now_ms: i64,
+) -> Result<crate::delivery_attachment::AttachmentOutcome, StoreError> {
+    let Some(mut record) = load_tracking_record(store, &command.company_id, &command.tracking_id)?
+    else {
+        return Err(RecordRejection::NotFound.into());
+    };
+    record = record.for_customer(command.target.customer_id.as_str());
+    let facts = store.stage_facts(&command.company_id, &actor.id)?;
+    admit_submit(&facts, actor, &record, &command.decided_at)?;
+    store.register_delivery_attachment(command, now_ms)
+}
+
+/// 依赖边登记：项目成员才能写；边是追加式事实，不派发。
+pub(crate) fn register_impact_edge(
+    store: &mut SqliteStore,
+    actor: &Principal,
+    command: &crate::impact_edges::ImpactEdgeCommand,
+    now_ms: i64,
+) -> Result<crate::impact_edges::ImpactEdgeOutcome, StoreError> {
+    let facts = store.stage_facts(&command.company_id, &actor.id)?;
+    if !facts
+        .members
+        .iter()
+        .any(|(project, member)| project == &command.project_id && member == &actor.id)
+    {
+        return Err(RecordRejection::ScopeDenied.into());
+    }
+    store.register_impact_edge(command, now_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,6 +697,7 @@ mod tests {
             },
             delegation_id: None,
             kind: ObservationKind::ManualEvidence,
+            content_kind: None,
             source_kind: default_source_kind(ObservationKind::ManualEvidence),
             source_ref: "note".to_string(),
             source_revision_id: None,
@@ -701,6 +756,7 @@ mod tests {
             tracking_id: tracking_id.to_string(),
             target_id: "t-1".to_string(),
             kind: ObservationKind::Deployment,
+            content_kind: None,
             source_kind: "connector",
             source_ref: "acme/repo#318".to_string(),
             source_revision_id: None,

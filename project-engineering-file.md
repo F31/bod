@@ -2,7 +2,7 @@
 
 > 本档案是**导航与决策索引**，不是第二个事实源。任务状态、门禁与规格以
 > `openspec/changes/*/tasks.md` + `openspec/specs/` 为准；读数以本仓库提交后的实际运行为准。
-> 阶段定位：**③ 模块实现**（P8 双入口交付、P9 自适应协作、P10 多项目交付与 P11 可恢复交付均已归档，2026-11-25；剩余 P2—P7 待评审或卡外部输入）。
+> 阶段定位：**③ 模块实现**（P8 双入口交付、P9 自适应协作、P10 多项目交付与 P11 可恢复交付均已归档，2026-11-25；剩余 P6—P7 待评审或卡外部输入）。
 > 现行主线是**切片 1「零代理工作台」**：27 / 42（2026-11-30），屏幕排在写路由 served 之后。
 
 ## 1. 项目概况
@@ -830,7 +830,7 @@ archived as `2026-11-25-p9-adaptive-collaboration`。**规格库存 15 → 16 ca
      没有决定就不要动它；
   ② **P3 / P7 归档待评审**——两项任务全勾（P3 26/0、P7 18/0）但未归档，P7 的 tasks 尾部写着
      「评审通过后归档」，即**排队而非遗漏**；要推就问一句「这两份规格谁来评审」，不要自行归档；
-  ③ **P2 / P4 / P5 / P6 剩余项**——29 项未勾里多数是真实环境对照 / 出口证据类，同样卡外部。
+  ③ **P6 / P7 剩余项**——多为真实环境对照 / 出口证据类，同样卡外部；P2/P4 已于 2026-12-08 归档。
 - 需带来的材料：本档案 + `openspec/changes/archive/2026-11-25-p9-adaptive-collaboration/design.md` D25 / D26 / D27 / D28。
 - 回访触发条件（三条，对应 §15 的三类「仍缺」）：① 第一个真实观察器接入缺口开启 / 跨窗口取代时，
   重跑 R1 两条；② 认领与派发的命令层出现时，回头做 1.11 的代次快照表与 R8 的租约三项；
@@ -875,7 +875,7 @@ archived as `2026-11-25-p8-delivery-tracking`。**库存 16 → 18 capability、
 - 下次回来做什么（按「卡在谁身上」排）：
   ① **P3 / P7 待评审**——任务全勾（26/0、18/0），P7 tasks 尾写「评审通过后归档」；要推就先问「谁来评审」，
      不要自行归档；
-  ② **P2 / P4 / P5 / P6 剩余 8 项**——多为真实环境对照 / 出口证据类；
+  ② **P6 / P7 剩余项**——多为真实环境对照 / 出口证据类；
   ③ **ADR-0007 仍是 `proposed`**——P8 已归档但该 ADR 未签署，下一次涉及主体/目标判定的改动前应先签。
 - 需带来的材料：本档案 + `adr/0010` + `openspec/changes/archive/2026-11-25-p8-delivery-tracking/design.md` D8。
 - 回访触发条件（三条，对应 §16 的三类「仍缺」）：① 第一个真实连接器 → 重跑来源身份与导入两条；
@@ -2902,3 +2902,526 @@ AGENTS.md 三处口径同步；工程档案里 P8 的「18/110/152」是当时�
 
 **状态**：accepted（2026-12-06 执行）。归档为 `2026-12-06-v16-slice1-alignment`；
 未 commit/push（用户只授权归档，归档产生的文件变动留工作区待授权）。
+
+### 2026-12-06 追加：归档产物已提交，并更正分母与三项推进决策（只增不删）
+
+**决策 1 — 归档产物提交是独立动作，上一条「未 commit/push」已被后续提交取代。**
+`4effa47`（chore(v16): 归档 v16-slice1-alignment 并同步规格库存（7/25））把归档目录、
+5 个新 capability 与账本同步一次性提交并推送；`git status -sb` 干净（仅本地工具链目录）。
+上一条「留工作区待授权」是当时事实，不删，按本条目更正。
+
+**决策 2 — 账本总数是 25，不是 22。**
+本档早前条目里的「3/22 → 5/22」「6/22」是分母笔误，分子（已勾数）正确；权威更正见
+`docs/reports/v16-slice1-alignment.md` §45.0。历史行保留原样，引用时以 25 项为准。
+
+**决策 3 — 后续三项按用户确认推进。**
+① 多主体会话立独立 Change，先出 ADR 说明宿主签发的主体凭据与保管方式（修订 ADR-0007 §6 的现行边界）；
+② CLI 直写收口：先迁 `channel` / `tier` / `coordination` 三族并加机械守卫，`repository` 全族另立 Change；
+③ 4.3 按独立评审记录收口：评审记录进 `reviews/`，归档 tasks 追加链接后勾选，能力矩阵保持 0/6。
+
+**决策 4 — 第一批先做账本对齐、`channel` 宿主化与矩阵第 1/2 行证据。**
+取证纪律不变：跑不出真实读数的项如实记未取得，不用设计或静态扫描冒充运行时证据。
+
+**状态**：accepted（2026-12-06 执行）。第一批实施读数见报告 §46。
+
+### 2026-12-07 追加：第二、三批落地（tier + coordination 宿主化、G-1g 收口）
+
+**决策 1 — 三族写命令全部改为宿主客户端，CLI 不再打开可写业务库。**
+`channel register/revoke` → `POST /api/v1/file-channels`；`tier decide` →
+`POST /api/v1/tier-decisions`；`coordination regroup` → `POST /api/v1/coordination/regroup`。
+宿主编排只在 `bod-app`（`file_upload_channel` / `tier_command` / `coordination_command`），
+公司与主体由宿主装配时定，请求体没有这两项。`coordination_command` 把
+「装配 → 研判 → 规划 → 提交」整条链搬进宿主：前两步只读、提交在唯一写事务里，
+结论从同一次事务写下的运行记录回读，不在命令侧再解释一遍。
+
+**决策 2 — G-1g 从「按文件登记例外」收紧到只剩两处。**
+例外现为 `smoke.rs`（2 次，一次性冒烟库）与 `repository_commands.rs`（1 次，待独立 Change）；
+`main.rs` 例外随 coordination 迁移删除。本地校验仍留在 CLI（`validate_command` 共享同一份解析），
+但只挡拼写错误，不产生第二套业务判定。
+
+**决策 3 — 契约与生成物同步。**
+OpenAPI 重新 bless：组件 112 → 117（新增 `RegroupCommand` / `RegroupReport` /
+`RegroupErrorResponse` / `BasisObservation` / `CandidateView`）；`workbench-dto` 生成
+`apps/workbench/src/generated/api.ts`，漂移读数同步为 117。`reach-baseline.tsv` 写入
+`tier_command` 与 `coordination_command`（两者都有生产路由，属可达）。
+
+**决策 4 — 本批读数（全部实跑）。**
+全工作区 `cargo test --workspace --test-threads=1` 2417 passed；`coordination_cli` 14、
+`coordination_e2e` 3、`tier_cli` 8、`d08_tier_trail` 1、`openapi_contract` 11、
+`workbench_dto` 7；`xtask verify --stage P0` 全 PASS（G-1g 例外 2 个文件）；
+`migration-check` 62 脚本 / 124 表；`openspec validate --all --strict` 31 passed；
+`cross --worktree` 判定可只跑单平台。以上均未 commit/push。
+
+**决策 5 — 已知抖动，不当新缺陷。**
+`archive_coordination::commit::tests::second_change_restages_on_prior_result_then_commits`
+在并行负载下偶发 `Busy`（本次 `--test-threads=2` 撞到一次，单跑与串行全量均过）；
+该模块本批零改动，属既有文件锁竞争的测试抖动。全量门禁以串行 2417 passed 为准，
+并行抖动单列观察，不通过放宽断言或删除用例来「修」。
+
+**状态**：accepted（2026-12-07 执行）。未 commit/push，等用户授权。
+
+### 2026-12-07 追加：ADR-0014 v1 落地（宿主签发主体凭据 + 短期令牌）
+
+**决策 1 — 两层凭据，宿主只存摘要。**
+长期凭据 `bodsub_<id>.<secret>` 只在签发响应出现一次；宿主存 SHA-256 摘要。
+`POST /api/v1/sessions` 用长期凭据换 10 分钟 HMAC-SHA256 令牌 `bodst_<payload>.<mac>`，
+令牌绑定公司、宿主实例与到期；业务接口只认令牌。
+
+**决策 2 — 管理入口只认宿主会话密钥。**
+签发/撤销/列表走 `Auth::LocalAdmin`：主体令牌不能自我签发、扩权或撤销别人。
+凭据存在后普通 Bearer 拒绝纯会话密钥（机械开关按有效凭据计数），本地管理仍可用，
+避免把自己锁死。v1 不实现凭据级 scopes，权限仍只由 `access_record` 判定。
+
+**决策 3 — 撤销无第二张表。**
+令牌无状态；每请求按 `credential_id` 读凭据行并复核 `revoked_at_ms`/到期。
+撤销置一次时间戳，旧令牌下一次请求即 401。签名密钥只在进程内存，重启即失效。
+
+**决策 4 — 契约与读数。**
+OpenAPI 组件 117 → 124（IssueCommand / IssuedCredential / CredentialView /
+CredentialListResponse / RevokeCommand / SessionResponse / CredentialErrorResponse）；
+`workbench-dto` 同步 124。`register` 对「仅差 title」的同一类型不再误报
+（schemars 只在独立形态写 title），这是契约自洽检查的必要修正。
+
+**证据（实跑）**：`subject_session_e2e` 1 passed（两名主体同宿主、审计按令牌主体、
+有凭据后会话密钥 401、撤销即时失效、篡改令牌被拒、列表无摘要/明文）；
+`http_router` 27 passed（含 LocalAdmin 与回退开关）；`subject_credential` 3 passed
+（含 RFC 4231 HMAC 向量）；`tier_cli` 8 / `coordination_cli` 14 / `coordination_e2e` 3 /
+`d08_tier_trail` 1 均未受影响。全量门禁见本轮末尾读数。
+
+**状态**：ADR-0014 仍为 `proposed`，等用户签署；代码按 v1 已落地，未 commit/push。
+
+**本轮读数（2026-12-07）**：全量 `cargo test --workspace --test-threads=1` **2424 passed**；
+`verify --stage P0` 全 PASS（G-1c 124 组件、G-1g 例外 2 文件）；`migration-check` 63/125；
+`reach --check` 一致；`openspec validate --all --strict` 31；`cross --worktree` 判定
+「必须跨平台」且 **Linux 全量已跑**（满足该判定的 Linux 一侧；Windows 由 CI 覆盖）。
+并行定向跑时 `host_handshake::correlation_ids_are_unique_and_carry_instance_prefix`
+因全局序号的测试间竞争偶发失败，单跑与串行全量均过；不是本批引入的行为变化。
+
+### 2026-12-07 追加：主体令牌接到桌面壳（桥接白名单 2 → 3）
+
+**决策 1 — 长期凭据不过桥。**
+壳侧 `subject_session` 自己读 `BOD_SUBJECT_CREDENTIAL` 或描述文件旁 `subjects/` 下唯一的
+`bodsub_...` 文件，调用 `/api/v1/sessions` 换 10 分钟令牌；前端只拿到短期令牌。
+没有凭据返回 `None`（单用户继续用会话密钥）；配置了却换不到则报错，不静默退回宿主账户。
+
+**决策 2 — 令牌只进内存，按到期重换。**
+`api.ts` 的 `createClient` 增加可选的 `subjectToken` 提供方；`App.vue` 在闭包里缓存
+`{token, expires_at_ms}` 并提前 30 秒重换。令牌不进 ref、DOM、localStorage 或错误文案。
+`bridge_guard::ALLOWED` 增加 `subject_session`（只读：换令牌不写业务库），G-1e 通过。
+
+**决策 3 — 补齐构建前提。**
+`apps/desktop/shell/icons/icon.png` 在干净检出里缺失会让 `generate_context!` 直接失败；
+补一个 32×32 RGBA 占位图标（仍是占位，不改变 bundle/图标质量声明），壳在本机 `cargo check` 通过。
+
+**读数**：前端 `node --test` 166 passed；`vue-tsc` 通过；壳 `cargo check` 通过；
+`verify --stage P0` 的 G-1e 通过（3 条命令）。`vite build` 在本机因
+`@rollup/rollup-linux-x64-gnu` 缺失失败（npm 可选依赖的已知问题，非代码问题；CI 新装依赖）。
+未 commit/push。
+
+### 2026-12-07 追加：ADR-0014 签署 + 真窗口断言
+
+**决策 1 — ADR-0014 由项目负责人签署为 `accepted`。**
+`adr/0014-host-issued-subject-credentials.md`、`adr/README.md` 与 AGENTS 当前推进 ③ 同步；
+落地记录中的「待签署」改为「2026-12-07 签署」。ADR-0007 §6 的修订指针保留。
+
+**决策 2 — 真窗口断言 3 条全过（不是 SSR / mock 运行时）。**
+`cargo test --manifest-path apps/desktop/shell/Cargo.toml --test window_smoke -- --test-threads=1`：
+
+| 用例 | 读数 |
+|---|---|
+| `real_window_renders_three_screens_and_imports_an_assignment` | 通过；`subject_tokens_checked=0`（单用户走会话密钥） |
+| `full_submit_chain_from_the_window` | 通过；导入 → 补证 → 草稿 → 提交意图全链 |
+| `real_window_uses_subject_token_and_keeps_it_out_of_dom` | 通过；`subject_tokens_checked=1`、`subject_token_present=false`，审计 `import-source` 的 actor 为 `window-subject` |
+
+第三条用真库、真宿主、真 CLI 签发凭据；壳从 `BOD_SUBJECT_CREDENTIAL` 读长期凭据换令牌，
+前端用令牌提交，Rust 侧把令牌与 DOM 比对，审计再证明身份不是宿主账户。
+
+**决策 3 — 前端构建在本机恢复。**
+`vite build` 此前因 `@rollup/rollup-linux-x64-gnu` 缺失失败（npm 可选依赖问题）；
+用 `npm install --no-save --package-lock=false @rollup/rollup-linux-x64-gnu@4.69.1`
+补齐 `node_modules`（锁文件未改），`dist` 重新生成（gitignored）。壳现在加载的是含
+`subject_session` 的构建产物——这也是第三条真窗口用例能过的前提。
+
+**读数**：窗口 3 passed；前端 `node --test` 166 passed、`vue-tsc` 与 `vite build` 通过；
+壳 `cargo check` 通过；`xtask` 96 passed；workspace clippy 干净；`verify --stage P0` 全 PASS
+（G-1e 3 条命令）；Rust 全量仍为上一轮 2424 passed（本步未改 `crates/*` 生产代码）。
+未 commit/push。
+
+### 2026-12-07 追加：s1 与 multi-subject 归档
+
+**归档 1 — `s1-zero-agent-workbench`。** 任务 43/43，出口报告 6 met / 0 unmet。
+`openspec archive` 同步 4 个 delta：`delivery-draft` +3 / ~1、`delivery-tracking` +3 / ~1，
+新建 `host-singleton`（5 需求 / 9 场景）与 `workbench-client`（6 需求 / 16 场景）。
+
+**归档 2 — `multi-subject-session`。** ADR-0014 v1 的规格载体，21/21 勾；
+`subject-session` 8 需求 / 17 场景进 `openspec/specs/`。本 Change 不新增运行时行为，
+只把已落地的凭据/令牌/回退关闭/撤销/审计/真窗口证据写成可测试规格，
+并明确移动端与插件为 Non-Goals。
+
+**读数**：`openspec/specs/` 现为 **26 capability / 153 需求 / 241 场景**；
+`openspec validate --all --strict` 33 passed；真窗口 3 passed；前端 166 passed；
+`xtask` 96；workspace clippy 与 `verify --stage P0` 干净。改动仍未 commit。
+
+### 2026-12-07 追加：`repository-host-writes` 立项
+
+最后一个 G-1g 写例外已拆成可执行 Change（`openspec/changes/repository-host-writes`，未实现）：
+
+- 14 个写操作迁宿主：register/revoke、enqueue/claim、record-verification/record-acceptance/
+  redeem/update-ref/accept/consume、rebuild/retire-unbound、record-plan/enqueue-plan。
+- 3 个只读留 CLI：inspect/tree-check/host-check，改 `open_existing_readonly`，证明零写。
+- 关键决定：宿主采集仓库观察、宿主拥有 CAS 根、CLI 新增 `--descriptor` 并拒绝
+  `--db/--company/--as`（**BREAKING**）；路由按状态转换分组，不做多类型联合请求体。
+- 出口：删除 `cli_write_guard.rs` 的 `repository_commands.rs` 例外，G-1g 只剩 `smoke.rs`。
+
+归档 s1 后，`[G-1f]` 的 tasks 路径已从 `openspec/changes/s1-zero-agent-workbench` 改到
+`openspec/changes/archive/2026-12-07-s1-zero-agent-workbench`；`verify --stage P0` 已复绿。
+`openspec validate --all --strict` 现为 34 passed（26 spec + 8 change/spec 条目）。
+
+### 2026-12-07 追加：repository 全族宿主化并归档
+
+`repository-host-writes` 已归档（25/25）。最后一个 G-1g 写例外消失：
+
+- 17 个操作全走 `POST /api/v1/repository-commands`：register/revoke、enqueue/claim、
+  inspect/tree-check/host-check、record-verification/record-acceptance/redeem/update-ref/
+  accept/consume、rebuild/retire-unbound、record-plan/enqueue-plan。
+- 检查命令也会落不可变检查行，所以没有“只读留 CLI”这一档；全部由宿主执行。
+- 宿主采集 `RepositoryObservation`，宿主拥有 CAS；CLI 新增 `--descriptor`，
+  拒绝 `--db/--company/--as`，只解析参数并打印 `{output}`。
+- 单条命令端点 + `operation` 分派，避免 17 条路由与 `oneOf`（`workbench-dto` 不支持联合）。
+- G-1g 例外只剩 `smoke.rs`；`repository_commands.rs` 不再出现 `SqliteStore::open`。
+
+读数：全量 workspace 串行测试通过；`bod-app --lib` 1850 passed / 2 ignored；
+`repository_cli` 36 passed、`git_commit_source_cli` 5 passed；`xtask` 96 passed；
+clippy 干净；`verify --stage P0` 全 PASS（G-1c 131 组件、G-1g 1 文件）；
+`openspec validate --all --strict` 33 passed；`migration-check` 63/125；
+`reach --check` 一致（基础线已重写）；前端 typecheck 与 node --test 通过。
+`openspec/specs/` 现为 **26 capability / 154 需求 / 245 场景**。改动仍未 commit。
+
+### 2026-12-07 追加：`delivery-evidence-sources` 开工（观察内容语义）
+
+按 v16 归档报告 §40.3 的第一刀落地「渠道 ≠ 内容」：
+
+- 迁移 `065_delivery_observation_semantics.sql`：按 `observation_id` 一对一的内容语义侧表，
+  追加式 trigger；不改 `delivery_observations` 主表（`ALTER TABLE` 在重放迁移下不幂等）。
+- `ContentKind` 四值（execution-report / test-result / customer-environment-observation /
+  customer-signoff）；`RecordObservationCommand` 可选字段并进载荷指纹；缺省不写行，读侧
+  为 `unclassified`，绝不从 `source_kind` 推断。
+- `ObservationRow` / `EvidenceStamp` 增加 `content_kind`；受限证据连内容语义一起裁掉。
+- CLI `bod tracking observe --content-kind`；OpenAPI / 生成 DTO 同步（132 组件）。
+- 前端 `evidence.ts` 显示「来源 / 内容」两列；缺省写未分类，受限时不泄露内容。
+
+读数：`bod-app --lib` 1852 passed / 2 ignored；`delivery_tracking_cli` 80 passed；
+前端 167 passed；`xtask` 96；clippy、fmt、`verify --stage P0`、`reach --check`、
+`openspec validate --strict` 干净；`migration-check` 64 / 126。
+**未做**：客户签收回执（066）、附件、委任/epoch、影响预览、保留期/副本/到期复核；
+Change 未归档，未 commit。
+
+### 2026-12-07 追加：`delivery-evidence-sources` 归档
+
+v16 归档报告 §40.3 的两项事实源已落地并归档（15/15）：
+
+- 观察内容语义：迁移 065 侧表 + `ContentKind` 四值；缺省 unclassified，不从渠道推断；
+  `EvidenceStamp` 并列渠道/内容；受限证据连内容一起裁掉；CLI `--content-kind`；前端两列显示。
+- 客户签收：迁移 066 `delivery_acceptance_receipts`，追加式、按 `(company_id, idempotency_key)`
+  幂等；`POST /api/v1/delivery-acceptance-receipts` 与 `bod tracking accept`；
+  绑定跟踪项/目标/制品修订/摘要/签署人；不写内部接受、不单独改变覆盖；详情按目标列出。
+- 与 `resume-scope-and-delivery` 3.1 的边界：本 Change 只给既有观察补内容语义，
+  不建观察器/移交，也不新增第二套观察模型。
+
+读数：`bod-app --lib` 1855 passed / 2 ignored；`delivery_tracking_cli` 81 passed；
+前端 168 passed；`xtask` 96；clippy、fmt、`verify --stage P0`、`reach --check`、
+`openspec validate --strict` 干净；`migration-check` 65 脚本 / 127 表。
+`openspec/specs/` 现为 **27 capability / 159 需求 / 256 场景**。
+**未做**：附件、委任/epoch、影响预览、保留期/副本/到期复核；未 commit。
+
+### 2026-12-07 追加：`delivery-attachments` 归档
+
+v16 归档报告 §43.3 第 4 项「附件引用登记」已补事实源并归档（10/10）：
+
+- 迁移 067 `material_attachments`：材料一对一展示元数据 + 幂等键；UPDATE/DELETE 由 trigger 拒绝。
+- `POST /api/v1/delivery-attachments`：宿主先 `CasStore::stage` 得到摘要/字节数，再在同一事务登记
+  `materials` / `material_references` / 附件元数据 / 审计；CAS 未装配或失败 503，业务零写入；
+  8 MiB 上限，超限 413；同键异载荷 409；同材料换键登记 409 指回原键。
+- `bod tracking attach`：读本地文件、十六进制载荷、经宿主登记。
+- 交付物详情按目标返回 `attachments`；空数组就是没有附件，不拿观察或外发替代。
+- 前端详情显示附件元数据；不提供下载按钮（本仓无下载端点）。
+
+读数：`bod-app --lib` 1857 passed / 2 ignored；`delivery_tracking_cli` 82；前端 169；`xtask` 96；
+`openapi_contract` 11；clippy/fmt/verify/reach/migration-check（66 脚本 / 128 表）/openspec strict 干净。
+`openspec/specs/` 现为 **28 capability / 162 需求 / 263 场景**；OpenAPI **138 组件**。
+
+**未做 / 非目标**：场景包真实标识与版本、附件下载/预览、保留期/副本/到期复核；
+无 CAS 未装配的 HTTP 用例（只有代码路径与 CLI 正例）；未 commit。
+
+### 2026-12-07 追加：`delegation-authority-binding` 归档
+
+v16 1.11① 的委任侧缺口已补并归档（5/5）：
+
+- 迁移 068 `observation_delegation_authority`：每份委任登记时的 `project:<id>` 作用域与
+  `authority_epoch` 快照；既有委任回填（无头指针记 0）；UPDATE/DELETE 由 trigger 拒绝。
+- 登记委任时读 `management_scope_heads`；观察闸门在「当前 epoch > 登记 epoch」时拒绝
+  `DELEGATION_AUTHORITY_EPOCH_CHANGED`，不写观察、不建委任关联、不消耗预算。
+- 无管理头指针不误伤；历史观察与委任原行保留。
+
+读数：`bod-app --lib` 1858 passed / 2 ignored；`delivery_tracking_cli` 82；clippy/fmt 干净；
+`migration-check` 67 脚本 / 129 表；`openspec validate --strict` 35 passed。
+`openspec/specs/` 现为 **28 capability / 163 需求 / 265 场景**。
+
+**未做**：管理任命的 served 入口、移动决策提交携带/比较 epoch、跨主体转交、影响预览、
+保留期/副本/到期复核；未 commit。
+
+### 2026-12-07 追加：`p3-change-collaboration` 归档
+
+P3 30/30 已归档（`archive/2026-12-07-p3-change-collaboration`），四份 delta 同步：
+`openspec-integration` 5 需求、`impact-analysis` 5、`multi-agent-workspace` 5、
+`collaboration-planning` 6；共 21 需求 / 21 场景。
+
+支持等级不变：G-7（多 Agent 并行合并）仍 planned，P3 段 0 Supported；
+真实多 Agent 并发、跨语言与团队使用仍缺证据。归档只冻结规格与任务事实，不升格。
+`openspec/specs/` 现为 **32 capability / 184 需求 / 286 场景**。
+**未 commit**。
+
+### 2026-12-07 追加：`impact-preview-projection` 归档
+
+PM02 影响预览先做只读候选面（5/5）：
+
+- `GET /api/v1/workbench/impact-previews?project_id=&work_package_revision=`
+  按工作包修订（同 issue 的其他修订）→ 交付跟踪项 → 目标列出候选影响面；
+  没有依赖边时固定写「范围可能不完整」，成本依据固定 `unknown`。
+- 项目成员才可见；非成员与项目不存在同答 404；不写库、不派发。
+- CLI `bod impact preview` 只连宿主读取，不打开可写库。
+
+读数：`bod-app --lib` 1861 passed / 2 ignored；`delivery_tracking_cli` 83；前端 169；
+`openapi_contract` 11；OpenAPI 140 组件；clippy/fmt 干净；`openspec validate --strict` 39。
+`openspec/specs/` 现为 **33 capability / 186 需求 / 289 场景**。
+
+**未做**：依赖边登记与按边扩散、新旧修订差异展示、成本估算、交办页 UI 接线；
+支持矩阵仍 0 Supported；未 commit。
+
+### 2026-12-07 追加：`impact-edge-registry` 归档
+
+PM02 显式依赖边与按边扩散已归档（6/6）：
+
+- 迁移 069 `impact_dependency_edges`：方向固定 `from` 依赖 `to`；追加式；
+  同 `(company, project, from, to, kind)` 幂等；推测边不落库。
+- `POST /api/v1/impact-edges` + `bod impact edge`：项目成员才可写。
+- 预览有边时调用 `impact_revalidation::assess` 反向扩散，输出 `changed/certain/possible`
+  与 `via`；扩散到没有目标关联的修订进未知项，不省略。
+- 无边时保留原候选面与「范围可能不完整」文案。
+
+读数：`bod-app --lib` 1863 passed / 2 ignored；`delivery_tracking_cli` 83；前端 169；
+`openapi_contract` 11；OpenAPI 143 组件；`migration-check` 68 脚本 / 130 表；
+clippy/fmt 干净；`openspec validate --strict` 39。
+`openspec/specs/` 现为 **33 capability / 188 需求 / 293 场景**。
+
+**未做**：推测边落库、新旧修订差异展示、成本估算、交办页 UI 接线、撤边事件；
+支持矩阵仍 0 Supported；未 commit。
+
+### 2026-12-07 追加：`impact-preview-ui` 归档
+
+交办页只读影响预览已归档（3/3）：
+
+- `screen31` 增加 `impactPreviewPath` / `describeImpactPreview`；项目与修订做 URL 编码。
+- 交办页新增「影响预览（只读）」卡：候选目标、状态、成本依据、全部未知项。
+- 候选为空写「没有列出任何目标；这不等于没有影响」；明确写「本切片没有差异事实源」。
+- 预览失败只显示错误，不消费幂等键、不提交写入。
+
+读数：前端 typecheck 0；`node --test` **170 passed**；`vite build` 0；
+`openspec validate --strict` 39；`openspec/specs/` **33 capability / 189 需求 / 295 场景**。
+**未做**：新旧修订内容差异、成本估算、推测边落库、依赖边 UI 编辑；未 commit。
+
+### 2026-12-07 追加：`impact-revision-diff` 归档
+
+影响预览新增新旧修订**标识**差异（3/3）：
+
+- `compare_to` 可选；返回旧/新 `spec_revision` 与 `acceptance_revision`、是否变化、
+  以及「只比较修订标识，不比较内容」。
+- 当前或对比修订不存在时返回不可比较原因，不用当前值冒充旧值。
+- CLI `--compare-to`；交办页「对比旧修订」输入；纯逻辑与构建用例通过。
+
+读数：前端 **170 passed**；`vite build` 0；OpenAPI **144 组件**；
+`openspec/specs/` **33 capability / 190 需求 / 297 场景**。
+**未做**：内容级差异、成本估算、推测边落库、保留期/副本/到期复核；未 commit。
+
+### 2026-12-07 追加：`material-exported-copies` 归档
+
+材料处置的已导出副本事实源已补并归档（4/4）：
+
+- 迁移 070 `material_exported_copies`：去向/客户/导出时间/可选保留期；身份幂等；
+  追加式 trigger。副本离开本系统，登记不声称已删除。
+- `POST /api/v1/privacy/materials/{id}/exported-copies`：内部项目成员登记。
+- 材料处置预览：没有登记仍不明；全部有保留期给 `PendingWindow` 最早时刻；
+  否则 `Uncontrolled` 并给数量。
+
+读数：OpenAPI **146 组件**；`openspec/specs/` **33 capability / 191 需求 / 300 场景**；
+`migration-check` 69 脚本 / 131 表；`bod-app --lib` **1865 passed / 2 ignored**。
+**未做**：备份保留期登记、到期自动复核、实际删除外部副本；未 commit。
+
+### 2026-12-07 追加：`retention-review` 归档
+
+到期复核只读清单已归档（3/3）：
+
+- `GET /api/v1/privacy/retention-review` + `bod retention review`。
+- 按项目成员列出保留期已到的材料与已导出副本；非成员看不到项目内到期项。
+- 不删除、不写复核回执；备份保留期没有事实源时进未知项。
+- 读取即复核：保留期到点后下一次查询就出现。
+
+读数：OpenAPI **149 组件**；`openspec/specs/` **33 capability / 192 需求 / 302 场景**；
+CLI 未新增写路径；`material_disposal` 用例含到期复核。
+**未做**：备份保留期登记、自动删除、定时调度器；未 commit。
+
+### 2026-12-07 追加：`backup-retention` 归档
+
+备份保留期事实源已补并归档（4/4）：
+
+- 迁移 071 `backup_retention`：每份已核验备份一条保留期；只写一次，同值重放，
+  不同值 409 拒绝改期；备份本身不改写。
+- `POST /api/v1/privacy/backups/{id}/retention`：公司范围 `ManageScope` 才能登记。
+- 材料处置预览读取备份保留期；到期复核新增 `due_backups`；未登记保留期的备份进未知项。
+
+读数：OpenAPI **152 组件**；`openspec/specs/` **33 capability / 193 需求 / 305 场景**；
+`migration-check` 70 脚本 / 132 表；`bod-app --lib` **1867 passed / 2 ignored**。
+**未做**：改期流程、自动删除、定时调度器、推测边落库；未 commit。
+
+### 2026-12-08 追加：`retention-sweep` 归档
+
+到期材料确认删除已归档（3/3）：
+
+- `bod retention sweep` 默认 dry-run，只列计划；`--apply` 才执行。
+- 逐项读处置预览，有阻断就跳过；删除仍走既有 `delete-material` 门禁。
+- 台账主键 `auto-<material>-<retain_until>` 稳定，重复运行不追加第二条。
+- 到期副本与备份不能按材料删除，输出明确未处理；不新增后台定时器。
+
+读数：`delivery_tracking_cli` **84 passed**（含 dry-run / apply 用例）；
+`openspec/specs/` **33 capability / 194 需求 / 307 场景**。
+**未做**：后台常驻调度器、自动批准、删除外部副本/备份；未 commit。
+
+### 2026-12-08 追加：`retention-sweep-confirm` 归档
+
+到期清理计划摘要门禁已归档（3/3）：
+
+- dry-run 输出 `plan_digest`（材料/项目/保留期稳定排序摘要）。
+- `--apply` 必须 `--confirm <plan_digest>`；缺摘要、错摘要、确认后计划变化一律拒绝删除。
+- 摘要只覆盖材料删除计划；每项仍先读处置预览并走 delete-material 门禁。
+- 用例覆盖 dry-run、缺摘要、错摘要、正确删除。
+
+读数：`delivery_tracking_cli` **84 passed**；`openspec/specs/` **33 capability / 195 需求 / 309 场景**。
+**未做**：后台常驻调度器、自动批准、删除副本/备份；未 commit。
+
+### 2026-12-08 追加：`retention-sweep-record` 归档
+
+到期清理运行记录已归档（3/3）：
+
+- `--record <path>` 追加 JSONL：时间、计划摘要、是否执行、删除/跳过计数、逐项结果。
+- dry-run 与 apply 各一行；记录写失败只警告，不把已删除说成失败。
+- 记录不替代业务台账与审计；删除仍由 disposal 台账证明。
+
+读数：`delivery_tracking_cli` **84 passed**；`openspec/specs/` **33 capability / 196 需求 / 311 场景**。
+**未做**：常驻调度器、自动重试、远端日志聚合；未 commit。
+
+### 2026-12-08 追加：`retention-sweep-runs` 归档
+
+运行记录查询与异常告警已归档（3/3）：
+
+- `bod retention runs --record <path>`：读取本地 JSONL，列出最近运行。
+- 坏行、缺 64 位摘要、`applied=true` 且 `skipped>0` 记为异常。
+- `--fail-on-anomaly` 有异常即非零退出，便于 cron 告警；默认只报告。
+- 不连宿主、不写库、不改记录。
+
+读数：`delivery_tracking_cli` **85 passed**；`openspec/specs/` **33 capability / 197 需求 / 313 场景**。
+**未做**：常驻调度器、自动重试、远端日志聚合；未 commit。
+
+### 2026-12-08 追加：`retention-sweep-rotate` 归档
+
+运行记录轮转已归档（3/3）：
+
+- `bod retention rotate --record <path> --keep N`：最近 N 行保留，旧行写 `<path>.1`。
+- 已有 `.1` 拒绝覆盖；写临时文件后改名，避免半截记录。
+- 不连宿主、不写库。
+
+读数：`delivery_tracking_cli` **86 passed**；`openspec/specs/` **33 capability / 198 需求 / 315 场景**。
+**未做**：压缩、远端归档、自动清理旧归档；未 commit。
+
+### 2026-12-08 追加：P2 交接证据改为执行者无关口径（B）
+
+背景：平台是用户提需求/审批、Agent 自动完成；旧 P2 4.4/5.2 把“人工耗时/手工交接”写成
+必须人类实现，与产品定位冲突。
+
+决策：
+- 接管耗时 = 旧执行者最后一次有效动作 → 新执行者第一次正确有效动作；执行者可为 Agent。
+- 人类只做需求、审批与验收；操作者介入单独计数，不混入接管耗时。
+- 5.2 基线改为“裸交接 vs bod 交接”，同任务类型/难度、同模型或运行时、交替顺序，
+  每臂至少 3 个样本；不预设提升比例。
+- `HumanTime`/`--human-minutes`/`handoff drill --arm manual` 保留为历史名称；新报告读作
+  接管耗时 / 裸交接。`--drill` 仍只认动作发生时的时间戳。
+
+未做：合格对照样本、负责人切换真实演练；4.4/5.2 仍未勾选，出口结论仍 blocked。
+
+### 2026-12-08 追加：双 Agent 交接试点（非证据）
+
+opencode（eson）→ hermes（jinfeng）各做一次：
+- 裸交接：14s / 0 中断 / 0 重复 / 1.13 min；
+- bod 交接：72s / 0 中断 / 0 重复 / 3.1 min。
+
+记录在 `/tmp/bod-p2-agent-bod-2026-12-08`，未入库。两任务难度不同且各 1 样本，
+只证明流程可跑通，不满足 5.2 的 3 样本匹配要求，不改出口结论。
+
+### 2026-12-08 追加：P2 3+3 试点（未验收）
+
+opencode→hermes，同一任务、交替顺序、每臂 3 样本：
+- 裸交接：102/60/64s，均值 75.3s；总用时 3.6/2.8/1.9 min；
+- bod 交接：58/68/70s，均值 65.3s；总用时 2.85/3.4/2.67 min；
+- 测试全部通过（14—16 passed）。
+
+发现：
+- `manual-minutes` 记的是总用时，不是独立上下文重建；
+- 原始 drill 可被接手方追加记录：bod-3 作废，bod-3b 改用只读副本；
+- bare-1 交接后有一次 fmt 清理。
+
+结论：5.2 仍未勾选，4.4 仍缺负责人切换，出口仍 blocked。
+报告：`docs/reports/p2-agent-handoff-benchmark.md`。
+
+### 2026-12-08 追加：只读交接导出与上下文调用
+
+- `bod handoff drill export --root <d> --out <dir>`：生成只读 `handoff.md` + `handoff.sha256`；
+  原始 `drill.timeline` 不被接手方改写。单测验证源时间线不变、非空目录拒绝覆盖。
+- `bod handoff drill arm --context-calls <n>`：记录上下文工具调用数；报告增加该列。
+- 只读导出后 bod 臂重跑 3 次：接管 98/79/88s，调用 45/35/53，测试 13/14/16 passed；
+  均值 88.3s / 44.3 calls，未优于裸交接（75.3s / 30.7）。
+- 5.2 仍未勾选：样本 3 个且两臂未严格交替；4.4 仍缺负责人切换。
+
+### 2026-12-08 追加：P2 5.2 严格交替 3+3 完成
+
+顺序：裸 → bod → 裸 → bod → 裸 → bod，同一任务、同一 hermes 模型；bod 材料用只读导出。
+
+- 裸交接：66.0/61.3/51.4s，均值 59.6s；上下文调用 31.3；总用时 2.80 min。
+- bod 交接：66.1/63.9/90.4s，均值 73.5s；调用 30.3；总用时 3.26 min。
+- 两臂 0 中断、0 重复，测试全部通过。
+
+结论：bod 这组没有更快，不写提升比例。5.2 **已勾选**；4.4 仍缺负责人切换，
+5.3 不勾选，出口仍 blocked。
+
+
+### 2026-12-08 追加：P2 负责人切换产品入口
+
+- 新增 `bod management appoint/revoke/status`，经宿主 `/api/v1/management-appointments`。
+- 本机真实宿主实跑：A(epoch 1) → 撤任 → B(epoch 3)；旧票 `StaleAppointment`。
+- 新增迁移外无表变化；OpenAPI 组件 152 → 156。
+- 4.4 仍未勾选：缺双运行配置切换与同一真实项目的员工任务；5.3 仍 blocked。
+
+### 2026-12-08 追加：负责人切换真实项目样本
+
+- 新增 `crates/bod-app/tests/p2_manager_switch_sample.rs`（真实 SQLite 文件）。
+- 两条员工 Issue：运行中 run-1 + 已接受 art-done@rev-accepted。
+- A(epoch 1) → 撤任 → B(epoch 3)；旧票 `StaleAppointment`；员工 `Continue`、已接受 `Preserve`。
+- 真实 Python/Node 子进程切换前后均 Running；4.4 已勾选。
+- G-28/G-38—G-42 已登记 implemented；5.3 已勾选，P2 任务 25/25、出口 ready。
+- P2 已于 2026-12-08 归档；4 份 delta 同步 `openspec/specs/`（4 capability / 24 需求 / 25 场景）。
+- P4 5.2/5.3 已取得本机真实样本：danmaku@4164977 构建/测试（85 passed），制品
+  `d4dfc3c7…0f4edec3`；三类基线见 `docs/reports/p4-baselines.md`。
+- G-24/G-32/G-33/G-35 已登记；P4 出口 ready，仍不升 Supported。
+- P4 已于 2026-12-08 归档；4 份 delta 同步 `openspec/specs/`（4 capability / 24 需求 / 24 场景）。
+- P5 5.2 已取得本机多主体 AZ01—AZ06 样本（本地文件连接器计数 0/1）；P5 任务 28/28，
+  G-13/G-21/G-22/G-25 已登记，出口 ready；仍不升 Supported。
+- P5 已于 2026-12-08 归档；4 份 delta 同步 `openspec/specs/`（4 capability / 22 需求 / 22 场景）。
+- 支持矩阵仍 0 Supported。

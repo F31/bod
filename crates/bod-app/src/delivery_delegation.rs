@@ -151,6 +151,12 @@ pub enum DelegationError {
         delegation_id: String,
         principal_id: String,
     },
+    /// 管理作用域的 authority_epoch 在委任登记后推进：旧委任不得继续新增观察。
+    AuthorityEpochChanged {
+        delegation_id: String,
+        recorded: u64,
+        current: u64,
+    },
 }
 
 impl DelegationError {
@@ -174,6 +180,7 @@ impl DelegationError {
             Self::AlreadyRevoked(_) => "DELEGATION_ALREADY_REVOKED",
             Self::NotActive { .. } => "DELEGATION_NOT_ACTIVE",
             Self::PrincipalRevoked { .. } => "DELEGATION_PRINCIPAL_REVOKED",
+            Self::AuthorityEpochChanged { .. } => "DELEGATION_AUTHORITY_EPOCH_CHANGED",
         }
     }
 
@@ -221,6 +228,14 @@ impl DelegationError {
                 delegation_id,
                 principal_id,
             } => format!("委任 {delegation_id} 的主体 {principal_id} 已被撤权；读取与外发同步阻断"),
+            Self::AuthorityEpochChanged {
+                delegation_id,
+                recorded,
+                current,
+            } => format!(
+                "委任 {delegation_id} 登记于 authority_epoch {recorded}，当前为 {current}；\
+                 管理换代后旧委任不得继续写观察，请重新登记"
+            ),
         }
     }
 }

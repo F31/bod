@@ -101,6 +101,17 @@ impl HostClient {
         self.call("POST", path, Some(body))
     }
 
+    /// 用调用方给的 Bearer 发 POST。只用于「用长期主体凭据换短期令牌」：
+    /// 那条路由不认宿主会话密钥（ADR-0014）。
+    pub fn post_json_as(
+        &self,
+        path: &str,
+        bearer: &str,
+        body: &str,
+    ) -> Result<(u16, String), ClientError> {
+        self.call_with_bearer("POST", path, Some(body), bearer)
+    }
+
     pub fn get(&self, path: &str) -> Result<(u16, String), ClientError> {
         self.call("GET", path, None)
     }
@@ -119,13 +130,22 @@ impl HostClient {
         path: &str,
         body: Option<&str>,
     ) -> Result<(u16, String), ClientError> {
+        self.call_with_bearer(method, path, body, &self.attached.session_key)
+    }
+
+    fn call_with_bearer(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        bearer: &str,
+    ) -> Result<(u16, String), ClientError> {
         let address = &self.attached.descriptor.address;
         let payload = body.unwrap_or("");
         let mut request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {address}\r\n\
-             Authorization: Bearer {}\r\n\
+             Authorization: Bearer {bearer}\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.attached.session_key,
             payload.len()
         );
         request.push_str(payload);

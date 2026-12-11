@@ -294,6 +294,7 @@ mod tests {
             tracking_id: "dt-1".to_string(),
             target_id: "t-1".to_string(),
             kind: ObservationKind::Deployment,
+            content_kind: None,
             source_kind: "connector",
             source_ref: "acme/repo#318".to_string(),
             source_revision_id: None,

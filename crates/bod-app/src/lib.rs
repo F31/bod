@@ -33,12 +33,16 @@ pub mod context_handoff;
 pub mod context_refs;
 pub mod continuation_card;
 pub mod control_api;
+/// `bod coordination regroup` 的宿主侧实现：装配 → 研判 → 规划 → 提交。
+pub mod coordination_command;
 /// 一次协调运行的记录（P9 / v1.3.4 §16）。§16 的六项放行证据挂在这里。
 pub mod coordination_run;
 pub mod coverage_receipt;
 pub mod decision_timeline;
 pub mod deliverable_detail;
+pub mod delivery_acceptance;
 pub mod delivery_api;
+pub mod delivery_attachment;
 pub mod delivery_correction;
 pub mod delivery_coverage;
 pub mod delivery_delegation;
@@ -86,6 +90,8 @@ pub mod host_guard;
 pub mod host_handshake;
 pub mod host_lease;
 pub mod http_router;
+pub mod impact_edges;
+pub mod impact_preview;
 pub mod impact_revalidation;
 pub mod invocation;
 pub mod isolation_check;
@@ -93,6 +99,7 @@ pub mod json_text;
 pub mod lifecycle_recovery;
 pub mod local_process;
 pub mod maintenance;
+pub mod management_api;
 pub mod manager_transfer;
 /// 材料处置三分开与影响预览（切片 1 / 1.4 / PRIV-T2）。只判定，不落库。
 pub mod material_disposal;
@@ -102,6 +109,8 @@ pub mod membership;
 pub mod merge_queue;
 pub mod migration_safety;
 pub mod mobile_control;
+pub mod node_api;
+pub mod node_gateway;
 pub mod notification_channel;
 pub mod observability;
 pub mod observation_redaction;
@@ -118,20 +127,25 @@ pub mod release_governance;
 pub mod release_operator;
 pub mod remote_delegation;
 pub mod remote_partition;
+pub mod repository_host;
 pub mod repository_identity;
 pub mod resource_state;
 pub mod resume_inspect;
+pub mod retention_review;
 pub mod runtime_verification;
 pub mod scope_boundary;
 pub mod staff_continuation;
 pub mod stage_manifest;
 pub mod store;
+/// 宿主签发的主体凭据与短期会话令牌（ADR-0014）。
+pub mod subject_credential;
 pub mod takeover_intent;
 pub mod takeover_review;
 pub mod telemetry;
 /// 测试夹具的临时目录：独占创建，避免 PID 复用时打开上一次运行留下的库。
 #[cfg(test)]
 pub(crate) mod test_support;
+pub mod tier_command;
 pub mod verification_registry;
 pub mod wakeup;
 pub mod workbench_ia;

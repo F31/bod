@@ -11,8 +11,9 @@
 use bod_app::config::BodConfig;
 use bod_app::store::SqliteStore;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const COMPANY: &str = "company-default";
 const PROJECT: &str = "project-alpha";
@@ -26,6 +27,69 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 fn db_path() -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("bod-tier-cli-{}-{n}.sqlite", std::process::id()))
+}
+
+/// 真实写宿主：档位命令经宿主读当前档位并写库（ADR-0011）。
+///
+/// 夹具先建库/种事实，再起宿主；需要直连改库时先 `stop()`，
+/// 避免测试自己成为第二条写连接。
+struct Host {
+    child: std::process::Child,
+    descriptor: PathBuf,
+    dir: PathBuf,
+}
+
+impl Host {
+    fn start(db: &Path) -> Self {
+        let dir = db.with_extension("host");
+        std::fs::create_dir_all(&dir).expect("建宿主目录");
+        let descriptor = dir.join("host.endpoint.json");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bod"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--descriptor"])
+            .arg(&descriptor)
+            .arg("--db")
+            .arg(db)
+            .env("USERNAME", ACTOR)
+            .env("USER", ACTOR)
+            .env("LOGNAME", ACTOR)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("应能启动 bod serve");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if descriptor.is_file() {
+                return Self {
+                    child,
+                    descriptor,
+                    dir,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("宿主未在 20 s 内写出描述文件");
+    }
+
+    fn descriptor(&self) -> &str {
+        self.descriptor.to_str().expect("描述文件路径是 UTF-8")
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
@@ -81,19 +145,27 @@ fn seed(path: &Path) {
     );
 }
 
-fn decide_args(db: &str) -> Vec<&str> {
+fn decide_args(desc: &str) -> Vec<&str> {
     vec![
-        "tier", "decide", "--db", db, "--issue", ISSUE, "--window", "window-1",
+        "tier",
+        "decide",
+        "--descriptor",
+        desc,
+        "--issue",
+        ISSUE,
+        "--window",
+        "window-1",
     ]
 }
 
 #[test]
 fn a_deterministic_input_writes_g0_and_touches_no_model_path() {
     let path = db_path();
-    let db = path.to_str().expect("路径应是合法 UTF-8");
     seed(&path);
+    let host = Host::start(&path);
+    let desc = host.descriptor().to_string();
 
-    let mut args = decide_args(db);
+    let mut args = decide_args(&desc);
     args.extend_from_slice(&[
         "--trigger",
         "deterministic-input",
@@ -134,11 +206,12 @@ fn a_deterministic_input_writes_g0_and_touches_no_model_path() {
 #[test]
 fn a_new_counter_evidence_raises_the_tier_and_the_audit_names_the_trigger() {
     let path = db_path();
-    let db = path.to_str().expect("路径应是合法 UTF-8");
     seed(&path);
+    let host = Host::start(&path);
+    let desc = host.descriptor().to_string();
 
     // 先落到 G0，再让反证把档位顶到要求的 G3。
-    let mut first = decide_args(db);
+    let mut first = decide_args(&desc);
     first.extend_from_slice(&[
         "--trigger",
         "deterministic-input",
@@ -150,7 +223,7 @@ fn a_new_counter_evidence_raises_the_tier_and_the_audit_names_the_trigger() {
     let (code, _, err) = run(&first);
     assert_eq!(code, 0, "第一次判定应成功：{err}");
 
-    let mut second = decide_args(db);
+    let mut second = decide_args(&desc);
     second.extend_from_slice(&[
         "--trigger",
         "counter-evidence",
@@ -206,10 +279,11 @@ fn a_new_counter_evidence_raises_the_tier_and_the_audit_names_the_trigger() {
 #[test]
 fn the_same_trigger_without_new_evidence_keeps_the_tier() {
     let path = db_path();
-    let db = path.to_str().expect("路径应是合法 UTF-8");
     seed(&path);
+    let host = Host::start(&path);
+    let desc = host.descriptor().to_string();
 
-    let mut args = decide_args(db);
+    let mut args = decide_args(&desc);
     args.extend_from_slice(&[
         "--trigger",
         "counter-evidence",
@@ -260,8 +334,9 @@ fn raising_the_tier_does_not_add_budget() {
     // A01：升档不许增加预算额度。逐列比对而不是只看 limit_value：
     // 「额度没变但多了一行」同样是扩额。
     let path = db_path();
-    let db = path.to_str().expect("路径应是合法 UTF-8");
     seed(&path);
+    let host = Host::start(&path);
+    let desc = host.descriptor().to_string();
 
     let before = number(&path, "SELECT COUNT(*) FROM budget_limits");
     let budget_before = text(
@@ -269,7 +344,7 @@ fn raising_the_tier_does_not_add_budget() {
         "SELECT limit_value FROM budget_limits WHERE scope_id = 'project-alpha'",
     );
 
-    let mut args = decide_args(db);
+    let mut args = decide_args(&desc);
     args.extend_from_slice(&[
         "--trigger",
         "counter-evidence",
@@ -302,10 +377,11 @@ fn revoking_authority_takes_effect_without_touching_the_tier() {
     // A02：即时撤权独立于档位生效。要证明的是**两者互不牵连**：
     // 撤权流程本身由 3.6 的用例覆盖，这里不重复测那个流程。
     let path = db_path();
-    let db = path.to_str().expect("路径应是合法 UTF-8");
     seed(&path);
+    let mut host = Host::start(&path);
+    let desc = host.descriptor().to_string();
 
-    let mut args = decide_args(db);
+    let mut args = decide_args(&desc);
     args.extend_from_slice(&[
         "--trigger",
         "counter-evidence",
@@ -325,7 +401,8 @@ fn revoking_authority_takes_effect_without_touching_the_tier() {
         Some("G2")
     );
 
-    // 撤权：授权立即失效。
+    // 撤权：授权立即失效。先停宿主，直连改库只在没有写者时做。
+    host.stop();
     exec(
         &path,
         "UPDATE grants SET active = 0 WHERE principal_id = 'agent-alpha'",
@@ -355,10 +432,11 @@ fn revoking_authority_takes_effect_without_touching_the_tier() {
 fn a_pending_conclusion_is_reported_and_nothing_is_written() {
     // 达上限且证据不成立 → stop-or-escalate → 待决。待决不能顺手写一个档位。
     let path = db_path();
-    let db = path.to_str().expect("路径应是合法 UTF-8");
     seed(&path);
+    let host = Host::start(&path);
+    let desc = host.descriptor().to_string();
 
-    let mut args = decide_args(db);
+    let mut args = decide_args(&desc);
     args.extend_from_slice(&[
         "--unknown",
         "evidence-valid",
@@ -401,10 +479,11 @@ fn a_pending_conclusion_is_reported_and_nothing_is_written() {
 fn a_misspelled_trigger_name_is_refused_instead_of_silently_false() {
     // 拼错一个事实名会被当成「没观察到」，结论就悄悄变成另一条路——这是最不该静默的错误。
     let path = db_path();
-    let db = path.to_str().expect("路径应是合法 UTF-8");
     seed(&path);
+    let host = Host::start(&path);
+    let desc = host.descriptor().to_string();
 
-    let mut args = decide_args(db);
+    let mut args = decide_args(&desc);
     args.extend_from_slice(&["--trigger", "counter-evidance"]);
     let (code, _, stderr) = run(&args);
     assert_ne!(code, 0, "拼错的事实名应被拒");
@@ -426,10 +505,11 @@ fn a_misspelled_trigger_name_is_refused_instead_of_silently_false() {
 fn a_resume_condition_without_an_owner_is_refused() {
     // 只给一半恢复条件，「写明责任人」那条要求就落空了一半。
     let path = db_path();
-    let db = path.to_str().expect("路径应是合法 UTF-8");
     seed(&path);
+    let host = Host::start(&path);
+    let desc = host.descriptor().to_string();
 
-    let mut args = decide_args(db);
+    let mut args = decide_args(&desc);
     args.extend_from_slice(&["--resume-condition", "补齐报告"]);
     let (code, _, stderr) = run(&args);
     assert_ne!(code, 0);

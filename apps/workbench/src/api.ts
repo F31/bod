@@ -16,6 +16,11 @@ export interface HostEndpoint {
   address: string;
   /** 握手换来的会话密钥。只用于 `Authorization` 头。 */
   sessionKey: string;
+  /**
+   * 有主体凭据时返回短期令牌；返回 `null` 表示继续用会话密钥。
+   * 每次请求都可能调用（令牌过期时重新换），但令牌只闭在客户端内部。
+   */
+  subjectToken?: () => Promise<string | null>;
 }
 
 /** 宿主错误体的形状（`ErrorResponse`）。 */
@@ -81,6 +86,9 @@ export function describeError(error: unknown): string {
 export interface HostClient {
   get<T>(path: string): Promise<T>;
   post<T>(path: string, body: unknown): Promise<T>;
+  /** 控制面端点只认宿主会话密钥；不得用产品主体令牌替代。 */
+  getControl<T>(path: string): Promise<T>;
+  postControl<T>(path: string, body: unknown): Promise<T>;
 }
 
 /**
@@ -89,14 +97,25 @@ export interface HostClient {
  */
 export function createClient(endpoint: HostEndpoint): HostClient {
   const root = baseUrl(endpoint.address);
-  const authorization = `Bearer ${endpoint.sessionKey}`;
 
-  async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async function authorization(): Promise<string> {
+    const token = endpoint.subjectToken ? await endpoint.subjectToken() : null;
+    return `Bearer ${token ?? endpoint.sessionKey}`;
+  }
+
+  async function request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    control = false,
+  ): Promise<T> {
     const response = await fetch(`${root}${path}`, {
       method,
       headers: {
         accept: "application/json",
-        authorization,
+        authorization: control
+          ? `Bearer ${endpoint.sessionKey}`
+          : await authorization(),
         ...(body === undefined ? {} : { "content-type": "application/json" }),
       },
       // 显式 omit：产品接口不靠 cookie 认人，带凭据模式只会让 CORS 语义更绕。
@@ -127,5 +146,8 @@ export function createClient(endpoint: HostEndpoint): HostClient {
   return {
     get: <T>(path: string) => request<T>("GET", path),
     post: <T>(path: string, body: unknown) => request<T>("POST", path, body),
+    getControl: <T>(path: string) => request<T>("GET", path, undefined, true),
+    postControl: <T>(path: string, body: unknown) =>
+      request<T>("POST", path, body, true),
   };
 }

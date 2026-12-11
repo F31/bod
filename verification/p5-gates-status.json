@@ -1,0 +1,8 @@
+{
+  "change": "p5-team-reuse",
+  "gates": {
+    "G-13": "implemented",
+    "G-22": "implemented",
+    "G-25": "implemented"
+  }
+}

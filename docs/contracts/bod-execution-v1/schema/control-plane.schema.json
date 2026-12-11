@@ -1,0 +1,1655 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bod.dev/contracts/bod-execution-v1/control-plane.schema.json",
+  "title": "bod-execution/v1 控制面消息集（契约修订号 1）",
+  "description": "宿主/接入点与执行节点之间的控制面消息。权威语义说明见架构规格 §4.13；通道、鉴权载体、签名、序号与版本规则见 compatibility.md。令牌一律经 Authorization 请求头传递，不出现在任何消息体（PairingStatus 下发设备令牌、Assignment 与 Registered.assignments 下发运行令牌是仅有的例外）、URL 查询串、事件载荷或日志中。",
+  "$defs": {
+    "requestId": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "请求级幂等键，由发起方生成；同键重放返回已记录结果，同键异载荷拒绝。"
+    },
+    "nodeId": {
+      "type": "string",
+      "pattern": "^node-[A-Za-z0-9._-]+$"
+    },
+    "runId": {
+      "type": "string",
+      "pattern": "^run-[A-Za-z0-9._-]+$"
+    },
+    "projectId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "rfc3339": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "sha256ref": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "sha256hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "ed25519PublicKey": {
+      "type": "string",
+      "pattern": "^ed25519:[A-Za-z0-9+/]{43}=$",
+      "description": "原始 32 字节公钥的标准 base64。"
+    },
+    "ed25519Signature": {
+      "type": "string",
+      "pattern": "^ed25519:[A-Za-z0-9+/]{86}==$",
+      "description": "原始 64 字节签名的标准 base64。"
+    },
+    "contractRevision": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "契约修订号。v1 内任何结构变更（含新增可选字段、消息或事件 kind）都必须升修订号；节点钉住确切修订号，宿主声明支持的区间。"
+    },
+    "isolationLevel": {
+      "type": "string",
+      "enum": [
+        "none",
+        "process",
+        "os-account",
+        "sandbox-light",
+        "sandbox-heavy"
+      ],
+      "description": "适配器实际提供的隔离级别，按强度排序：none(0) < process(1) < os-account(2) < sandbox-light(3) < sandbox-heavy(4)。任务的 isolation_required 取同一枚举；节点适配器级别不低于任务要求才可被调度。共享节点达不到要求时，任务调度到独立节点，不存在单独的「独立节点」级别。"
+    },
+    "evidenceLevel": {
+      "type": "string",
+      "enum": [
+        "declared",
+        "probed",
+        "conformance"
+      ],
+      "description": "能力声明的证据等级。declared 只表示适配器自报；probed 表示节点 probe 实测通过；conformance 表示有一致性报告。宿主不得把 declared 的能力用于调度。"
+    },
+    "sessionStrategy": {
+      "type": "string",
+      "enum": [
+        "per-attempt"
+      ],
+      "description": "修订号 1 只支持每次 Attempt 新建会话；其他策略待有需求来源与承载字段后以新的修订号新增。"
+    },
+    "platform": {
+      "type": "object",
+      "required": [
+        "os",
+        "arch"
+      ],
+      "properties": {
+        "os": {
+          "type": "string",
+          "enum": [
+            "windows",
+            "macos",
+            "linux"
+          ]
+        },
+        "arch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        }
+      },
+      "additionalProperties": false
+    },
+    "adapterDescriptor": {
+      "type": "object",
+      "required": [
+        "adapter_id",
+        "version",
+        "protocol",
+        "capabilities",
+        "isolation_level",
+        "evidence_level"
+      ],
+      "properties": {
+        "adapter_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "acp",
+            "a2a",
+            "cli"
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "fs",
+              "terminal",
+              "observe",
+              "cancel",
+              "artifacts"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "isolation_level": {
+          "$ref": "#/$defs/isolationLevel"
+        },
+        "evidence_level": {
+          "$ref": "#/$defs/evidenceLevel"
+        },
+        "platform": {
+          "$ref": "#/$defs/platform"
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "适配器二进制或安装包的 SHA-256（十六进制）。"
+        },
+        "signature": {
+          "type": "object",
+          "required": [
+            "key_id",
+            "signature"
+          ],
+          "properties": {
+            "key_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "signature": {
+              "$ref": "#/$defs/ed25519Signature"
+            }
+          },
+          "additionalProperties": false,
+          "description": "可选。由适配器发布方私钥对描述符摘要签名；宿主只信任其根密钥清单内的 key_id，清单外或缺失按 evidence_level=declared 处理。"
+        },
+        "session_strategies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sessionStrategy"
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "hostCapability": {
+      "type": "string",
+      "enum": [
+        "artifact_upload",
+        "decision_downlink",
+        "key_rotation",
+        "memory_readonly"
+      ],
+      "description": "宿主在 Registered 中声明的能力。memory_readonly 属慢环阶段三能力，未声明时节点不得发起经验召回。"
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "BOD_NODE_PROTOCOL_INCOMPATIBLE",
+            "BOD_NODE_REVISION_UNSUPPORTED",
+            "BOD_NODE_NOT_PAIRED",
+            "BOD_NODE_PAIRING_REJECTED",
+            "BOD_NODE_PAIRING_EXPIRED",
+            "BOD_NODE_TOKEN_INVALID",
+            "BOD_NODE_TOKEN_EXPIRED",
+            "BOD_NODE_DEVICE_REVOKED",
+            "BOD_NODE_KEY_REVOKED",
+            "BOD_NODE_LEASE_EXPIRED",
+            "BOD_NODE_GENERATION_STALE",
+            "BOD_NODE_SCOPE_MISMATCH",
+            "BOD_NODE_SIGNATURE_INVALID",
+            "BOD_NODE_SEQUENCE_GAP",
+            "BOD_NODE_IDEMPOTENCY_CONFLICT",
+            "BOD_NODE_TICKET_EXPIRED",
+            "BOD_NODE_DIGEST_MISMATCH",
+            "BOD_NODE_PAYLOAD_TOO_LARGE",
+            "BOD_NODE_OVERLOADED",
+            "BOD_NODE_AUTH_REJECTED",
+            "BOD_NODE_ASSIGNMENT_UNSUPPORTED",
+            "BOD_NODE_CONTEXT_UNAVAILABLE",
+            "BOD_NODE_AGENT_AUTH_REQUIRED",
+            "BOD_NODE_RESOURCE_EXHAUSTED"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 512
+        }
+      },
+      "additionalProperties": false
+    },
+    "PairingRequest": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "node_version",
+        "protocol_version",
+        "contract_revision",
+        "platform",
+        "key_id",
+        "public_key",
+        "pairing_code"
+      ],
+      "properties": {
+        "message": {
+          "const": "PairingRequest"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "node_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "protocol_version": {
+          "const": "bod-execution/v1"
+        },
+        "contract_revision": {
+          "$ref": "#/$defs/contractRevision"
+        },
+        "platform": {
+          "$ref": "#/$defs/platform"
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "public_key": {
+          "$ref": "#/$defs/ed25519PublicKey"
+        },
+        "pairing_code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 256
+        }
+      },
+      "additionalProperties": false,
+      "description": "节点提交配对码与公钥，等待批准人端内确认。接入点地址只来自管理员写入的受信配置，不随配对码下发。"
+    },
+    "PairingStatus": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "state"
+      ],
+      "properties": {
+        "message": {
+          "const": "PairingStatus"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "approved",
+            "rejected",
+            "expired"
+          ]
+        },
+        "key_id": {
+          "type": "string"
+        },
+        "device_token": {
+          "type": "string",
+          "minLength": 16
+        },
+        "contract_revision": {
+          "$ref": "#/$defs/contractRevision"
+        },
+        "heartbeat_interval_secs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "server_time": {
+          "$ref": "#/$defs/rfc3339"
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "approved"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "device_token",
+              "key_id",
+              "contract_revision"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "enum": [
+                  "rejected",
+                  "expired"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "error"
+            ]
+          }
+        }
+      ]
+    },
+    "Register": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "node_version",
+        "protocol_version",
+        "contract_revision",
+        "platform",
+        "adapters",
+        "key_id",
+        "public_key",
+        "projects_offered"
+      ],
+      "properties": {
+        "message": {
+          "const": "Register"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "node_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "protocol_version": {
+          "const": "bod-execution/v1"
+        },
+        "contract_revision": {
+          "$ref": "#/$defs/contractRevision"
+        },
+        "platform": {
+          "$ref": "#/$defs/platform"
+        },
+        "adapters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/adapterDescriptor"
+          },
+          "minItems": 1
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "public_key": {
+          "$ref": "#/$defs/ed25519PublicKey",
+          "description": "只用于校验：必须与配对记录中该 node_id、key_id 已登记的公钥一致。Register 不登记也不替换公钥；轮换走 KeyRotate。"
+        },
+        "projects_offered": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/projectId"
+          },
+          "uniqueItems": true,
+          "description": "节点声明的可服务项目集合；领取按集合与当前授权双向匹配，单方声明无效。"
+        },
+        "max_concurrent_runs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 4,
+          "description": "修订号 2 起可用：节点可同时持有的在途 Assignment 上限（默认 4，配置可调）。宿主不得超过此上限派单。"
+        },
+        "parallel_project_scope": {
+          "type": "string",
+          "enum": [
+            "same-project"
+          ],
+          "description": "修订号 2 起可用：节点声明的并行项目范围。首版只允许 same-project；跨项目并行未获隔离证明前不得声明。"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Registered": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "protocol_version",
+        "contract_revision",
+        "accepted",
+        "host_capabilities",
+        "server_time"
+      ],
+      "properties": {
+        "message": {
+          "const": "Registered"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "protocol_version": {
+          "const": "bod-execution/v1"
+        },
+        "contract_revision": {
+          "$ref": "#/$defs/contractRevision",
+          "description": "宿主当前的契约修订号。"
+        },
+        "accepted": {
+          "type": "boolean"
+        },
+        "host_capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hostCapability"
+          },
+          "uniqueItems": true
+        },
+        "heartbeat_interval_secs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_supported_node_revision": {
+          "$ref": "#/$defs/contractRevision"
+        },
+        "server_time": {
+          "$ref": "#/$defs/rfc3339"
+        },
+        "assignments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Assignment"
+          },
+          "description": "节点重新注册时，宿主把该节点仍在途的 Assignment 连同新签发的运行令牌一并返回；节点据此恢复，不需要另行的在途查询。"
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        },
+        "max_concurrent_runs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "description": "宿主确认后实际允许的在途 Assignment 上限；不高于节点 Register 声明值。r1 宿主不返回该字段。"
+        },
+        "parallel_project_scope": {
+          "type": "string",
+          "enum": [
+            "same-project"
+          ],
+          "description": "宿主确认的并行项目范围；r1 宿主不返回该字段。"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "accepted": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "heartbeat_interval_secs",
+              "min_supported_node_revision"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "accepted": {
+                "const": false
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "error"
+            ]
+          }
+        }
+      ]
+    },
+    "Claim": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "project_ids"
+      ],
+      "properties": {
+        "message": {
+          "const": "Claim"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "project_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/projectId"
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "节点当前可接的项目，必须是 projects_offered 的子集；宿主再与当前授权取交集。"
+        },
+        "adapter_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": false,
+      "description": "节点主动领取。宿主原子认领后返回 Assignment；暂无可派任务返回 ClaimEmpty；越集合或鉴权失败返回 Error。"
+    },
+    "ClaimEmpty": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "retry_after_ms"
+      ],
+      "properties": {
+        "message": {
+          "const": "ClaimEmpty"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Assignment": {
+      "type": "object",
+      "required": [
+        "message",
+        "assignment_id",
+        "idempotency_key",
+        "run_id",
+        "project_id",
+        "work_package_id",
+        "work_package_revision",
+        "attempt",
+        "generation",
+        "lease",
+        "run_token",
+        "run_token_expires_at",
+        "workspace",
+        "context",
+        "scope",
+        "adapter_id",
+        "isolation_required",
+        "trigger",
+        "session_strategy",
+        "decision_timeout_ms"
+      ],
+      "properties": {
+        "message": {
+          "const": "Assignment"
+        },
+        "assignment_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "run_id": {
+          "$ref": "#/$defs/runId",
+          "description": "宿主在原子认领时分配的运行标识。节点随后的事件批次、结果与制品票申请都必须使用它。"
+        },
+        "project_id": {
+          "$ref": "#/$defs/projectId"
+        },
+        "work_package_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "work_package_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lease": {
+          "type": "object",
+          "required": [
+            "lease_id",
+            "expires_at"
+          ],
+          "properties": {
+            "lease_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "expires_at": {
+              "$ref": "#/$defs/rfc3339"
+            }
+          },
+          "additionalProperties": false
+        },
+        "run_token": {
+          "type": "string",
+          "minLength": 16,
+          "description": "按单次认领签发的运行令牌，只用于 Authorization 请求头。只进节点内存，不得写入 Agent 工作区、日志、事件载荷或持久文件；节点重启后由 Registered.assignments 重新签发。"
+        },
+        "run_token_expires_at": {
+          "$ref": "#/$defs/rfc3339"
+        },
+        "workspace": {
+          "type": "object",
+          "required": [
+            "base_revision"
+          ],
+          "properties": {
+            "repo_ref": {
+              "type": "string"
+            },
+            "base_revision": {
+              "type": "string",
+              "minLength": 1
+            },
+            "path_hint": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "context": {
+          "type": "object",
+          "required": [
+            "package_ref",
+            "digest",
+            "size",
+            "format"
+          ],
+          "properties": {
+            "package_ref": {
+              "type": "string",
+              "minLength": 1,
+              "description": "任务上下文包的限域引用。节点经 GET /_bod/node/context/{run_id} 取回，凭运行令牌鉴权；包内含 manifest.json 与 payload/，可包含 base_revision 对应的 git bundle。取不到或摘要不符时不得启动智能体。"
+            },
+            "digest": {
+              "$ref": "#/$defs/sha256ref"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "format": {
+              "const": "bod-context/v1"
+            }
+          },
+          "additionalProperties": false
+        },
+        "scope": {
+          "type": "object",
+          "required": [
+            "allowed_paths",
+            "allowed_actions"
+          ],
+          "properties": {
+            "allowed_paths": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "description": "工作区相对路径前缀，区分大小写。匹配规则：路径等于前缀，或以「前缀 + /」开头；拒绝绝对路径、含 .. 的路径和真实路径逃逸工作区的符号链接。不设通配符。"
+            },
+            "allowed_actions": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "file.write",
+                  "file.delete",
+                  "terminal.exec",
+                  "network"
+                ]
+              },
+              "minItems": 1,
+              "uniqueItems": true,
+              "description": "执行级动作闭集。适配器闸门与决策点都以此为界；terminal.exec 仅约束 cwd，不对 argv 做白名单，获准即等价本机任意执行，高隔离任务必须调度到宿主可独立证明的环境。"
+            }
+          },
+          "additionalProperties": false
+        },
+        "adapter_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "宿主选定的适配器，必须属于该节点 Register 中声明的适配器；节点不支持时以 BOD_NODE_ASSIGNMENT_UNSUPPORTED 报告，不得自行换成隔离级别更低的适配器。"
+        },
+        "isolation_required": {
+          "$ref": "#/$defs/isolationLevel"
+        },
+        "trigger": {
+          "type": "string",
+          "enum": [
+            "manual",
+            "schedule",
+            "event"
+          ]
+        },
+        "session_strategy": {
+          "$ref": "#/$defs/sessionStrategy"
+        },
+        "decision_timeout_ms": {
+          "type": "integer",
+          "minimum": 1000,
+          "description": "决策点意图的宿主裁定时限。节点在此时限内未收到裁定即按拒绝处理（fail-closed）并产生可观察事件。"
+        }
+      },
+      "additionalProperties": false
+    },
+    "LeaseRenew": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "lease_id",
+        "current_sequence"
+      ],
+      "properties": {
+        "message": {
+          "const": "LeaseRenew"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "lease_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "current_sequence": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "节点已持久化的事件水位；载荷不含业务状态。"
+        }
+      },
+      "additionalProperties": false
+    },
+    "LeaseRenewed": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "lease_id",
+        "expires_at",
+        "accepted_through",
+        "run_token",
+        "run_token_expires_at"
+      ],
+      "properties": {
+        "message": {
+          "const": "LeaseRenewed"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "lease_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expires_at": {
+          "$ref": "#/$defs/rfc3339"
+        },
+        "accepted_through": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "run_token": {
+          "type": "string",
+          "minLength": 16,
+          "description": "续租时重新签发的运行令牌，替换节点内存中的旧令牌；只进内存。"
+        },
+        "run_token_expires_at": {
+          "$ref": "#/$defs/rfc3339"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Cancel": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "assignment_id",
+        "run_id",
+        "reason"
+      ],
+      "properties": {
+        "message": {
+          "const": "Cancel"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "assignment_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "run_id": {
+          "$ref": "#/$defs/runId"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "additionalProperties": false,
+      "description": "只表示取消请求已送达。节点以 node.state.changed（Cancelling、Cancelled）确认停止，最终以 Result=Cancelled 结束；停止确认需要独立证据。"
+    },
+    "Revoke": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "reason"
+      ],
+      "properties": {
+        "message": {
+          "const": "Revoke"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "key_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "description": "存在时只撤销列出的签名公钥，设备与通道保留；该 key 签名的后续批次一律按 BOD_NODE_KEY_REVOKED 拒绝。缺省表示撤销整个设备并关闭通道。"
+        }
+      },
+      "additionalProperties": false
+    },
+    "IntentDecision": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "run_id",
+        "attempt",
+        "generation",
+        "intent_id",
+        "request_event_id",
+        "request_digest",
+        "decision",
+        "reason_code",
+        "decided_at"
+      ],
+      "properties": {
+        "message": {
+          "const": "IntentDecision"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "run_id": {
+          "$ref": "#/$defs/runId"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "intent_id": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128,
+          "description": "由宿主分配的意图标识与幂等键。节点上报请求时不携带它。"
+        },
+        "request_event_id": {
+          "type": "string",
+          "minLength": 8,
+          "description": "节点上报该意图的事件 event_id。"
+        },
+        "request_digest": {
+          "$ref": "#/$defs/sha256ref",
+          "description": "宿主受理时对请求 action 计算的摘要。允许只对摘要完全一致的动作有效，节点不得把它套用到其他请求。"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny"
+          ]
+        },
+        "reason_code": {
+          "type": "string",
+          "enum": [
+            "approved",
+            "denied_by_user",
+            "denied_policy",
+            "denied_timeout",
+            "cancelled"
+          ]
+        },
+        "decided_at": {
+          "$ref": "#/$defs/rfc3339"
+        },
+        "allow_expires_at": {
+          "$ref": "#/$defs/rfc3339"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "decision": {
+                "const": "allow"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "allow_expires_at"
+            ]
+          }
+        }
+      ],
+      "description": "宿主到节点的裁定，经下行通道（SSE 或长轮询）送达。节点执行后以 intent.decision 事件回执。"
+    },
+    "EventBatch": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "run_id",
+        "attempt",
+        "generation",
+        "key_id",
+        "from_sequence",
+        "to_sequence",
+        "batch_digest",
+        "signature",
+        "events"
+      ],
+      "properties": {
+        "message": {
+          "const": "EventBatch"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "run_id": {
+          "$ref": "#/$defs/runId"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "from_sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "to_sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "batch_digest": {
+          "$ref": "#/$defs/sha256ref"
+        },
+        "signature": {
+          "$ref": "#/$defs/ed25519Signature"
+        },
+        "events": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "items": {
+            "$ref": "event.schema.json"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "BatchAck": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "accepted_through",
+        "next_expected"
+      ],
+      "properties": {
+        "message": {
+          "const": "BatchAck"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "accepted_through": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "宿主已持久化确认的最高 source_sequence；缺序只补传不跳序。"
+        },
+        "next_expected": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "historical_through": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "旧代次批次的确认水位：宿主把这些事件记入历史并确认收到，但不推进当前代次。节点据此停止重发。"
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ArtifactTicketRequest": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "run_id",
+        "attempt",
+        "generation",
+        "name",
+        "size",
+        "sha256"
+      ],
+      "properties": {
+        "message": {
+          "const": "ArtifactTicketRequest"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "run_id": {
+          "$ref": "#/$defs/runId"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256hex"
+        },
+        "media_type": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "additionalProperties": false,
+      "description": "节点为单个候选制品申请上传票。一个制品一张票，票与节点、运行、代次、文件名、大小和摘要绑定。"
+    },
+    "ArtifactTicket": {
+      "type": "object",
+      "required": [
+        "message",
+        "ticket_id",
+        "request_id",
+        "upload_url",
+        "method",
+        "upload_credential",
+        "expires_at",
+        "target",
+        "name",
+        "size",
+        "sha256",
+        "max_bytes"
+      ],
+      "properties": {
+        "message": {
+          "const": "ArtifactTicket"
+        },
+        "ticket_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "upload_url": {
+          "type": "string",
+          "description": "不含任何凭据的上传地址；节点原样使用，不得改写。"
+        },
+        "method": {
+          "const": "PUT"
+        },
+        "upload_credential": {
+          "type": "string",
+          "minLength": 16,
+          "description": "一次性上传凭据，只经 Authorization 请求头发送；不得写入 URL、事件或日志。"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/rfc3339"
+        },
+        "target": {
+          "type": "object",
+          "required": [
+            "project_id",
+            "run_id",
+            "attempt",
+            "generation"
+          ],
+          "properties": {
+            "project_id": {
+              "$ref": "#/$defs/projectId"
+            },
+            "run_id": {
+              "$ref": "#/$defs/runId"
+            },
+            "attempt": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "generation": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256hex"
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "run_id",
+        "attempt",
+        "generation",
+        "status",
+        "evidence_refs"
+      ],
+      "properties": {
+        "message": {
+          "const": "Result"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "run_id": {
+          "$ref": "#/$defs/runId"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Completed",
+            "Failed",
+            "Cancelled",
+            "Unknown"
+          ],
+          "description": "Completed 不等于已接受；宿主未确认前各端仅显示待核实。Cancelled 表示节点已确认停止；无法确认是否停止时必须报 Unknown。"
+        },
+        "evidence_refs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "kind",
+              "digest"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "artifact-manifest",
+                  "log",
+                  "report"
+                ]
+              },
+              "digest": {
+                "$ref": "#/$defs/sha256ref"
+              },
+              "uri": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "usage": {
+          "type": "object",
+          "description": "按 OpenTelemetry GenAI 语义约定命名（gen_ai.usage.*）。取不到用量时省略本对象，表示未知；不得填 0 冒充实测。",
+          "properties": {
+            "gen_ai.usage.input_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "gen_ai.usage.output_tokens": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        }
+      },
+      "additionalProperties": false
+    },
+    "KeyRotate": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "old_key_id",
+        "new_key_id",
+        "new_public_key",
+        "proof"
+      ],
+      "properties": {
+        "message": {
+          "const": "KeyRotate"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "old_key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "new_key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "new_public_key": {
+          "$ref": "#/$defs/ed25519PublicKey"
+        },
+        "proof": {
+          "$ref": "#/$defs/ed25519Signature",
+          "description": "用旧私钥对本消息（去掉 proof 字段）的规范 JSON 摘要签名；宿主同时校验设备令牌与该签名。"
+        }
+      },
+      "additionalProperties": false
+    },
+    "KeyRotated": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id",
+        "active_key_ids",
+        "retired_key_ids"
+      ],
+      "properties": {
+        "message": {
+          "const": "KeyRotated"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "active_key_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "retired_key_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "已退役但仍用于验签在途批次的旧 key；在途批次结清后由宿主撤销。"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AssignmentAvailable": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "node_id"
+      ],
+      "properties": {
+        "message": {
+          "const": "AssignmentAvailable"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "node_id": {
+          "$ref": "#/$defs/nodeId"
+        },
+        "project_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/projectId"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "description": "下行提示：有可派任务。节点收到后主动发送 Claim；本消息不携带任务内容。"
+    },
+    "DownlinkItem": {
+      "type": "object",
+      "required": [
+        "cursor",
+        "message"
+      ],
+      "properties": {
+        "cursor": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "message": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Cancel"
+            },
+            {
+              "$ref": "#/$defs/Revoke"
+            },
+            {
+              "$ref": "#/$defs/IntentDecision"
+            },
+            {
+              "$ref": "#/$defs/AssignmentAvailable"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "DownlinkPoll": {
+      "type": "object",
+      "required": [
+        "message",
+        "cursor",
+        "items"
+      ],
+      "properties": {
+        "message": {
+          "const": "DownlinkPoll"
+        },
+        "cursor": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "响应之后的最新游标。"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DownlinkItem"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "description": "长轮询应答。SSE 复用同一信封与游标：event 名为消息名（cancel、revoke、intent-decision、assignment-available），data 为消息 JSON，id 为游标。"
+    },
+    "Error": {
+      "type": "object",
+      "required": [
+        "message",
+        "request_id",
+        "error"
+      ],
+      "properties": {
+        "message": {
+          "const": "Error"
+        },
+        "request_id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        },
+        "contract_revision": {
+          "$ref": "#/$defs/contractRevision"
+        },
+        "min_supported_node_revision": {
+          "$ref": "#/$defs/contractRevision"
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "description": "任一请求的统一失败应答，配合 HTTP 状态码使用。"
+    }
+  },
+  "anyOf": [
+    {
+      "$ref": "#/$defs/PairingRequest"
+    },
+    {
+      "$ref": "#/$defs/PairingStatus"
+    },
+    {
+      "$ref": "#/$defs/Register"
+    },
+    {
+      "$ref": "#/$defs/Registered"
+    },
+    {
+      "$ref": "#/$defs/Claim"
+    },
+    {
+      "$ref": "#/$defs/ClaimEmpty"
+    },
+    {
+      "$ref": "#/$defs/Assignment"
+    },
+    {
+      "$ref": "#/$defs/LeaseRenew"
+    },
+    {
+      "$ref": "#/$defs/LeaseRenewed"
+    },
+    {
+      "$ref": "#/$defs/Cancel"
+    },
+    {
+      "$ref": "#/$defs/Revoke"
+    },
+    {
+      "$ref": "#/$defs/IntentDecision"
+    },
+    {
+      "$ref": "#/$defs/EventBatch"
+    },
+    {
+      "$ref": "#/$defs/BatchAck"
+    },
+    {
+      "$ref": "#/$defs/ArtifactTicketRequest"
+    },
+    {
+      "$ref": "#/$defs/ArtifactTicket"
+    },
+    {
+      "$ref": "#/$defs/Result"
+    },
+    {
+      "$ref": "#/$defs/KeyRotate"
+    },
+    {
+      "$ref": "#/$defs/KeyRotated"
+    },
+    {
+      "$ref": "#/$defs/AssignmentAvailable"
+    },
+    {
+      "$ref": "#/$defs/DownlinkPoll"
+    },
+    {
+      "$ref": "#/$defs/Error"
+    }
+  ]
+}

@@ -315,6 +315,31 @@ pub struct OtherTargetRef {
     pub customer_id: String,
 }
 
+/// 备份保留期登记命令。公司管理者声明；备份本身不改写。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupRetentionCommand {
+    pub company_id: String,
+    pub backup_id: String,
+    pub retain_until_ms: i64,
+    pub actor_id: String,
+    pub correlation_id: String,
+    pub decided_at: String,
+}
+
+/// 已导出副本登记命令。副本没有本系统内的删除路径，只登记范围与保留窗口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedCopyCommand {
+    pub company_id: String,
+    pub material_id: String,
+    pub destination: String,
+    pub customer_id: String,
+    pub exported_at_ms: i64,
+    pub retain_until_ms: Option<i64>,
+    pub actor_id: String,
+    pub correlation_id: String,
+    pub decided_at: String,
+}
+
 /// 备份登记。`retain_until_ms = None` 表示保留期未定——这正是「待到期还是不明」
 /// 的分界，不能默认成某个具体时刻。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,9 +358,8 @@ pub struct DisposalFacts {
     pub active_shared_access: u32,
     /// 已核验的备份。
     pub backups: Vec<BackupWindow>,
-    /// 已导出副本的登记条数。系统没有副本追踪，因此这个值目前恒为 0，
-    /// 而 0 条登记**不等于**没有副本——见 [`preview`] 里 ExportedCopies 的结论。
-    pub registered_exports: u32,
+    /// 已导出副本的登记窗口。空数组表示没有登记，**不等于**没有副本。
+    pub exported_copies: Vec<BackupWindow>,
     /// 当前生效引用总数（删除门禁用）。
     pub active_references: u32,
     /// 查看者能看到的客户范围。
@@ -595,12 +619,41 @@ pub fn preview(action: DisposalAction, facts: &DisposalFacts) -> DisposalPreview
                 }
             }
 
-            // 已导出副本：离开本系统之后只能如实说不明。登记数为 0 也不算证据。
-            items.push(ImpactItem::new(
-                ImpactArea::ExportedCopies,
-                "已导出的副本不在本系统控制内，且没有副本登记可用于确认其范围：按不明处理",
-                ImpactClearance::Unknown,
-            ));
+            // 已导出副本：登记只说范围与保留窗口，不声称已删除。
+            if facts.exported_copies.is_empty() {
+                items.push(ImpactItem::new(
+                    ImpactArea::ExportedCopies,
+                    "没有已导出副本的登记；若存在未登记副本，本系统无法确认其范围：按不明处理",
+                    ImpactClearance::Unknown,
+                ));
+            } else {
+                let known: Vec<i64> = facts
+                    .exported_copies
+                    .iter()
+                    .filter_map(|item| item.retain_until_ms)
+                    .collect();
+                if known.len() == facts.exported_copies.len() {
+                    let earliest = known.iter().copied().min().unwrap_or(facts.now_ms);
+                    items.push(ImpactItem::new(
+                        ImpactArea::ExportedCopies,
+                        format!(
+                            "{} 份已导出副本不在本系统控制内，最早保留至 {}",
+                            facts.exported_copies.len(),
+                            earliest
+                        ),
+                        ImpactClearance::PendingWindow { until_ms: earliest },
+                    ));
+                } else {
+                    items.push(ImpactItem::new(
+                        ImpactArea::ExportedCopies,
+                        format!(
+                            "{} 份已导出副本不在本系统控制内，且有副本未登记保留期",
+                            facts.exported_copies.len()
+                        ),
+                        ImpactClearance::Uncontrolled,
+                    ));
+                }
+            }
 
             // 材料本体保留期：有明确到期时刻就写出来，没有就写「无保留期约束」。
             // 这一项决定门禁里的 `RetentionNotDue`，与阻断项同源，不会一处说过了一处说没过。
@@ -872,7 +925,7 @@ mod tests {
             }],
             active_shared_access: 0,
             backups: Vec::new(),
-            registered_exports: 0,
+            exported_copies: Vec::new(),
             active_references: 2,
             viewer: ViewerScope::internal(),
             now_ms: 1_000,

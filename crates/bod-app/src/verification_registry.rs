@@ -60,35 +60,43 @@ pub const BINDING_SOURCES: &[(&str, &str)] = &[
     ),
     (
         "p2-proposal",
-        include_str!("../../../openspec/changes/p2-work-continuation/proposal.md"),
+        include_str!(
+            "../../../openspec/changes/archive/2026-12-08-p2-work-continuation/proposal.md"
+        ),
     ),
     (
         "p2-tasks",
-        include_str!("../../../openspec/changes/p2-work-continuation/tasks.md"),
+        include_str!("../../../openspec/changes/archive/2026-12-08-p2-work-continuation/tasks.md"),
     ),
     (
         "p3-proposal",
-        include_str!("../../../openspec/changes/p3-change-collaboration/proposal.md"),
+        include_str!(
+            "../../../openspec/changes/archive/2026-12-07-p3-change-collaboration/proposal.md"
+        ),
     ),
     (
         "p3-tasks",
-        include_str!("../../../openspec/changes/p3-change-collaboration/tasks.md"),
+        include_str!(
+            "../../../openspec/changes/archive/2026-12-07-p3-change-collaboration/tasks.md"
+        ),
     ),
     (
         "p4-proposal",
-        include_str!("../../../openspec/changes/p4-runtime-delivery/proposal.md"),
+        include_str!(
+            "../../../openspec/changes/archive/2026-12-08-p4-runtime-delivery/proposal.md"
+        ),
     ),
     (
         "p4-tasks",
-        include_str!("../../../openspec/changes/p4-runtime-delivery/tasks.md"),
+        include_str!("../../../openspec/changes/archive/2026-12-08-p4-runtime-delivery/tasks.md"),
     ),
     (
         "p5-proposal",
-        include_str!("../../../openspec/changes/p5-team-reuse/proposal.md"),
+        include_str!("../../../openspec/changes/archive/2026-12-08-p5-team-reuse/proposal.md"),
     ),
     (
         "p5-tasks",
-        include_str!("../../../openspec/changes/p5-team-reuse/tasks.md"),
+        include_str!("../../../openspec/changes/archive/2026-12-08-p5-team-reuse/tasks.md"),
     ),
     (
         "p6-proposal",

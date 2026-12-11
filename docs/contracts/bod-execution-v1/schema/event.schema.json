@@ -1,0 +1,288 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bod.dev/contracts/bod-execution-v1/event.schema.json",
+  "title": "bod-execution/v1 事件信封（wire 格式，契约修订号 1）",
+  "description": "节点回传事件的线网信封。节点本地 spool 可在其外追加存储字段另包一层，不得改动本信封字段语义。签名规则（规范化算法、签名原文、域分隔与编码）见 compatibility.md 与 vectors/signing-vector.json。payload 中的数字必须是整数，以便按 bod-canonical-json-v1 规范化。",
+  "type": "object",
+  "required": ["schema", "node_id", "run_id", "attempt", "generation", "source_sequence", "event_id", "kind", "observed_at", "payload", "payload_digest", "key_id", "signature"],
+  "properties": {
+    "schema": { "const": "bod-execution/event/v1" },
+    "node_id": { "type": "string", "pattern": "^node-[A-Za-z0-9._-]+$" },
+    "run_id": { "type": "string", "pattern": "^run-[A-Za-z0-9._-]+$" },
+    "attempt": { "type": "integer", "minimum": 1 },
+    "generation": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "认领代次；旧代次事件只进历史，不推进当前 Attempt。"
+    },
+    "source_sequence": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "节点侧连续序号，作用域为 node_id、run_id、attempt、generation 四元组；从 1 起连续，缺序只补传不跳序。"
+    },
+    "event_id": { "type": "string", "minLength": 8, "maxLength": 128 },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "node.state.changed",
+        "agent.output",
+        "agent.session.update",
+        "intent.permission_request",
+        "intent.plan_proposal",
+        "intent.tool_call",
+        "intent.budget_notice",
+        "intent.decision",
+        "fs.write.request",
+        "terminal.exec.request",
+        "artifact.candidate",
+        "memory.queried",
+        "lease.warning",
+        "error"
+      ]
+    },
+    "observed_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "节点观察时间，仅作展示；权威时间以宿主受理为准。"
+    },
+    "payload": {
+      "type": "object",
+      "description": "各 kind 的必填字段见下方条件约束；未列出的字段宿主按未知扩展忽略，但节点不得据此表达安全判定所依赖的信息。"
+    },
+    "payload_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "key_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "signature": { "type": "string", "pattern": "^ed25519:[A-Za-z0-9+/]{86}==$" }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "action": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "type": "string", "enum": ["file.write", "file.delete", "terminal.exec", "network", "budget", "plan"] },
+        "paths": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
+        "argv": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "cwd": { "type": "string", "minLength": 1 },
+        "host": { "type": "string", "minLength": 1 },
+        "port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "amount_minor": { "type": "integer", "minimum": 0 },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "steps": { "type": "array", "items": { "type": "string", "maxLength": 512 }, "minItems": 1 }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        { "if": { "properties": { "type": { "enum": ["file.write", "file.delete"] } } }, "then": { "required": ["paths"] } },
+        { "if": { "properties": { "type": { "const": "terminal.exec" } } }, "then": { "required": ["argv", "cwd"] } },
+        { "if": { "properties": { "type": { "const": "network" } } }, "then": { "required": ["host"] } },
+        { "if": { "properties": { "type": { "const": "budget" } } }, "then": { "required": ["amount_minor", "currency"] } },
+        { "if": { "properties": { "type": { "const": "plan" } } }, "then": { "required": ["steps"] } }
+      ],
+      "description": "意图的结构化请求。permission_request 使用 file.write/file.delete/terminal.exec/network；tool_call 使用 file.write/terminal.exec/network；plan_proposal 使用 plan；budget_notice 使用 budget。宿主只依据本对象裁定。"
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "node.state.changed" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["state"],
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": ["Assigned", "WorkspaceReady", "SessionUp", "Observing", "Collecting", "Cancelling", "Cancelled", "Result"],
+                "description": "节点执行状态权威枚举；节点内部状态机实现不限，对外必须映射到本枚举。"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "agent.output" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["stream", "text"],
+            "properties": {
+              "stream": { "type": "string", "enum": ["stdout", "stderr", "status"] },
+              "text": { "type": "string", "maxLength": 16384 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "agent.session.update" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["update_type"],
+            "properties": {
+              "session_ref": { "type": "string", "maxLength": 256 },
+              "update_type": { "type": "string", "minLength": 1, "maxLength": 64 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": ["intent.permission_request", "intent.plan_proposal", "intent.tool_call", "intent.budget_notice"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["action", "summary"],
+            "properties": {
+              "action": { "$ref": "#/$defs/action" },
+              "summary": { "type": "string", "maxLength": 512 }
+            },
+            "description": "意图请求。宿主受理后分配 intent_id，并经 IntentDecision 回传裁定。"
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "intent.decision" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["request_event_id", "decision", "reason_code", "applied_at"],
+            "properties": {
+              "request_event_id": { "type": "string", "minLength": 8 },
+              "intent_id": { "type": "string", "minLength": 8, "maxLength": 128 },
+              "decision": { "type": "string", "enum": ["allow", "deny"] },
+              "reason_code": {
+                "type": "string",
+                "enum": ["approved", "denied_by_user", "denied_policy", "denied_timeout", "denied_timeout_local", "cancelled"]
+              },
+              "applied_at": { "type": "string", "format": "date-time" }
+            },
+            "allOf": [
+              {
+                "if": { "properties": { "reason_code": { "const": "denied_timeout_local" } } },
+                "then": {},
+                "else": { "required": ["intent_id"] }
+              }
+            ],
+            "description": "节点对裁定的回执。宿主裁定过的意图回执带 intent_id；节点本地超时（宿主未裁定）的回执只带 request_event_id，reason_code 为 denied_timeout_local。"
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "fs.write.request" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["path", "operation"],
+            "properties": {
+              "path": { "type": "string", "maxLength": 1024 },
+              "operation": { "type": "string", "enum": ["write", "delete", "move"] }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "terminal.exec.request" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["argv", "cwd"],
+            "properties": {
+              "argv": { "type": "array", "items": { "type": "string", "maxLength": 4096 }, "minItems": 1 },
+              "cwd": { "type": "string", "maxLength": 1024 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "artifact.candidate" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["name", "size", "sha256"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 1024 },
+              "size": { "type": "integer", "minimum": 0 },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "memory.queried" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["query_count", "hits"],
+            "properties": {
+              "query_count": { "type": "integer", "minimum": 0 },
+              "hits": { "type": "integer", "minimum": 0 }
+            },
+            "description": "节点对经验召回调用的回执。宿主审计以自身产生的 memory_queried 审计事件为准，本事件只用于对账。"
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "lease.warning" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["expires_at", "remaining_ms"],
+            "properties": {
+              "expires_at": { "type": "string", "format": "date-time" },
+              "remaining_ms": { "type": "integer" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "error" } } },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "required": ["code", "message", "retryable"],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "BOD_NODE_AGENT_AUTH_REQUIRED",
+                  "BOD_NODE_ASSIGNMENT_UNSUPPORTED",
+                  "BOD_NODE_CONTEXT_UNAVAILABLE",
+                  "BOD_NODE_RESOURCE_EXHAUSTED",
+                  "BOD_NODE_OVERLOADED",
+                  "BOD_NODE_LEASE_EXPIRED",
+                  "BOD_NODE_PAYLOAD_TOO_LARGE"
+                ]
+              },
+              "message": { "type": "string", "maxLength": 512 },
+              "retryable": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

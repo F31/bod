@@ -25,6 +25,21 @@ export interface EvidenceLine {
 export const RESTRICTED_EVIDENCE_TEXT =
   "来源受限：类别、地址与更新时间不向当前主体披露";
 
+function contentLabel(stamp: EvidenceStamp): string {
+  switch (stamp.content_kind) {
+    case "execution-report":
+      return "执行端报告";
+    case "test-result":
+      return "测试结果";
+    case "customer-environment-observation":
+      return "客户环境观测";
+    case "customer-signoff":
+      return "客户签收";
+    default:
+      return "未分类";
+  }
+}
+
 function isRestricted(stamp: EvidenceStamp): boolean {
   return stamp.restricted === true;
 }
@@ -49,7 +64,7 @@ export function describeEvidenceStamp(stamp: EvidenceStamp): EvidenceLine {
     };
   }
   return {
-    text: `证据 ${revision} · 来源 ${source} · 观察于 ${at}`,
+    text: `证据 ${revision} · 来源 ${source} · 内容 ${contentLabel(stamp)} · 观察于 ${at}`,
     unknown: false,
     restricted: false,
   };

@@ -48,8 +48,15 @@ secrets/
 drills/
 
 # CodeGraph 本地索引（junction 到 C:\bod-codegraph，不随源码提交）
-.codegraph/
+.codegraph
 
 # 文档与规格手册只保留在本机，不进入版本库（含 reports / spec-notes / 方案文档）
-docs/
+docs/*
+# 例外：机器可读契约产物是验收依据，必须随版本库发布（docs/contracts/ 下全部文件）
+!docs/contracts/
+!docs/contracts/**
 /tmp/
+
+# 移动壳生成物与 Gradle 缓存
+apps/mobile/shell/src-tauri/gen/
+**/.gradle/

@@ -1,0 +1,41 @@
+{
+  "description": "宿主下一期望序号为 43 时收到从 44 开始的合法签名批次：只补传不跳序。",
+  "message": {
+    "message": "EventBatch",
+    "request_id": "req-20261210-0005",
+    "node_id": "node-builder-01",
+    "run_id": "run-0001",
+    "attempt": 1,
+    "generation": 3,
+    "key_id": "node-key-1",
+    "from_sequence": 44,
+    "to_sequence": 44,
+    "batch_digest": "sha256:52562d2f94852729680a25ce1f845266bcb14ed50875d96aa043573e6daf063d",
+    "signature": "ed25519:Da7mrKRx6jAR4SoA9NB0xASK4cKJAFhNGMpQw28dGBqVqCAhXkEKmEdcm017ww/JxwGkrRrb1wwEv/nR0ZK1Bw==",
+    "events": [
+      {
+        "schema": "bod-execution/event/v1",
+        "node_id": "node-builder-01",
+        "run_id": "run-0001",
+        "attempt": 1,
+        "generation": 3,
+        "source_sequence": 44,
+        "event_id": "evt-20261210-0044",
+        "kind": "agent.output",
+        "observed_at": "2026-12-10T08:06:00Z",
+        "payload": {
+          "stream": "stdout",
+          "text": "next"
+        },
+        "payload_digest": "sha256:861ce001ca34e99e5423fdbdb7689be470cf942c45e651a25e4a680344a2cd0f",
+        "key_id": "node-key-1",
+        "signature": "ed25519:zny7E+m5gP3625RaUooD4r/MCGe8d82fCZggcwCiRHryaxOBdz9UaAvU7ZF+I/E0/S425ogf+JXWrGLWLk4aDw=="
+      }
+    ]
+  },
+  "expect": {
+    "schema_valid": true,
+    "error": "BOD_NODE_SEQUENCE_GAP",
+    "next_expected": 43
+  }
+}

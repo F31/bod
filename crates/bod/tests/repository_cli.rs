@@ -6,7 +6,10 @@ struct Fixture {
     root: PathBuf,
     db: PathBuf,
     repo: PathBuf,
+    descriptor: PathBuf,
+    host: std::process::Child,
 }
+
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -16,19 +19,17 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&root).unwrap();
-        let f = Self {
-            db: root.join("host.sqlite"),
-            repo: root.join("repo"),
-            root,
-        };
-        std::fs::create_dir(&f.repo).unwrap();
+        let db = root.join("host.sqlite");
+        let repo = root.join("repo");
+        let descriptor = root.join("host.endpoint.json");
+        std::fs::create_dir(&repo).unwrap();
         assert!(
             Command::new("git")
                 .arg("init")
                 .arg("-q")
                 .arg("-b")
                 .arg("main")
-                .current_dir(&f.repo)
+                .current_dir(&repo)
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
                 .status()
@@ -36,12 +37,40 @@ impl Fixture {
                 .success()
         );
         let store =
-            bod_app::store::SqliteStore::open(&f.db, &bod_app::config::BodConfig::default())
-                .unwrap();
+            bod_app::store::SqliteStore::open(&db, &bod_app::config::BodConfig::default()).unwrap();
         drop(store);
-        let conn = rusqlite::Connection::open(&f.db).unwrap();
-        conn.execute_batch("INSERT INTO project_members(company_id,project_id,principal_id,kind,revision,active,updated_at_ms) VALUES('c','p','operator','user',1,1,0),('c','other','operator','user',1,1,0); INSERT INTO grants(principal_id,company_id,project_id,permission,revision,active) VALUES('operator','c','p','ManageScope',1,1);").unwrap();
-        f
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("INSERT INTO project_members(company_id,project_id,principal_id,kind,revision,active,updated_at_ms) VALUES('company-default','p','operator','user',1,1,0),('company-default','other','operator','user',1,1,0); INSERT INTO grants(principal_id,company_id,project_id,permission,revision,active) VALUES('operator','company-default','p','ManageScope',1,1);").unwrap();
+        drop(conn);
+        let mut host = Command::new(env!("CARGO_BIN_EXE_bod"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--descriptor"])
+            .arg(&descriptor)
+            .arg("--db")
+            .arg(&db)
+            .env("USERNAME", "operator")
+            .env("USER", "operator")
+            .env("LOGNAME", "operator")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("应能启动 bod serve");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            if descriptor.exists() {
+                return Self {
+                    root,
+                    db,
+                    repo,
+                    descriptor,
+                    host,
+                };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = host.kill();
+        let _ = host.wait();
+        panic!("宿主未在 20 s 内写出描述文件");
     }
     fn run(&self, operation: &str, extra: &[&str]) -> Output {
         self.run_project(operation, "p", extra)
@@ -51,10 +80,8 @@ impl Fixture {
             .args([
                 "repository",
                 operation,
-                "--db",
-                self.db.to_str().unwrap(),
-                "--company",
-                "c",
+                "--descriptor",
+                self.descriptor.to_str().unwrap(),
                 "--project",
                 project,
                 "--repository-id",
@@ -77,10 +104,10 @@ impl Fixture {
             .unwrap()
     }
     fn allow_dispatch(&self) {
-        rusqlite::Connection::open(&self.db).unwrap().execute_batch("INSERT INTO grants(principal_id,company_id,project_id,permission,revision,active) VALUES('operator','c','p','Dispatch',1,1);").unwrap();
+        rusqlite::Connection::open(&self.db).unwrap().execute_batch("INSERT INTO grants(principal_id,company_id,project_id,permission,revision,active) VALUES('operator','company-default','p','Dispatch',1,1);").unwrap();
     }
     fn allow_accept(&self) {
-        rusqlite::Connection::open(&self.db).unwrap().execute_batch("INSERT INTO grants(principal_id,company_id,project_id,permission,revision,active) VALUES('operator','c','p','Accept',1,1);").unwrap();
+        rusqlite::Connection::open(&self.db).unwrap().execute_batch("INSERT INTO grants(principal_id,company_id,project_id,permission,revision,active) VALUES('operator','company-default','p','Accept',1,1);").unwrap();
     }
     fn head(&self) -> String {
         self.commit_empty("fixture")
@@ -230,17 +257,17 @@ impl Fixture {
         let locator = format!("git:whatever#{commit}");
         let conn = rusqlite::Connection::open(&self.db).unwrap();
         conn.execute(
-            "INSERT INTO artifacts(uid,company_id,project_id,kind,title,owner_id,created_at_ms) VALUES(?1,'c','p','source_code','t',?2,0)",
+            "INSERT INTO artifacts(uid,company_id,project_id,kind,title,owner_id,created_at_ms) VALUES(?1,'company-default','p','source_code','t',?2,0)",
             rusqlite::params![artifact, produced_by],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO artifact_revisions(revision_id,company_id,artifact_id,storage_kind,storage_ref,digest,size_bytes,mime,produced_by,created_at_ms) VALUES(?1,'c',?2,'external',?3,?4,1,'x',?5,0)",
+            "INSERT INTO artifact_revisions(revision_id,company_id,artifact_id,storage_kind,storage_ref,digest,size_bytes,mime,produced_by,created_at_ms) VALUES(?1,'company-default',?2,'external',?3,?4,1,'x',?5,0)",
             rusqlite::params![revision, artifact, locator, digest, produced_by],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO delivery_candidate_bindings(revision_id,company_id,project_id,artifact_id,work_package_revision,input_baseline,verification_rules,target_environment) VALUES(?1,'c','p',?2,?3,'input','rules','env')",
+            "INSERT INTO delivery_candidate_bindings(revision_id,company_id,project_id,artifact_id,work_package_revision,input_baseline,verification_rules,target_environment) VALUES(?1,'company-default','p',?2,?3,'input','rules','env')",
             rusqlite::params![revision, artifact, package],
         )
         .unwrap();
@@ -556,6 +583,8 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
+        let _ = self.host.kill();
+        let _ = self.host.wait();
         if self.root.starts_with(std::env::temp_dir()) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
@@ -641,26 +670,71 @@ fn malformed_or_spoofed_arguments_do_not_write_or_create_a_database() {
     assert_eq!(f.count("repository_registrations"), 0);
     assert_eq!(f.count("audit_events"), 0);
     let absent = f.root.join("absent.sqlite");
+    let out = f.run(
+        "register",
+        &["--path", path, "--db", absent.to_str().unwrap()],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("不再直接打开数据库"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!absent.exists());
+}
+
+#[test]
+fn repository_write_without_host_is_refused_and_creates_no_database() {
+    let f = Fixture::new();
+    let missing_descriptor = f.root.join("missing-host.json");
+    let absent_db = f.root.join("absent.sqlite");
     let out = Command::new(env!("CARGO_BIN_EXE_bod"))
         .args([
             "repository",
             "register",
-            "--db",
-            absent.to_str().unwrap(),
-            "--company",
-            "c",
+            "--descriptor",
+            missing_descriptor.to_str().unwrap(),
             "--project",
             "p",
             "--repository-id",
-            "r",
+            "repo",
             "--path",
-            path,
+            f.repo.to_str().unwrap(),
         ])
         .env("USERNAME", "operator")
+        .env("USER", "operator")
+        .env("LOGNAME", "operator")
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(!absent.exists());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("BOD_HOST_UNAVAILABLE"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!absent_db.exists());
+}
+
+#[test]
+fn repository_commands_refuse_unknown_operation_and_missing_fields() {
+    let f = Fixture::new();
+    let unknown = f.run("bogus", &[]);
+    assert!(!unknown.status.success());
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("BOD_REPOSITORY_UNKNOWN_OPERATION"),
+        "{}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+
+    let missing = f.run("claim", &[]);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("BOD_REPOSITORY_INVALID_INPUT"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    assert_eq!(f.count("merge_queue_items"), 0);
+    assert_eq!(f.count("audit_events"), 0);
 }
 
 #[test]
@@ -727,7 +801,7 @@ fn queue_cli_rechecks_revocation_and_refuses_legacy_rows() {
     let denied = f.claim("r", &head);
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("RepositoryRevoked"));
-    conn.execute("INSERT INTO merge_queue_items(company_id,repository_id,target_ref,request_id,candidate_head,base_target,state,version) VALUES('c','repo','refs/heads/main','legacy',?1,?1,'queued',1)",[&head]).unwrap();
+    conn.execute("INSERT INTO merge_queue_items(company_id,repository_id,target_ref,request_id,candidate_head,base_target,state,version) VALUES('company-default','repo','refs/heads/main','legacy',?1,?1,'queued',1)",[&head]).unwrap();
     let denied = f.claim("legacy", &head);
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("LegacyUnbound"));
@@ -1733,7 +1807,7 @@ fn queue_cli_refuses_to_retire_bound_or_without_manage_scope() {
     assert!(String::from_utf8_lossy(&denied.stderr).contains("HasBinding"));
     let conn = rusqlite::Connection::open(&f.db).unwrap();
     conn.execute(
-        "INSERT INTO merge_queue_items(company_id,repository_id,target_ref,request_id,candidate_head,base_target,state,version) VALUES('c','repo','refs/heads/main','legacy',?1,?1,'queued',1)",
+        "INSERT INTO merge_queue_items(company_id,repository_id,target_ref,request_id,candidate_head,base_target,state,version) VALUES('company-default','repo','refs/heads/main','legacy',?1,?1,'queued',1)",
         [&head],
     )
     .unwrap();
@@ -1769,12 +1843,12 @@ fn queue_cli_retires_unbound_and_unblocks_bound_claim() {
     let head = f.head();
     let conn = rusqlite::Connection::open(&f.db).unwrap();
     conn.execute(
-        "INSERT INTO merge_queue_items(company_id,repository_id,target_ref,request_id,candidate_head,base_target,state,version) VALUES('c','repo','refs/heads/main','legacy',?1,?1,'queued',1)",
+        "INSERT INTO merge_queue_items(company_id,repository_id,target_ref,request_id,candidate_head,base_target,state,version) VALUES('company-default','repo','refs/heads/main','legacy',?1,?1,'queued',1)",
         [&head],
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO merge_queue_claims(company_id,request_id,kind,value,attempt,note) VALUES('c','legacy','api-schema','api/v1','legacy','')",
+        "INSERT INTO merge_queue_claims(company_id,request_id,kind,value,attempt,note) VALUES('company-default','legacy','api-schema','api/v1','legacy','')",
         [],
     )
     .unwrap();

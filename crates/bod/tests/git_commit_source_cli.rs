@@ -1,8 +1,8 @@
 //! 真实二进制：`bod tracking import-git` 读本地 Git 提交，不接受调用方声称的对象 ID。
 //!
 //! 切片 1 之后这条命令不自己开库：它把「按这个引用去读」交给本机宿主，宿主读 Git、
-//! 复核成员与连接，再写。所以夹具的顺序是**先登记仓库（那时还没有宿主，CLI 直连写），
-//! 再起宿主，最后导入**——宿主握着写锁，反过来就会撞 `database is locked`。
+//! 复核成员与连接，再写。`repository register` 也经宿主，所以夹具顺序是
+//! **先起宿主，再登记仓库，最后导入**。
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,10 +96,8 @@ impl Fixture {
             .args([
                 "repository",
                 "register",
-                "--db",
-                self.db.to_str().unwrap(),
-                "--company",
-                "company-default",
+                "--descriptor",
+                self.descriptor().to_str().unwrap(),
                 "--project",
                 "p",
                 "--repository-id",
@@ -115,8 +113,7 @@ impl Fixture {
             .unwrap()
     }
 
-    /// 起宿主。**必须在 `register()` 之后**：登记仓库走的是 CLI 直连（`repository` 命令
-    /// 不在本切片的宿主化范围内），宿主一启动就握着写锁，先起会让登记失败。
+    /// 起宿主。repository 写族也经宿主，所以必须先起宿主再 register。
     fn start_host(&mut self) {
         assert!(self.host.is_none(), "宿主已经起过，不要重复启动");
         let dir = self.root.join("host");
@@ -232,9 +229,9 @@ fn stderr(out: &Output) -> String {
 fn import_git_registers_a_real_commit_and_creates_no_outbound() {
     let mut fx = Fixture::new();
     fx.commit("initial");
+    fx.start_host();
     let registered = fx.register();
     assert!(registered.status.success(), "{}", stderr(&registered));
-    fx.start_host();
     let out = fx.import_git(&[]);
     assert!(out.status.success(), "{}", stderr(&out));
     let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
@@ -255,8 +252,8 @@ fn import_git_registers_a_real_commit_and_creates_no_outbound() {
 fn import_git_replays_under_the_same_key() {
     let mut fx = Fixture::new();
     fx.commit("initial");
-    assert!(fx.register().status.success());
     fx.start_host();
+    assert!(fx.register().status.success());
     assert!(fx.import_git(&[]).status.success());
 
     let again = fx.import_git(&[]);
@@ -336,9 +333,9 @@ fn import_git_refuses_the_legacy_db_flag() {
 fn import_git_refuses_when_the_operator_is_not_a_member() {
     let mut fx = Fixture::new();
     fx.commit("initial");
+    fx.start_host();
     assert!(fx.register().status.success());
-    // 改库必须在起宿主之前：宿主握着写锁。这条用例验的正是「宿主按当前授权判定」，
-    // 所以撤权的时刻早于宿主启动，结论不依赖读快照的早晚。
+    // 登记之后再撤权：宿主的导入入口按当前授权判定，不依赖登记时的快照。
     rusqlite::Connection::open(&fx.db)
         .unwrap()
         .execute(
@@ -346,7 +343,6 @@ fn import_git_refuses_when_the_operator_is_not_a_member() {
             [],
         )
         .unwrap();
-    fx.start_host();
     let out = fx.import_git(&[]);
     assert!(!out.status.success(), "{}", stdout(&out));
     assert!(

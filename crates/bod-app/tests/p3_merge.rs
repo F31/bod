@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 const MODULE: &str = include_str!("../src/merge_queue.rs");
 const BINDING: &str = include_str!("../src/store/merge_binding.rs");
 const LIB: &str = include_str!("../src/lib.rs");
-const TASKS: &str = include_str!("../../../openspec/changes/p3-change-collaboration/tasks.md");
+const TASKS: &str =
+    include_str!("../../../openspec/changes/archive/2026-12-07-p3-change-collaboration/tasks.md");
 
 #[test]
 fn module_is_exported_and_four_write_limits_are_kept() {

@@ -1,0 +1,17 @@
+{
+  "schema": "bod-execution/event/v1",
+  "node_id": "node-builder-01",
+  "run_id": "run-0001",
+  "attempt": 1,
+  "generation": 3,
+  "source_sequence": 42,
+  "event_id": "evt-20261210-0042",
+  "kind": "node.state.changed",
+  "observed_at": "2026-12-10T08:05:00Z",
+  "payload": {
+    "state": "WorkspaceReady"
+  },
+  "payload_digest": "sha256:588bb763cfb3de421fce5bad45a9991b3c9cb543e40d97c727ec79ad822f51c2",
+  "key_id": "node-key-1",
+  "signature": "ed25519:26eAzkR3ce/vanAnpoZhhrX1PEz1xP9TRsQ3bIE4FxahDpA3vzKRuv251F14xw4aikt1Wz7uiiDpnP2Hnpb9CQ=="
+}

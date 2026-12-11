@@ -266,6 +266,7 @@ mod tests {
             tracking_id: "dt1".to_string(),
             target_id: "t1".to_string(),
             kind,
+            content_kind: None,
             source_kind: "connector",
             source_ref: "acme/web#318".to_string(),
             source_revision_id: Some("rev-source-1".to_string()),

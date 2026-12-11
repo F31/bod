@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Android 壳只授核心窗口能力；不开放文件系统、shell 与 HTTP 插件",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

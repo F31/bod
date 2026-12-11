@@ -9,6 +9,7 @@ use super::*;
 
 use crate::delivery_api::TargetRef;
 use crate::delivery_observation::{ObservationError, RecordObservationCommand, parse_observed_at};
+use crate::delivery_tracking::ContentKind;
 
 fn observe_target(customer: &str, environment: &str, unit: Option<&str>) -> TargetRef {
     TargetRef {
@@ -27,6 +28,7 @@ fn observe_command(key: &str, target: TargetRef, at: &str) -> RecordObservationC
         target,
         delegation_id: None,
         kind: ObservationKind::Deployment,
+        content_kind: None,
         // 主路径用人工观察：连接器观察必须先登记来源修订，那条路径单独一条用例覆盖。
         source_kind: "manual",
         source_ref: "acme/web#318".to_string(),
@@ -109,6 +111,58 @@ fn recording_an_observation_does_not_bump_the_version() {
     assert!(outcome.observation_id.starts_with("obs-"));
     assert_eq!(observation_count(&store), 1);
     assert_eq!(tracking_version(&store), 1, "库里版本也不动");
+}
+
+/// 内容语义独立于来源渠道：一条 manual 观察也可以证明「测试结果」。
+#[test]
+fn content_kind_is_stored_without_being_inferred_from_source_kind() {
+    let mut store = SqliteStore::in_memory(&config()).expect("内存库应可打开");
+    seed_tracking_with_target(&mut store);
+
+    let mut command = observe_command(
+        "k-obs-content",
+        observe_target("acme", "prod", Some("web")),
+        "2026-11-21T10:00:00Z",
+    );
+    command.content_kind = Some(ContentKind::TestResult);
+    with_uow(&mut store, |uow| {
+        uow.record_delivery_observation(&command, 2_000)
+    })
+    .expect("观察应可登记");
+
+    let stored: String = store
+        .read_connection()
+        .query_row(
+            "SELECT content_kind FROM delivery_observation_semantics",
+            [],
+            |row| row.get(0),
+        )
+        .expect("内容语义应已落库");
+    assert_eq!(stored, "test-result");
+    assert_eq!(
+        command.source_kind, "manual",
+        "来源渠道仍是 manual，不被内容语义改写"
+    );
+
+    let mut missing = observe_command(
+        "k-obs-unclassified",
+        observe_target("acme", "prod", Some("web")),
+        "2026-11-21T10:01:00Z",
+    );
+    missing.content_kind = None;
+    with_uow(&mut store, |uow| {
+        uow.record_delivery_observation(&missing, 2_001)
+    })
+    .expect("未分类观察应可登记");
+    let semantics: i64 = store
+        .read_connection()
+        .query_row(
+            "SELECT COUNT(*) FROM delivery_observation_semantics",
+            [],
+            |row| row.get(0),
+        )
+        .expect("应能计数");
+    assert_eq!(semantics, 1, "缺省不写语义行，读侧按未分类处理");
 }
 
 /// 两个写入者各记一条：都留下，都不需要期望版本。

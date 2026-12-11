@@ -1,0 +1,42 @@
+{
+  "message": "Assignment",
+  "assignment_id": "asg-0001",
+  "idempotency_key": "claim-proj-demo-wp-7-attempt-1",
+  "run_id": "run-0001",
+  "project_id": "proj-demo",
+  "work_package_id": "wp-7",
+  "work_package_revision": 12,
+  "attempt": 1,
+  "generation": 3,
+  "lease": {
+    "lease_id": "lease-0001",
+    "expires_at": "2026-12-10T08:15:00Z"
+  },
+  "run_token": "RUN_TOKEN_PLACEHOLDER",
+  "run_token_expires_at": "2026-12-10T08:15:00Z",
+  "workspace": {
+    "repo_ref": "https://example.invalid/proj-demo.git",
+    "base_revision": "a1b2c3d4",
+    "path_hint": "services/api"
+  },
+  "context": {
+    "package_ref": "bod-context://proj-demo/wp-7/rev-12",
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "size": 184320,
+    "format": "bod-context/v1"
+  },
+  "scope": {
+    "allowed_paths": [
+      "services/api/**"
+    ],
+    "allowed_actions": [
+      "file.write",
+      "terminal.exec"
+    ]
+  },
+  "adapter_id": "workbuddy-acp",
+  "isolation_required": "process",
+  "trigger": "manual",
+  "session_strategy": "per-attempt",
+  "decision_timeout_ms": 30000
+}

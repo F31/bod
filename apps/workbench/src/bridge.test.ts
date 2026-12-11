@@ -61,6 +61,9 @@ function fakeBridge(): FakeBridge {
       if (command === "host_session") {
         return { address: "127.0.0.1:53001", session_key: "k" } as T;
       }
+      if (command === "subject_session") {
+        return { token: "st", expires_at_ms: 1 } as T;
+      }
       throw new Error(`假桥接收到未预期的命令：${command}`);
     },
   };
@@ -73,8 +76,12 @@ test("没有原生宿主时返回 null，不退回模拟数据", () => {
   assert.equal(connectBridge(), null);
 });
 
-test("白名单只含两条只读命令，没有留给业务写的口子", () => {
-  assert.deepEqual([...BRIDGE_COMMANDS], ["connection_status", "host_session"]);
+test("白名单只含三条只读命令，没有留给业务写的口子", () => {
+  assert.deepEqual([...BRIDGE_COMMANDS], [
+    "connection_status",
+    "host_session",
+    "subject_session",
+  ]);
 });
 
 test("包装函数实际发出的命令集合等于白名单", async () => {
@@ -84,16 +91,21 @@ test("包装函数实际发出的命令集合等于白名单", async () => {
 
   await bridge.status();
   await bridge.session();
+  await bridge.subjectSession();
 
   assert.deepEqual(fake.sent, [...BRIDGE_COMMANDS]);
 });
 
-test("桥接对象只暴露两个能力，密钥不挂在对象上", async () => {
+test("桥接对象只暴露三个能力，凭据不挂在对象上", async () => {
   const fake = fakeBridge();
   const bridge = connectBridge(fake.source);
   assert.ok(bridge);
 
-  assert.deepEqual(Object.keys(bridge).sort(), ["session", "status"]);
+  assert.deepEqual(Object.keys(bridge).sort(), [
+    "session",
+    "status",
+    "subjectSession",
+  ]);
   const session = await bridge.session();
   assert.equal(session.session_key, "k");
   assert.ok(

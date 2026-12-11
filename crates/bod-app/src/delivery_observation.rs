@@ -24,7 +24,7 @@
 //!    目标不存在就报错并指向 `bod tracking link`。
 
 use crate::delivery_api::TargetRef;
-use crate::delivery_tracking::{ObservationKind, ObservationRow};
+use crate::delivery_tracking::{ContentKind, ObservationKind, ObservationRow};
 
 // ---------------------------------------------------------------------------
 // 错误
@@ -266,6 +266,8 @@ pub struct RecordObservationCommand {
     /// 它进载荷指纹（同一把键换委任是不同命令），不进观察 ID（不是「发生了什么」）。
     pub delegation_id: Option<String>,
     pub kind: ObservationKind,
+    /// 内容语义；`None` = 未分类，绝不从 `source_kind` 推断。
+    pub content_kind: Option<ContentKind>,
     /// 已校验过的稳定取值：`connector` / `manual` / `internal`。
     pub source_kind: &'static str,
     /// 人类可读定位（如 `owner/repo#318`）。不参与判定，也不进观察 ID。
@@ -388,6 +390,12 @@ impl RecordObservationCommand {
             ("target", self.target_identity_key()),
             ("delegation", self.delegation_id.clone().unwrap_or_default()),
             ("kind", self.kind.as_str().to_string()),
+            (
+                "content_kind",
+                self.content_kind
+                    .map(|kind| kind.as_str().to_string())
+                    .unwrap_or_default(),
+            ),
             ("source_kind", self.source_kind.to_string()),
             ("source_ref", self.source_ref.clone()),
             (
@@ -414,6 +422,7 @@ impl RecordObservationCommand {
             tracking_id: self.tracking_id.clone(),
             target_id: target_id.to_string(),
             kind: self.kind,
+            content_kind: self.content_kind,
             source_kind: self.source_kind,
             source_ref: self.source_ref.clone(),
             source_revision_id: self.source_revision_id.clone(),
@@ -495,6 +504,7 @@ mod tests {
             target: target("acme", "prod", Some("web")),
             delegation_id: None,
             kind: ObservationKind::Deployment,
+            content_kind: None,
             source_kind: "connector",
             source_ref: "acme/web#318".to_string(),
             source_revision_id: Some("rev-1".to_string()),

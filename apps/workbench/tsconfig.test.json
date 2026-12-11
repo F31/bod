@@ -39,6 +39,8 @@
     "src/settings.ts",
     "src/settings.test.ts",
     "src/material.ts",
-    "src/material.test.ts"
+    "src/material.test.ts",
+    "src/nodeops.ts",
+    "src/nodeops.test.ts"
   ]
 }

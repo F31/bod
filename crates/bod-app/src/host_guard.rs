@@ -105,6 +105,30 @@ impl HostPolicy {
         })
     }
 
+    /// 节点接入监听的独立策略：只认回环与实际字面地址，不接受任何浏览器 Origin。
+    ///
+    /// 节点客户端不是浏览器，Origin 一律应为空；带 Origin 的请求一律拒绝，
+    /// 防止把节点端口当成网页可读的 API。非回环接入仍受 ADR-0016 的显式白名单约束。
+    pub fn for_node_ingress(bound: &str) -> Result<Self, String> {
+        let (host, port) =
+            split_host_port(bound).ok_or_else(|| format!("节点监听地址缺少端口：{bound}"))?;
+        let mut allowed_hosts = vec![
+            format!("127.0.0.1:{port}"),
+            format!("localhost:{port}"),
+            format!("[::1]:{port}"),
+        ];
+        if !is_wildcard(host) {
+            let literal = format!("{}:{port}", host.to_ascii_lowercase());
+            if !allowed_hosts.contains(&literal) {
+                allowed_hosts.push(literal);
+            }
+        }
+        Ok(Self {
+            allowed_hosts,
+            allowed_origins: Vec::new(),
+        })
+    }
+
     /// 追加一个允许的 Origin。用于本地开发服务器（如 `http://localhost:5173`）。
     ///
     /// 开发来源不在默认白名单里：它只应在开发者显式调用时生效，不能让「本地起个

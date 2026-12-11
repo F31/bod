@@ -2,7 +2,8 @@
 //!
 //! 当前实现：
 //! - `verify --stage P0`：G-1 依赖方向守卫 + G-1b 前端依赖 + G-1c 工作台 DTO 漂移
-//!   + G-1d 手抄契约类型 + G-1e 桥接白名单 + G-1f 出口结论 + AGENTS.md 存在性校验。
+//!   + G-1d 手抄契约类型 + G-1e 桥接白名单 + G-1f 出口结论 + AGENTS.md 存在性校验
+//!   + `[contract]` 契约产物（docs/contracts/bod-execution-v1）一致性。
 //! - `workbench-dto [--check]`：从契约生成工作台 TypeScript 类型，或只查漂移。
 //! - `purpose-check [--check]`：校验数据用途清单并生成随版本报告，或只查报告漂移。
 //! - `migration-check`：校验全部迁移（D1 领域 + D2 队列）含必需表且不含破坏性 DDL。
@@ -23,6 +24,8 @@ mod archive_commit;
 mod archive_plan;
 mod archive_stage;
 mod bridge_guard;
+mod cli_write_guard;
+mod contract_check;
 mod cross_check;
 mod exit_guard;
 mod impact_sample;
@@ -271,6 +274,11 @@ fn verify_stage_p0(root: &Path) -> bool {
         ok = false;
     }
 
+    // G-1g：CLI 不得另开可写业务库（ADR-0011）。只剩已登记例外。
+    if !cli_write_guard::check(root) {
+        ok = false;
+    }
+
     // 任务 1.4：AGENTS.md 必须存在且声明当前切片与禁止行为。
     let agents = root.join("AGENTS.md");
     let agents_ok = match fs::read_to_string(&agents) {
@@ -293,6 +301,11 @@ fn verify_stage_p0(root: &Path) -> bool {
     };
     if agents_ok {
         println!("[AGENTS] PASS 当前切片与禁止行为已声明");
+    }
+
+    // 契约产物守卫：bod-execution/v1 的 schema 与 fixtures 必须齐备、可解析、对应固定。
+    if !contract_check::check(root) {
+        ok = false;
     }
 
     // G-50：验证索引全量、真实目标与断言。
@@ -710,6 +723,37 @@ const MIGRATION_TABLES: &[(&str, &[&str])] = &[
     ("062_delivery_rejections.sql", &["delivery_rejections"]),
     // 063 是 P2 任务 3.1：待决/接续的上下文引用前置（追加式，本版不参与判定）。
     ("063_delivery_context_refs.sql", &["delivery_context_refs"]),
+    // 064 是 ADR-0014：多主体会话的长期凭据（只存摘要，明文只显示一次）。
+    ("064_subject_credentials.sql", &["subject_credentials"]),
+    // 065 是 v16 2.6：观察证据的内容语义（侧表，追加式；主表不动）。
+    (
+        "065_delivery_observation_semantics.sql",
+        &["delivery_observation_semantics"],
+    ),
+    // 066 是 v16 2.6：客户签收回执（追加式，独立于内部接受）。
+    (
+        "066_delivery_acceptance_receipts.sql",
+        &["delivery_acceptance_receipts"],
+    ),
+    // 067 是 v16 2.5：附件字节的展示元数据与幂等登记（读权复用 059 的材料引用）。
+    ("067_material_attachments.sql", &["material_attachments"]),
+    // 068 是 v16 1.11①：委任登记时的项目 authority_epoch 快照。
+    (
+        "068_observation_delegation_authority.sql",
+        &["observation_delegation_authority"],
+    ),
+    // 069 是 PM02：显式依赖边（追加式；预览按边反向扩散）。
+    (
+        "069_impact_dependency_edges.sql",
+        &["impact_dependency_edges"],
+    ),
+    // 070 是 v16 1.4③：已导出副本登记（保留期 0 表示未定）。
+    (
+        "070_material_exported_copies.sql",
+        &["material_exported_copies"],
+    ),
+    // 071 是 v16 1.5③：备份保留期登记。
+    ("071_backup_retention.sql", &["backup_retention"]),
 ];
 
 fn inspect_migration_tables<'a>(sql: &str, required: &'a [&str]) -> (Vec<&'a str>, Vec<String>) {
@@ -845,8 +889,11 @@ serde = "1"
         && frontend_clean
         && bridge_guard::self_test()
         && exit_guard::self_test()
+        && cli_write_guard::self_test()
     {
-        println!("[self-test] PASS 违例被阻断且合规样例通过（含桥接与出口守卫的合规 + 各类漂移）");
+        println!(
+            "[self-test] PASS 违例被阻断且合规样例通过（含桥接、出口与 CLI 直写守卫的合规 + 各类漂移）"
+        );
         true
     } else {
         println!("[self-test] FAIL 守卫未能正确区分违例与合规样例");
@@ -1375,7 +1422,9 @@ fn reach_command(args: &[String]) -> ExitCode {
 
 fn print_help() {
     println!("usage: xtask <command> [options]");
-    println!("  verify --stage P0   G-1 依赖方向、桥接白名单、出口结论与 AGENTS.md 声明校验");
+    println!(
+        "  verify --stage P0   G-1 依赖方向、桥接白名单、出口结论、AGENTS.md 声明与契约产物校验"
+    );
     println!("  migration-check     全部迁移表覆盖与破坏性 DDL 检查");
     println!("  archive-plan CHANGE...  只读预览共享需求与串行顺序，不执行归档");
     println!(

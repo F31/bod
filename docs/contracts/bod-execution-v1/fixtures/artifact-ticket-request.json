@@ -1,0 +1,12 @@
+{
+  "message": "ArtifactTicketRequest",
+  "request_id": "req-20261210-0006",
+  "node_id": "node-builder-01",
+  "run_id": "run-0001",
+  "attempt": 1,
+  "generation": 3,
+  "name": "services/api/report.html",
+  "size": 20480,
+  "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "media_type": "text/html"
+}

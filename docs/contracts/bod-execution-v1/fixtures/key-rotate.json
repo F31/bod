@@ -1,0 +1,9 @@
+{
+  "message": "KeyRotate",
+  "request_id": "req-20261210-0008",
+  "node_id": "node-builder-01",
+  "old_key_id": "node-key-1",
+  "new_key_id": "node-key-2",
+  "new_public_key": "ed25519:gYoQEwbndIYqzpblLbmnKY5232fxijkHW3AasqFQA5Y=",
+  "proof": "ed25519:ivMxZ3ZHsZwlRg5BtR/VpBmUsLHqzvhsPozqoXlNjmLHk76mtzfqeTpMnDxiiGSr0meB+YJnRKzeXNck+wOSBA=="
+}

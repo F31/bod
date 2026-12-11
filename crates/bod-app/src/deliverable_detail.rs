@@ -80,6 +80,8 @@ pub struct DetailRows {
     /// 设备签署历史（任务 1.8 ①）。空表示这一条跟踪项还没有人从设备签过，
     /// 不表示「读不到」——读不到会以 `StageFactsError` 报 503。
     pub signoffs: Vec<crate::store::signoff::SignoffRecord>,
+    pub acceptance_receipts: Vec<crate::delivery_acceptance::AcceptanceReceiptRecord>,
+    pub attachments: Vec<crate::delivery_attachment::AttachmentRecord>,
 }
 
 // ---------------------------------------------------------------------------
@@ -112,6 +114,12 @@ pub struct TargetDetail {
     /// 用「最新那版签过了」覆盖「上一版也签过、但那版已作废」。
     #[serde(default)]
     pub signoffs: Vec<SignoffEntry>,
+    /// 客户签收回执，按签署时刻从早到晚。空数组表示没有回执，不表示内部接受。
+    #[serde(default)]
+    pub acceptance_receipts: Vec<crate::delivery_acceptance::AcceptanceReceiptView>,
+    /// 附件元数据，按上传时刻从早到晚。空数组表示没有附件，不表示读不到。
+    #[serde(default)]
+    pub attachments: Vec<crate::delivery_attachment::AttachmentView>,
 }
 
 /// 一条设备签署。`revision` 与 `artifact_digest` 是签署时看到的两个值，缺一不可：
@@ -314,6 +322,8 @@ pub fn project(
             facts_view,
             &sources.dispatches,
             &sources.signoffs,
+            &sources.acceptance_receipts,
+            &sources.attachments,
             current_revision,
         ));
         visible_ids.push(view.target.target_id.as_str());
@@ -347,6 +357,8 @@ fn target_detail(
     facts: Option<&TargetFactsView>,
     dispatches: &[DispatchRecord],
     signoffs: &[crate::store::signoff::SignoffRecord],
+    acceptance_receipts: &[crate::delivery_acceptance::AcceptanceReceiptRecord],
+    attachments: &[crate::delivery_attachment::AttachmentRecord],
     current_revision: u64,
 ) -> TargetDetail {
     let target = TargetRef {
@@ -436,6 +448,16 @@ fn target_detail(
                 }),
         },
         signoffs: target_signoffs,
+        acceptance_receipts: acceptance_receipts
+            .iter()
+            .filter(|record| record.target_id == view.target.target_id)
+            .map(crate::delivery_acceptance::AcceptanceReceiptRecord::view)
+            .collect(),
+        attachments: attachments
+            .iter()
+            .filter(|record| record.target_id == view.target.target_id)
+            .map(crate::delivery_attachment::AttachmentRecord::view)
+            .collect(),
     }
 }
 

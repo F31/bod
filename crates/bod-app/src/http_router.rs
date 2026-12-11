@@ -27,6 +27,7 @@ use std::net::TcpStream;
 pub enum Method {
     Get,
     Post,
+    Put,
     Patch,
     Delete,
 }
@@ -36,6 +37,7 @@ impl Method {
         match text {
             "GET" => Some(Self::Get),
             "POST" => Some(Self::Post),
+            "PUT" => Some(Self::Put),
             "PATCH" => Some(Self::Patch),
             "DELETE" => Some(Self::Delete),
             _ => None,
@@ -46,10 +48,18 @@ impl Method {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Put => "PUT",
             Self::Patch => "PATCH",
             Self::Delete => "DELETE",
         }
     }
+}
+
+/// 已认证的主体。只由传输层在验过主体令牌后构造；handler 只读，不自行解析。
+#[derive(Debug, Clone)]
+pub struct AuthenticatedSubject {
+    pub company_id: String,
+    pub principal: crate::authorization::Principal,
 }
 
 /// 一条 HTTP 请求的原始数据。由传输层解析后交给本层，本层不再回头读 socket。
@@ -59,6 +69,8 @@ pub struct Request {
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// 原始字节；上传通道不能把二进制丢给 UTF-8 有损转换。
+    pub body_bytes: Vec<u8>,
 }
 
 impl Request {
@@ -68,6 +80,7 @@ impl Request {
             path: path.to_string(),
             headers: Vec::new(),
             body: String::new(),
+            body_bytes: Vec::new(),
         }
     }
 
@@ -79,6 +92,7 @@ impl Request {
 
     pub fn with_body(mut self, body: &str) -> Self {
         self.body = body.to_string();
+        self.body_bytes = body.as_bytes().to_vec();
         self
     }
 
@@ -142,6 +156,9 @@ pub enum Auth {
     /// 需要 `Authorization: Bearer <会话密钥>`，**分发前统一校验**。
     /// 携带该端点被拒时返回的错误码，拒绝发生在 handler 之前。
     Bearer(&'static str),
+    /// 只接受宿主会话密钥（本机 OS 身份），不接受主体令牌。
+    /// 用于「凭据管理」这类本地管理动作：凭据主体不能自我签发或撤销别人。
+    LocalAdmin(&'static str),
     /// 由 handler 自行校验，携带 handler 会使用的拒绝码。
     /// 令牌可能不在 `Authorization` 头里（握手用请求体字段，事件流要额外拒绝查询串令牌），
     /// 所以这一档必须在 `note` 里写清令牌位置与额外规则。
@@ -155,19 +172,20 @@ impl Auth {
     pub fn label(self) -> &'static str {
         match self {
             Self::Bearer(_) => "bearer",
+            Self::LocalAdmin(_) => "local_admin",
             Self::InHandler(_) => "in_handler",
             Self::Public => "public",
         }
     }
 
     fn requires_bearer(self) -> bool {
-        matches!(self, Self::Bearer(_))
+        matches!(self, Self::Bearer(_) | Self::LocalAdmin(_))
     }
 
     /// 被拒时对外返回的稳定错误码；`Public` 不会被拒，返回 `None`。
     fn denied_code(self) -> Option<&'static str> {
         match self {
-            Self::Bearer(code) | Self::InHandler(code) => Some(code),
+            Self::Bearer(code) | Self::LocalAdmin(code) | Self::InHandler(code) => Some(code),
             Self::Public => None,
         }
     }
@@ -179,6 +197,8 @@ pub struct EndpointRequest {
     pub request: Request,
     /// 路径参数，顺序与 pattern 中 `{name}` 出现顺序一致。
     pub params: Vec<(&'static str, String)>,
+    /// 传输层已认证的主体（主体令牌）。`None` 表示走宿主会话密钥（本机 OS 身份）。
+    pub subject: Option<AuthenticatedSubject>,
 }
 
 impl EndpointRequest {
@@ -226,6 +246,13 @@ pub enum Reply {
     /// 把连接交给 handler 独占（SSE 长连接）。分发方负责放到独立线程执行，
     /// 否则一个长连接会把健康检查与停止请求堵在队列里。
     Upgrade { handle: UpgradeHandle },
+    /// 非 JSON 字节响应（节点上下文包、制品上传回执）。头由 handler 给出。
+    Bytes {
+        status: u16,
+        content_type: &'static str,
+        headers: Vec<(&'static str, String)>,
+        body: Vec<u8>,
+    },
 }
 
 impl Reply {
@@ -239,6 +266,20 @@ impl Reply {
 
     pub fn upgrade(handle: UpgradeHandle) -> Self {
         Self::Upgrade { handle }
+    }
+
+    pub fn bytes(
+        status: u16,
+        content_type: &'static str,
+        headers: Vec<(&'static str, String)>,
+        body: Vec<u8>,
+    ) -> Self {
+        Self::Bytes {
+            status,
+            content_type,
+            headers,
+            body,
+        }
     }
 }
 
@@ -558,7 +599,14 @@ pub(crate) fn token_eq(left: &str, right: &str) -> bool {
 ///
 /// **鉴权在校验 handler 之前**，且顺序本身有意义：非法请求不进入业务逻辑。
 /// `bearer` 是当前服务器的会话密钥，由传输层传入——本层不持有秘密。
-pub fn dispatch<S>(routes: &[Route<S>], state: &S, bearer: &str, request: Request) -> Outcome {
+pub fn dispatch<S>(
+    routes: &[Route<S>],
+    state: &S,
+    bearer: &str,
+    subject: Option<AuthenticatedSubject>,
+    session_auth_allowed: bool,
+    request: Request,
+) -> Outcome {
     let matched = match match_route(routes, &request) {
         Match::Found { route, params } => (route, params),
         Match::MethodMismatch => return Outcome::MethodNotAllowed,
@@ -568,13 +616,31 @@ pub fn dispatch<S>(routes: &[Route<S>], state: &S, bearer: &str, request: Reques
 
     if route.auth.requires_bearer() {
         let presented = request.bearer_token().unwrap_or_default();
-        if !token_eq(presented, bearer) {
+        let denied = || {
             // `requires_bearer` 为真时 `denied_code` 必为 `Some`，回退值只为避免 panic。
-            return Outcome::Unauthorized(route.auth.denied_code().unwrap_or("BOD_UNAUTHORIZED"));
+            Outcome::Unauthorized(route.auth.denied_code().unwrap_or("BOD_UNAUTHORIZED"))
+        };
+        match route.auth {
+            // 本地管理动作只认宿主会话密钥：主体令牌即使有效也不放行。
+            Auth::LocalAdmin(_) => {
+                if subject.is_some() || !token_eq(presented, bearer) {
+                    return denied();
+                }
+            }
+            // 普通 Bearer：有效主体令牌直接放行；凭据存在后不再接受纯会话密钥。
+            _ => {
+                if subject.is_none() && (!session_auth_allowed || !token_eq(presented, bearer)) {
+                    return denied();
+                }
+            }
         }
     }
 
-    let endpoint = EndpointRequest { request, params };
+    let endpoint = EndpointRequest {
+        request,
+        params,
+        subject,
+    };
     match (route.handler)(state, endpoint) {
         Ok(reply) => Outcome::Reply(reply),
         Err(err) => Outcome::Failed(err),
@@ -772,7 +838,7 @@ mod tests {
             "GET 静态路径被 POST 占用时，不得回落成查 id=imports"
         );
         assert!(matches!(
-            dispatch(&routes, &(), "secret", request),
+            dispatch(&routes, &(), "secret", None, true, request),
             Outcome::MethodNotAllowed
         ));
     }
@@ -859,7 +925,7 @@ mod tests {
         let routes = routes();
         let request = Request::new("GET", "/_bod/events");
         assert!(matches!(
-            dispatch(&routes, &(), "secret", request),
+            dispatch(&routes, &(), "secret", None, true, request),
             Outcome::Unauthorized(_)
         ));
     }
@@ -870,7 +936,7 @@ mod tests {
         let request =
             Request::new("GET", "/_bod/events").with_header("Authorization", "Bearer nope");
         assert!(matches!(
-            dispatch(&routes, &(), "secret", request),
+            dispatch(&routes, &(), "secret", None, true, request),
             Outcome::Unauthorized(_)
         ));
     }
@@ -881,7 +947,86 @@ mod tests {
         let request =
             Request::new("GET", "/_bod/events").with_header("Authorization", "Bearer secret");
         assert!(matches!(
-            dispatch(&routes, &(), "secret", request),
+            dispatch(&routes, &(), "secret", None, true, request),
+            Outcome::Reply(_)
+        ));
+    }
+
+    fn subject(principal: &str) -> AuthenticatedSubject {
+        AuthenticatedSubject {
+            company_id: "company-1".to_string(),
+            principal: crate::authorization::Principal {
+                id: bod_core::DomainId::new(principal),
+                kind: bod_core::PrincipalKind::User,
+                claimed_roles: Vec::new(),
+            },
+        }
+    }
+
+    /// 本地管理动作只认宿主会话密钥：有效主体令牌也不能签发/撤销。
+    #[test]
+    fn local_admin_rejects_a_valid_subject_token() {
+        let routes = vec![route_of(
+            Method::Get,
+            "/admin",
+            Auth::LocalAdmin("BOD_ADMIN_DENIED"),
+            "本地管理",
+        )];
+        let request = Request::new("GET", "/admin").with_header("Authorization", "Bearer secret");
+        assert!(matches!(
+            dispatch(
+                &routes,
+                &(),
+                "secret",
+                Some(subject("user-a")),
+                true,
+                request
+            ),
+            Outcome::Unauthorized(_)
+        ));
+    }
+
+    /// 凭据存在后，普通 Bearer 不再接受纯会话密钥；本地管理仍接受（否则会被锁死）。
+    #[test]
+    fn session_key_is_rejected_on_bearer_but_accepted_on_local_admin() {
+        let bearer = vec![route_of(Method::Get, "/p", Auth::Bearer("BOD_X"), "普通")];
+        let request = Request::new("GET", "/p").with_header("Authorization", "Bearer secret");
+        assert!(matches!(
+            dispatch(&bearer, &(), "secret", None, false, request.clone()),
+            Outcome::Unauthorized(_)
+        ));
+        assert!(matches!(
+            dispatch(&bearer, &(), "secret", None, true, request),
+            Outcome::Reply(_)
+        ));
+
+        let admin = vec![route_of(
+            Method::Get,
+            "/admin",
+            Auth::LocalAdmin("BOD_ADMIN_DENIED"),
+            "本地管理",
+        )];
+        let request = Request::new("GET", "/admin").with_header("Authorization", "Bearer secret");
+        assert!(matches!(
+            dispatch(&admin, &(), "secret", None, false, request),
+            Outcome::Reply(_)
+        ));
+    }
+
+    /// 主体令牌一旦由传输层验证，就不再需要用会话密钥过 Bearer 检查。
+    #[test]
+    fn bearer_accepts_an_authenticated_subject() {
+        let routes = vec![route_of(Method::Get, "/p", Auth::Bearer("BOD_X"), "普通")];
+        let request = Request::new("GET", "/p");
+        assert!(matches!(
+            dispatch(
+                &routes,
+                &(),
+                "secret",
+                Some(subject("user-a")),
+                false,
+                request
+            ),
             Outcome::Reply(_)
         ));
     }
@@ -892,7 +1037,7 @@ mod tests {
         let routes = routes();
         let request = Request::new("GET", "/_bod/health");
         assert!(matches!(
-            dispatch(&routes, &(), "secret", request),
+            dispatch(&routes, &(), "secret", None, true, request),
             Outcome::Reply(_)
         ));
     }
@@ -923,7 +1068,7 @@ mod tests {
             handler: spy,
         }];
         let request = Request::new("GET", "/protected");
-        let outcome = dispatch(&routes, &(), "secret", request);
+        let outcome = dispatch(&routes, &(), "secret", None, true, request);
         assert!(matches!(outcome, Outcome::Unauthorized(_)));
         assert_eq!(CALLS.load(Ordering::SeqCst), 0, "handler 不得被调用");
     }
@@ -934,7 +1079,7 @@ mod tests {
         let request = Request::new("GET", "/_bod/events?token=secret");
         assert!(request.has_query_token());
         assert!(matches!(
-            dispatch(&routes, &(), "secret", request),
+            dispatch(&routes, &(), "secret", None, true, request),
             Outcome::Unauthorized(_)
         ));
     }
@@ -1010,7 +1155,7 @@ mod tests {
         assert_eq!(Method::parse("POST"), Some(Method::Post));
         assert_eq!(Method::parse("PATCH"), Some(Method::Patch));
         assert_eq!(Method::parse("DELETE"), Some(Method::Delete));
-        assert_eq!(Method::parse("PUT"), None);
+        assert_eq!(Method::parse("PUT"), Some(Method::Put));
         assert_eq!(Method::parse("get"), None, "方法区分大小写");
     }
 

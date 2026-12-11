@@ -154,6 +154,28 @@ pub trait TrackingRead: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// 到期复核（只读）。默认 `None`：未装配就是 404，不返回空复核。
+    fn retention_review(
+        &self,
+        _company_id: &str,
+        _principal: &crate::authorization::Principal,
+        _now_ms: i64,
+    ) -> Result<Option<crate::retention_review::RetentionReviewView>, StageFactsError> {
+        Ok(None)
+    }
+
+    /// PM02 影响预览（只读）。默认 `None`：未装配就是 404，不给空影响面。
+    fn impact_preview(
+        &self,
+        _company_id: &str,
+        _project_id: &str,
+        _work_package_revision: &str,
+        _compare_to: Option<&str>,
+        _principal: &crate::authorization::Principal,
+    ) -> Result<Option<crate::impact_preview::ImpactPreviewView>, StageFactsError> {
+        Ok(None)
+    }
+
     /// 缺少实现时拒绝，不能退回公司级接续视图。
     fn project_resume(
         &self,
@@ -162,6 +184,16 @@ pub trait TrackingRead: Send + Sync {
         _principal: &crate::authorization::Principal,
     ) -> Result<ProjectResumeRead, StageFactsError> {
         Ok(ProjectResumeRead::NotFound)
+    }
+    /// 读管理委任（P2 4.4）。默认 `None`：测试替身不必实现，真实宿主未装配时按 404。
+    fn management_scope_view(
+        &self,
+        _company_id: &str,
+        _principal: &crate::authorization::Principal,
+        _scope: &crate::manager_transfer::ManagementScope,
+        _at: &str,
+    ) -> Result<Option<crate::management_api::ManagementScopeView>, StageFactsError> {
+        Ok(None)
     }
 
     // 材料处置（1.4 / 1.5）。默认实现都是「查过、没有」而不是空章：
@@ -217,6 +249,33 @@ pub trait TrackingRead: Send + Sync {
     > {
         Ok((true, None))
     }
+    /// 读一条主体凭据（不含明文，只含摘要与状态）。
+    fn subject_credential(
+        &self,
+        company_id: &str,
+        credential_id: &str,
+    ) -> Result<Option<crate::subject_credential::CredentialRow>, StageFactsError>;
+
+    /// 列本公司的全部主体凭据（`credential` 明文永不出现）。
+    fn subject_credentials(
+        &self,
+        company_id: &str,
+    ) -> Result<Vec<crate::subject_credential::CredentialRow>, StageFactsError>;
+
+    /// 有效凭据数。用于「有凭据即关闭 OS 身份回退」的机械开关。
+    fn active_subject_credential_count(
+        &self,
+        company_id: &str,
+        now_ms: i64,
+    ) -> Result<i64, StageFactsError>;
+
+    /// 用长期凭据换令牌前的校验；失败一律 `None`（不区分不存在/过期/已撤销）。
+    fn authenticate_subject_credential(
+        &self,
+        company_id: &str,
+        presented: &str,
+        now_ms: i64,
+    ) -> Result<Option<crate::subject_credential::CredentialRow>, StageFactsError>;
 }
 
 /// 产品写端口：handler 是 `&HostServer`，实现用 Mutex 给出 `&mut SqliteStore`。
@@ -245,6 +304,30 @@ pub trait TrackingWrite: Send + Sync {
         now_ms: i64,
     ) -> Result<crate::delivery_observation::RecordObservationOutcome, crate::store::StoreError>;
 
+    /// 登记一条客户签收回执（独立于内部接受与覆盖判定）。
+    fn record_acceptance_receipt(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_acceptance::AcceptanceReceiptCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_acceptance::AcceptanceReceiptOutcome, crate::store::StoreError>;
+
+    /// 登记显式依赖边（PM02）。
+    fn register_impact_edge(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::impact_edges::ImpactEdgeCommand,
+        now_ms: i64,
+    ) -> Result<crate::impact_edges::ImpactEdgeOutcome, crate::store::StoreError>;
+
+    /// 登记附件引用（字节已在 CAS；复用材料读权）。
+    fn register_attachment(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_attachment::AttachmentCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_attachment::AttachmentOutcome, crate::store::StoreError>;
+
     /// 核对目标的当前事实（功能开关状态、受影响人群是否已知）。
     ///
     /// 与 `record_observation` 并列而不是它的一个观察类别：观察追加历史行，
@@ -265,6 +348,79 @@ pub trait TrackingWrite: Send + Sync {
         &self,
         row: &crate::store::signoff::NewSignoff<'_>,
     ) -> Result<(), crate::store::StoreError>;
+
+    /// 登记本地文件渠道（`bod channel register` 的宿主入口）。
+    ///
+    /// 渠道身份是**打开目录读到的 volume/file**，不是调用方给的路径字符串：
+    /// 观测由宿主现场 `DirectoryObservation::capture` 采集后交下来。
+    fn register_file_channel(
+        &self,
+        command: &crate::file_upload_channel::FileChannelCommand<'_>,
+        observation: &crate::repository_identity::DirectoryObservation,
+    ) -> Result<crate::file_upload_channel::FileChannelMutation, crate::store::StoreError>;
+
+    /// 撤销本地文件渠道（`bod channel revoke` 的宿主入口）。只按 id 停用，不动目录。
+    fn revoke_file_channel(
+        &self,
+        command: &crate::file_upload_channel::FileChannelCommand<'_>,
+    ) -> Result<crate::file_upload_channel::FileChannelMutation, crate::store::StoreError>;
+
+    /// 判一次计算档位并在同一事务里写入（`bod tier decide` 的宿主入口）。
+    ///
+    /// `company_id` 与 `actor` 由装配时定，不接受命令自报（ADR-0007/0011）。
+    fn decide_tier(
+        &self,
+        command: &crate::tier_command::TierCommand,
+        company_id: &str,
+        actor: &crate::authorization::Principal,
+        now_ms: i64,
+    ) -> Result<crate::tier_command::TierDecisionReport, crate::tier_command::TierCommandError>;
+
+    /// 装配 → 研判 → 规划 → 提交一次协调改组（`bod coordination regroup` 的宿主入口）。
+    ///
+    /// 公司/主体由装配时定，命令不接受自报；结论从同一事务写下的运行记录回读。
+    fn regroup_coordination(
+        &self,
+        command: &crate::coordination_command::RegroupCommand,
+        company_id: &str,
+        actor: &crate::authorization::Principal,
+        now_ms: i64,
+    ) -> Result<
+        crate::coordination_command::RegroupReport,
+        crate::coordination_command::RegroupCommandError,
+    >;
+
+    /// 签发一条主体凭据（明文只返回一次）。
+    fn issue_subject_credential(
+        &self,
+        command: &crate::subject_credential::IssueCommand,
+        actor: &DeliveryActor,
+        now_ms: i64,
+    ) -> Result<
+        crate::subject_credential::IssuedCredential,
+        crate::subject_credential::CredentialError,
+    >;
+
+    /// 撤销一条主体凭据（幂等：已撤销返回当前视图）。
+    fn revoke_subject_credential(
+        &self,
+        command: &crate::subject_credential::RevokeCommand,
+        actor: &DeliveryActor,
+        now_ms: i64,
+    ) -> Result<crate::subject_credential::CredentialView, crate::subject_credential::CredentialError>;
+
+    /// 执行一次仓库命令（`bod repository ...` 的宿主入口）。
+    ///
+    /// 17 个操作都落库（检查命令写不可变检查行），因此全部经宿主；
+    /// 观察由宿主采集，CAS 根由宿主提供，CLI 不接触业务库。
+    fn repository_command(
+        &self,
+        request: &crate::repository_host::RepositoryCommandRequest,
+        actor: &crate::authorization::Principal,
+        company_id: &str,
+        cas_root: &std::path::Path,
+        now_ms: i64,
+    ) -> Result<String, String>;
 
     fn create_draft(
         &self,
@@ -410,6 +566,45 @@ pub trait TrackingWrite: Send + Sync {
         now_ms: i64,
     ) -> Result<i64, crate::store::StoreError>;
 
+    /// 任命负责人（P2 4.4）。`ManageScope` 与写入都在宿主；请求不含 epoch。
+    fn appoint_manager(
+        &self,
+        company_id: &str,
+        actor: &crate::authorization::Principal,
+        request: &crate::management_api::AppointManagerRequest,
+        now_ms: i64,
+    ) -> Result<
+        crate::management_api::ManagementAppointmentView,
+        crate::management_api::ManagementError,
+    >;
+
+    /// 撤任负责人（P2 4.4）。带期望版本；撤任递增 epoch，旧票当场失效。
+    fn revoke_manager(
+        &self,
+        company_id: &str,
+        actor: &crate::authorization::Principal,
+        appointment_id: &str,
+        request: &crate::management_api::RevokeManagerRequest,
+        now_ms: i64,
+    ) -> Result<
+        crate::management_api::ManagementAppointmentView,
+        crate::management_api::ManagementError,
+    >;
+
+    /// 设置备份保留期（公司管理者；备份本身不改写）。
+    fn set_backup_retention(
+        &self,
+        command: &crate::material_disposal::BackupRetentionCommand,
+        now_ms: i64,
+    ) -> Result<crate::material_disposal_api::BackupRetentionView, crate::store::StoreError>;
+
+    /// 登记一份已导出副本（材料事实源；不声称删除外部副本）。
+    fn record_exported_copy(
+        &self,
+        command: &crate::material_disposal::ExportedCopyCommand,
+        now_ms: i64,
+    ) -> Result<crate::material_disposal_api::ExportedCopyView, crate::store::StoreError>;
+
     /// 材料处置三动作共用一个写入口。删除门禁在库层事务内重算，这里不预判。
     fn dispose_material(
         &self,
@@ -427,6 +622,56 @@ pub trait TrackingWrite: Send + Sync {
 }
 
 impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
+    fn appoint_manager(
+        &self,
+        company_id: &str,
+        actor: &crate::authorization::Principal,
+        request: &crate::management_api::AppointManagerRequest,
+        now_ms: i64,
+    ) -> Result<
+        crate::management_api::ManagementAppointmentView,
+        crate::management_api::ManagementError,
+    > {
+        self.with_store_mut_typed(
+            |store| crate::management_api::appoint(store, company_id, actor, request, now_ms),
+            || crate::management_api::ManagementError {
+                status: 503,
+                code: "BOD_FACTS_UNAVAILABLE",
+                message: "写连接互斥量中毒：上一次持锁期间发生 panic".to_string(),
+            },
+        )
+    }
+
+    fn revoke_manager(
+        &self,
+        company_id: &str,
+        actor: &crate::authorization::Principal,
+        appointment_id: &str,
+        request: &crate::management_api::RevokeManagerRequest,
+        now_ms: i64,
+    ) -> Result<
+        crate::management_api::ManagementAppointmentView,
+        crate::management_api::ManagementError,
+    > {
+        self.with_store_mut_typed(
+            |store| {
+                crate::management_api::revoke(
+                    store,
+                    company_id,
+                    actor,
+                    appointment_id,
+                    request,
+                    now_ms,
+                )
+            },
+            || crate::management_api::ManagementError {
+                status: 503,
+                code: "BOD_FACTS_UNAVAILABLE",
+                message: "写连接互斥量中毒：上一次持锁期间发生 panic".to_string(),
+            },
+        )
+    }
+
     fn import_source(
         &self,
         actor: &crate::authorization::Principal,
@@ -461,6 +706,40 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
         })
     }
 
+    fn record_acceptance_receipt(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_acceptance::AcceptanceReceiptCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_acceptance::AcceptanceReceiptOutcome, crate::store::StoreError>
+    {
+        self.with_store_mut(|store| {
+            crate::delivery_write::record_acceptance_receipt(store, actor, command, now_ms)
+        })
+    }
+
+    fn register_attachment(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::delivery_attachment::AttachmentCommand,
+        now_ms: i64,
+    ) -> Result<crate::delivery_attachment::AttachmentOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::register_attachment(store, actor, command, now_ms)
+        })
+    }
+
+    fn register_impact_edge(
+        &self,
+        actor: &crate::authorization::Principal,
+        command: &crate::impact_edges::ImpactEdgeCommand,
+        now_ms: i64,
+    ) -> Result<crate::impact_edges::ImpactEdgeOutcome, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::delivery_write::register_impact_edge(store, actor, command, now_ms)
+        })
+    }
+
     fn record_target_facts(
         &self,
         actor: &crate::authorization::Principal,
@@ -478,6 +757,113 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
         row: &crate::store::signoff::NewSignoff<'_>,
     ) -> Result<(), crate::store::StoreError> {
         self.with_store_mut(|store| store.record_signoff(row))
+    }
+
+    fn register_file_channel(
+        &self,
+        command: &crate::file_upload_channel::FileChannelCommand<'_>,
+        observation: &crate::repository_identity::DirectoryObservation,
+    ) -> Result<crate::file_upload_channel::FileChannelMutation, crate::store::StoreError> {
+        self.with_store_mut(|store| store.register_file_upload_channel(command, observation))
+    }
+
+    fn revoke_file_channel(
+        &self,
+        command: &crate::file_upload_channel::FileChannelCommand<'_>,
+    ) -> Result<crate::file_upload_channel::FileChannelMutation, crate::store::StoreError> {
+        self.with_store_mut(|store| store.revoke_file_upload_channel(command))
+    }
+
+    fn decide_tier(
+        &self,
+        command: &crate::tier_command::TierCommand,
+        company_id: &str,
+        actor: &crate::authorization::Principal,
+        now_ms: i64,
+    ) -> Result<crate::tier_command::TierDecisionReport, crate::tier_command::TierCommandError>
+    {
+        self.with_store_mut_typed(
+            |store| {
+                crate::tier_command::decide(store, command, company_id, actor.id.as_str(), now_ms)
+            },
+            || crate::tier_command::TierCommandError {
+                status: 503,
+                code: "BOD_FACTS_UNAVAILABLE",
+                message: "写连接互斥量中毒：上一次持锁期间发生 panic".to_string(),
+            },
+        )
+    }
+
+    fn regroup_coordination(
+        &self,
+        command: &crate::coordination_command::RegroupCommand,
+        company_id: &str,
+        actor: &crate::authorization::Principal,
+        now_ms: i64,
+    ) -> Result<
+        crate::coordination_command::RegroupReport,
+        crate::coordination_command::RegroupCommandError,
+    > {
+        self.with_store_mut_typed(
+            |store| {
+                crate::coordination_command::regroup(
+                    store,
+                    command,
+                    company_id,
+                    actor.id.as_str(),
+                    now_ms,
+                )
+            },
+            || crate::coordination_command::RegroupCommandError {
+                status: 503,
+                code: "BOD_FACTS_UNAVAILABLE",
+                message: "写连接互斥量中毒：上一次持锁期间发生 panic".to_string(),
+            },
+        )
+    }
+
+    fn issue_subject_credential(
+        &self,
+        command: &crate::subject_credential::IssueCommand,
+        actor: &DeliveryActor,
+        now_ms: i64,
+    ) -> Result<
+        crate::subject_credential::IssuedCredential,
+        crate::subject_credential::CredentialError,
+    > {
+        self.with_store_mut_typed(
+            |store| {
+                crate::subject_credential::issue(
+                    store,
+                    command,
+                    &actor.company_id,
+                    actor.principal.id.as_str(),
+                    now_ms,
+                )
+            },
+            || crate::subject_credential::CredentialError {
+                status: 503,
+                code: "CREDENTIAL_UNAVAILABLE",
+                message: "写连接互斥量中毒：上一次持锁期间发生 panic".to_string(),
+            },
+        )
+    }
+
+    fn revoke_subject_credential(
+        &self,
+        command: &crate::subject_credential::RevokeCommand,
+        actor: &DeliveryActor,
+        now_ms: i64,
+    ) -> Result<crate::subject_credential::CredentialView, crate::subject_credential::CredentialError>
+    {
+        self.with_store_mut_typed(
+            |store| crate::subject_credential::revoke(store, command, &actor.company_id, now_ms),
+            || crate::subject_credential::CredentialError {
+                status: 503,
+                code: "CREDENTIAL_UNAVAILABLE",
+                message: "写连接互斥量中毒：上一次持锁期间发生 panic".to_string(),
+            },
+        )
     }
 
     fn create_draft(
@@ -672,6 +1058,26 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
         self.with_store_mut(|store| store.record_write_rejection(event, now_ms))
     }
 
+    fn record_exported_copy(
+        &self,
+        command: &crate::material_disposal::ExportedCopyCommand,
+        now_ms: i64,
+    ) -> Result<crate::material_disposal_api::ExportedCopyView, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::store::material_disposal::record_exported_copy(store, command, now_ms)
+        })
+    }
+
+    fn set_backup_retention(
+        &self,
+        command: &crate::material_disposal::BackupRetentionCommand,
+        now_ms: i64,
+    ) -> Result<crate::material_disposal_api::BackupRetentionView, crate::store::StoreError> {
+        self.with_store_mut(|store| {
+            crate::store::material_disposal::set_backup_retention(store, command, now_ms)
+        })
+    }
+
     fn dispose_material(
         &self,
         action: crate::material_disposal::DisposalAction,
@@ -707,6 +1113,22 @@ impl TrackingWrite for crate::store::read_port::StoreTrackingRead {
             uow.commit()?;
             Ok(outcome)
         })
+    }
+
+    fn repository_command(
+        &self,
+        request: &crate::repository_host::RepositoryCommandRequest,
+        actor: &crate::authorization::Principal,
+        company_id: &str,
+        cas_root: &std::path::Path,
+        now_ms: i64,
+    ) -> Result<String, String> {
+        self.with_store_mut_typed(
+            |store| {
+                crate::repository_host::execute(store, request, actor, company_id, cas_root, now_ms)
+            },
+            || "BOD_REPOSITORY_UNAVAILABLE：写连接互斥量中毒".to_string(),
+        )
     }
 }
 
@@ -919,7 +1341,9 @@ fn submit_workbench_assignment(
         ASSIGNMENT_TYPE_NOT_OPEN, AssignmentFormKind, assignment_write_open,
     };
 
-    let (actor, writer, reader) = write_ports(server)?;
+    let (actor_owned, writer, reader) = write_ports(server, &endpoint)?;
+
+    let actor = &actor_owned;
     let body: WorkbenchAssignmentRequest = parse_json(&endpoint)?;
     if !assignment_write_open(body.kind) {
         return Err(RouteError::new(422, ASSIGNMENT_TYPE_NOT_OPEN));
@@ -1242,7 +1666,9 @@ fn submit_workbench_decision(
     use crate::delivery_tracking::ObservationKind;
     use crate::workbench_ia::decision_revision;
 
-    let (actor, writer, reader) = write_ports(server)?;
+    let (actor_owned, writer, reader) = write_ports(server, &endpoint)?;
+
+    let actor = &actor_owned;
     let decision_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?;
@@ -1319,6 +1745,7 @@ fn submit_workbench_decision(
                 },
                 delegation_id: None,
                 kind,
+                content_kind: None,
                 source_kind: crate::delivery_observation::default_source_kind(kind),
                 source_ref: format!("workbench-decision:{decision_id}"),
                 source_revision_id: None,
@@ -1441,6 +1868,7 @@ fn evaluate_read(
         // （`restricted=true`）——空串会被读成「没采到」，那是另一个意思。
         for stamp in view.evidence.iter_mut() {
             stamp.source = RESTRICTED_EVIDENCE_SOURCE.to_string();
+            stamp.content_kind = None;
             stamp.observed_at = String::new();
             stamp.restricted = true;
         }
@@ -1475,13 +1903,12 @@ fn write_surface_entries(server: &HostServer) -> Vec<&'static str> {
     }
 }
 
-fn write_ports(
-    server: &HostServer,
-) -> Result<(&DeliveryActor, &dyn TrackingWrite, &dyn TrackingRead), RouteError> {
+fn write_ports<'a>(
+    server: &'a HostServer,
+    endpoint: &EndpointRequest,
+) -> Result<(DeliveryActor, &'a dyn TrackingWrite, &'a dyn TrackingRead), RouteError> {
     use crate::authorization::RecordRejection;
-    let actor = server
-        .delivery_actor()
-        .ok_or_else(|| deny(RecordRejection::ApiDenied))?;
+    let actor = acting_actor(server, endpoint)?;
     let writer = server
         .tracking_write()
         .ok_or_else(|| deny(RecordRejection::ApiDenied))?;
@@ -1489,6 +1916,36 @@ fn write_ports(
         .tracking_read()
         .ok_or_else(|| deny(RecordRejection::ApiDenied))?;
     Ok((actor, writer, reader))
+}
+
+fn read_ports<'a>(
+    server: &'a HostServer,
+    endpoint: &EndpointRequest,
+) -> Result<(DeliveryActor, &'a dyn TrackingRead), RouteError> {
+    use crate::authorization::RecordRejection;
+    let actor = acting_actor(server, endpoint)?;
+    let reader = server
+        .tracking_read()
+        .ok_or_else(|| deny(RecordRejection::ApiDenied))?;
+    Ok((actor, reader))
+}
+
+/// 本次请求的主体：有效主体令牌优先，否则用宿主装配时的 OS 身份。
+fn acting_actor(
+    server: &HostServer,
+    endpoint: &EndpointRequest,
+) -> Result<DeliveryActor, RouteError> {
+    use crate::authorization::RecordRejection;
+    match &endpoint.subject {
+        Some(subject) => Ok(DeliveryActor {
+            company_id: subject.company_id.clone(),
+            principal: subject.principal.clone(),
+        }),
+        None => server
+            .delivery_actor()
+            .cloned()
+            .ok_or_else(|| deny(RecordRejection::ApiDenied)),
+    }
 }
 
 fn parse_json<T: DeserializeOwned>(endpoint: &EndpointRequest) -> Result<T, RouteError> {
@@ -1637,7 +2094,18 @@ pub(crate) fn write_failed(err: crate::store::StoreError) -> RouteError {
             crate::file_upload_channel::FileUploadError::UnknownNoResend
             | crate::file_upload_channel::FileUploadError::DestConflict,
         ) => RouteError::new(409, err.as_code().unwrap_or("BOD_CONFLICT")),
-        StoreError::Delivery(DeliveryError::TrackingNotFound(_)) => deny(RecordRejection::NotFound),
+        StoreError::Delivery(DeliveryError::TrackingNotFound(_))
+        | StoreError::Delivery(DeliveryError::TargetNotFound { .. }) => {
+            deny(RecordRejection::NotFound)
+        }
+        StoreError::Delivery(DeliveryError::AttachmentAlreadyRegistered(_)) => {
+            RouteError::new(409, "DELIVERY_ATTACHMENT_ALREADY_REGISTERED")
+        }
+        StoreError::Delivery(DeliveryError::AcceptanceArtifactMismatch { .. }) => RouteError::new(
+            409,
+            err.as_code()
+                .unwrap_or("CUSTOMER_ACCEPTANCE_ARTIFACT_MISMATCH"),
+        ),
         // 管理权被拒是 403，不是 422：这份权限说的是「你是谁」，改请求改不出来。
         // 放进兜底的 `as_code → 422` 会让「没有管理权」看起来像「参数写错了」。
         StoreError::Membership(crate::membership::MembershipError::Denied)
@@ -1676,7 +2144,8 @@ fn draft_status_of(status: &str) -> DraftStatus {
 
 /// `POST /api/v1/delivery-tracking/imports`
 fn import_tracking(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
-    let (actor, writer, reader) = write_ports(server)?;
+    let (actor_owned, writer, reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let body: DeliveryImportRequest = parse_json(&endpoint)?;
     json_ok(&import_artifact(
         actor,
@@ -1808,7 +2277,8 @@ fn append_tracking_link(
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
-    let (actor, writer, reader) = write_ports(server)?;
+    let (actor_owned, writer, reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let tracking_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?;
@@ -1872,7 +2342,8 @@ fn record_target_facts(
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
     use crate::coverage_receipt::SwitchState;
-    let (actor, writer, reader) = write_ports(server)?;
+    let (actor_owned, writer, reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let tracking_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?;
@@ -1947,7 +2418,9 @@ fn record_tracking_signoff(
     use crate::domain::{DomainId, Scope};
     use crate::mobile_control::{AcceptanceTarget, DeviceSignature, issue_receipt};
 
-    let (actor, writer, reader) = write_ports(server)?;
+    let (actor_owned, writer, reader) = write_ports(server, &endpoint)?;
+
+    let actor = &actor_owned;
     let tracking_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?
@@ -2117,6 +2590,583 @@ fn record_tracking_signoff(
     })
 }
 
+/// `POST /api/v1/management-appointments`
+///
+/// 任命负责人。`appointed_by` 只取会话主体；epoch 由宿主按头指针 +1 分配。
+/// 当前 `ManageScope` 由事实装配判定，请求体不自报公司或主体。
+fn appoint_manager(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let body: crate::management_api::AppointManagerRequest = parse_json(&endpoint)?;
+    match writer.appoint_manager(actor.company_id.as_str(), &actor.principal, &body, now_ms()) {
+        Ok(view) => json_ok(&view),
+        Err(err) => json_status(
+            err.status,
+            &crate::management_api::ManagementErrorResponse {
+                error: err.code.to_string(),
+                message: err.message,
+            },
+        ),
+    }
+}
+
+/// `POST /api/v1/management-appointments/{id}/revoke`
+///
+/// 撤任必须带调用方读到的 `version`；撤任递增 epoch，撤任前签发的管理票证当场失效。
+fn revoke_manager(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let appointment_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let body: crate::management_api::RevokeManagerRequest = parse_json(&endpoint)?;
+    match writer.revoke_manager(
+        actor.company_id.as_str(),
+        &actor.principal,
+        appointment_id,
+        &body,
+        now_ms(),
+    ) {
+        Ok(view) => json_ok(&view),
+        Err(err) => json_status(
+            err.status,
+            &crate::management_api::ManagementErrorResponse {
+                error: err.code.to_string(),
+                message: err.message,
+            },
+        ),
+    }
+}
+
+/// `GET /api/v1/projects/{id}/management-appointments`
+///
+/// 只读作用域历史与当前头指针；需要该作用域的 `ManageScope`。
+/// 无管理权与作用域不存在同答 404，不把权限差暴露成存在性枚举。
+fn read_management_appointments(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    use crate::authorization::RecordRejection;
+    let (actor_owned, reader) = read_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let project_id = endpoint
+        .param("id")
+        .ok_or_else(|| deny(RecordRejection::NotFound))?;
+    let scope =
+        crate::management_api::parse_scope(project_id, endpoint.request.query_param("scope"))
+            .map_err(|err| RouteError::new(err.status, err.code))?;
+    let at = crate::conformance_report::utc_stamp(now_ms());
+    let view = reader
+        .management_scope_view(actor.company_id.as_str(), &actor.principal, &scope, &at)
+        .map_err(|err| RouteError::new(err.http_status(), err.as_code()))?;
+    match view {
+        Some(view) => json_ok(&view),
+        None => Err(deny(RecordRejection::NotFound)),
+    }
+}
+
+/// `POST /api/v1/file-channels`
+///
+/// 登记/撤销本地文件上传渠道。登记时宿主自己采目录身份（volume/file），
+/// 不信请求体里的路径字符串能代表「同一个目录」；撤销只按 id 停用。
+fn apply_file_channel(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let body: FileChannelRequest = parse_json(&endpoint)?;
+    let now = now_ms();
+    let correlation_id = body
+        .correlation_id
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("http-{now}"));
+    let decided_at = body
+        .decided_at
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| crate::conformance_report::utc_stamp(now));
+    let scope = crate::domain::Scope {
+        company_id: crate::domain::DomainId::new(actor.company_id.as_str()),
+        project_id: Some(crate::domain::DomainId::new(body.project_id.as_str())),
+        issue_id: None,
+    };
+    let command = crate::file_upload_channel::FileChannelCommand {
+        scope: &scope,
+        channel_id: &body.channel_id,
+        actor: &actor.principal,
+        correlation_id: &correlation_id,
+        at: &decided_at,
+        at_ms: now,
+    };
+    let outcome = match body.operation {
+        FileChannelOperation::Register => {
+            let path = body
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| {
+                    RouteError::new(422, "BOD_CHANNEL_PATH_REQUIRED")
+                        .with_reason("channel register 需要目的地目录")
+                })?;
+            let observation = crate::repository_identity::DirectoryObservation::capture(
+                std::path::Path::new(path),
+            )
+            .map_err(|_| {
+                RouteError::new(422, "BOD_CHANNEL_UNAVAILABLE")
+                    .with_reason("目的地路径打不开或不是目录")
+            })?;
+            writer.register_file_channel(&command, &observation)
+        }
+        FileChannelOperation::Revoke => {
+            if body.path.is_some() {
+                return Err(RouteError::new(422, "BOD_CHANNEL_PATH_NOT_ALLOWED")
+                    .with_reason("撤销只按渠道 id 停用；换目录请先 revoke 再 register"));
+            }
+            writer.revoke_file_channel(&command)
+        }
+    }
+    .map_err(write_failed)?;
+    file_channel_reply(outcome, body.channel_id, correlation_id)
+}
+
+fn file_channel_reply(
+    outcome: crate::file_upload_channel::FileChannelMutation,
+    channel_id: String,
+    correlation_id: String,
+) -> Result<Reply, RouteError> {
+    use crate::file_upload_channel::FileChannelMutation as Mutation;
+    match outcome {
+        Mutation::Registered | Mutation::Revoked | Mutation::Replay => {
+            json_ok(&FileChannelResponse {
+                status: outcome.code().to_string(),
+                channel_id,
+                correlation_id,
+            })
+        }
+        Mutation::Denied => Err(RouteError::new(403, "BOD_CHANNEL_DENIED")),
+        Mutation::InvalidScope => Err(RouteError::new(422, "BOD_CHANNEL_INVALID_SCOPE")),
+        Mutation::IdentityConflict => Err(RouteError::new(409, "BOD_CHANNEL_IDENTITY_CONFLICT")),
+        Mutation::NotRegistered => Err(RouteError::new(404, "BOD_CHANNEL_NOT_REGISTERED")),
+        Mutation::AlreadyRevoked => Err(RouteError::new(409, "BOD_CHANNEL_REVOKED")),
+    }
+}
+
+/// `POST /api/v1/tier-decisions`
+///
+/// 读权威当前档位 → 判定 → 按结论在同一次写事务里落档位。判定是纯函数，
+/// 归属（公司/主体）由宿主装配时定；命令里不接收这两项。
+fn decide_tier(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let command: crate::tier_command::TierCommand = parse_json(&endpoint)?;
+    let now = now_ms();
+    match writer.decide_tier(&command, actor.company_id.as_str(), &actor.principal, now) {
+        Ok(report) => json_ok(&report),
+        Err(err) => json_status(
+            err.status,
+            &crate::tier_command::TierErrorResponse {
+                error: err.code.to_string(),
+                message: err.message,
+            },
+        ),
+    }
+}
+
+/// `POST /api/v1/coordination/regroup`
+///
+/// 装配 → 研判 → 规划（只读）→ 提交（唯一写事务）。公司/主体由宿主装配时定；
+/// 请求体只带命令字符串，解析与拒绝都在宿主。结论从运行记录回读。
+fn regroup_command(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let command: crate::coordination_command::RegroupCommand = parse_json(&endpoint)?;
+    let now = now_ms();
+    match writer.regroup_coordination(&command, actor.company_id.as_str(), &actor.principal, now) {
+        Ok(report) => json_ok(&report),
+        Err(err) => json_status(
+            err.status,
+            &crate::coordination_command::RegroupErrorResponse {
+                error: err.code.to_string(),
+                message: err.message,
+            },
+        ),
+    }
+}
+
+/// `POST /api/v1/impact-edges`
+fn register_impact_edge(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let body: crate::impact_edges::ImpactEdgeRequest = parse_json(&endpoint)?;
+    let kind = crate::impact_edges::ImpactEdgeKind::parse(body.kind.trim())
+        .ok_or_else(|| RouteError::new(422, "IMPACT_EDGE_INVALID_INPUT"))?;
+    let now = now_ms();
+    let correlation_id = body
+        .correlation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("http-{now}"));
+    let decided_at = body
+        .decided_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::conformance_report::utc_stamp(now));
+    let command = crate::impact_edges::ImpactEdgeCommand {
+        company_id: actor.company_id.clone(),
+        project_id: body.project_id,
+        from_revision: body.from_revision,
+        to_revision: body.to_revision,
+        kind,
+        scope: body.scope,
+        basis: body.basis,
+        actor_id: actor.principal.id.as_str().to_string(),
+        correlation_id: correlation_id.clone(),
+        decided_at: decided_at.clone(),
+    };
+    match writer.register_impact_edge(&actor.principal, &command, now) {
+        Ok(outcome) => json_ok(&crate::impact_edges::ImpactEdgeResponse {
+            edge: outcome.edge,
+            replayed: outcome.replayed,
+        }),
+        Err(err) => {
+            let warning = trace_rejection(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::RegisterImpactEdge,
+                Some(&command.project_id),
+                &correlation_id,
+                &decided_at,
+                &err,
+            );
+            let route = write_failed(err);
+            Err(match warning {
+                Some(reason) => route.with_reason(reason),
+                None => route,
+            })
+        }
+    }
+}
+
+/// `GET /api/v1/privacy/retention-review`
+fn retention_review(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
+    let (actor_owned, reader) = read_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    match reader.retention_review(&actor.company_id, &actor.principal, now_ms()) {
+        Ok(Some(view)) => json_ok(&view),
+        Ok(None) => Err(deny(crate::authorization::RecordRejection::NotFound)),
+        Err(err) => Err(RouteError::new(err.http_status(), err.as_code())),
+    }
+}
+
+/// `GET /api/v1/workbench/impact-previews`
+fn impact_preview(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
+    let (actor_owned, reader) = read_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let project = endpoint
+        .request
+        .query_param("project_id")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| RouteError::new(422, "IMPACT_PROJECT_REQUIRED"))?;
+    let revision = endpoint
+        .request
+        .query_param("work_package_revision")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| RouteError::new(422, "IMPACT_REVISION_REQUIRED"))?;
+    let compare_to = endpoint
+        .request
+        .query_param("compare_to")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match reader.impact_preview(
+        &actor.company_id,
+        project,
+        revision,
+        compare_to,
+        &actor.principal,
+    ) {
+        Ok(Some(view)) => json_ok(&view),
+        Ok(None) => Err(deny(crate::authorization::RecordRejection::NotFound)),
+        Err(err) => Err(RouteError::new(err.http_status(), err.as_code())),
+    }
+}
+
+/// `POST /api/v1/delivery-acceptance-receipts`
+fn record_acceptance_receipt(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let body: DeliveryAcceptanceReceiptRequest = parse_json(&endpoint)?;
+    let (accepted_at, accepted_at_ms) =
+        crate::delivery_observation::parse_observed_at(&body.accepted_at)
+            .map_err(|err| RouteError::new(422, err.code()))?;
+    let now = now_ms();
+    let command = crate::delivery_acceptance::AcceptanceReceiptCommand {
+        idempotency_key: body.idempotency_key,
+        company_id: actor.company_id.clone(),
+        tracking_id: body.tracking_id,
+        target: body.target,
+        artifact_revision: body.artifact_revision,
+        digest: body.digest,
+        accepted_at,
+        accepted_at_ms,
+        signer: body.signer,
+        signer_role: body.signer_role,
+        note: body.note,
+        actor_id: actor.principal.id.as_str().to_string(),
+        correlation_id: body
+            .correlation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("http-{now}")),
+        decided_at: crate::conformance_report::utc_stamp(now),
+    };
+    let correlation_id = command.correlation_id.clone();
+    let decided_at = command.decided_at.clone();
+    match writer.record_acceptance_receipt(&actor.principal, &command, now) {
+        Ok(outcome) => json_ok(&DeliveryAcceptanceReceiptResponse {
+            receipt: outcome.receipt,
+            replayed: outcome.replayed,
+        }),
+        Err(err) => {
+            let warning = trace_rejection(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::RecordAcceptanceReceipt,
+                None,
+                &correlation_id,
+                &decided_at,
+                &err,
+            );
+            let route = write_failed(err);
+            Err(match warning {
+                Some(reason) => route.with_reason(reason),
+                None => route,
+            })
+        }
+    }
+}
+
+/// `POST /api/v1/delivery-attachments`
+fn register_attachment(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let body: DeliveryAttachmentRequest = parse_json(&endpoint)?;
+    let bytes = crate::delivery_attachment::decode_hex(&body.content_hex)
+        .map_err(|_| RouteError::new(422, "DELIVERY_ATTACHMENT_INVALID_INPUT"))?;
+    if bytes.len() > crate::delivery_attachment::MAX_ATTACHMENT_BYTES {
+        return Err(RouteError::new(413, "DELIVERY_ATTACHMENT_TOO_LARGE"));
+    }
+    let cas_root = server
+        .cas_root()
+        .ok_or_else(|| RouteError::new(503, "BOD_CAS_UNAVAILABLE"))?;
+    let cas = crate::cas::CasStore::open(cas_root)
+        .map_err(|_| RouteError::new(503, "BOD_CAS_UNAVAILABLE"))?;
+    let object = cas
+        .stage(&bytes, &body.content_type)
+        .map_err(|_| RouteError::new(503, "BOD_CAS_UNAVAILABLE"))?;
+    let now = now_ms();
+    let command = crate::delivery_attachment::AttachmentCommand {
+        idempotency_key: body.idempotency_key,
+        company_id: actor.company_id.clone(),
+        tracking_id: body.tracking_id,
+        target: body.target,
+        file_name: body.file_name,
+        content_type: body.content_type,
+        size_bytes: object.size_bytes,
+        content_digest: object.digest.value.clone(),
+        storage_ref: format!("cas:{}", object.digest.as_string()),
+        actor_id: actor.principal.id.as_str().to_string(),
+        correlation_id: body
+            .correlation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("http-{now}")),
+        decided_at: crate::conformance_report::utc_stamp(now),
+    };
+    let correlation_id = command.correlation_id.clone();
+    let decided_at = command.decided_at.clone();
+    match writer.register_attachment(&actor.principal, &command, now) {
+        Ok(outcome) => json_ok(&DeliveryAttachmentResponse {
+            attachment: outcome.attachment,
+            replayed: outcome.replayed,
+        }),
+        Err(err) => {
+            let warning = trace_rejection(
+                writer,
+                actor,
+                crate::audit_log::AuditAction::RegisterAttachment,
+                None,
+                &correlation_id,
+                &decided_at,
+                &err,
+            );
+            let route = write_failed(err);
+            Err(match warning {
+                Some(reason) => route.with_reason(reason),
+                None => route,
+            })
+        }
+    }
+}
+
+/// `POST /api/v1/repository-commands`：repository 全族写入口。
+fn repository_command(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let command: crate::repository_host::RepositoryCommandRequest = parse_json(&endpoint)?;
+    let cas_root = server
+        .cas_root()
+        .ok_or_else(|| RouteError::new(503, "BOD_CAS_UNAVAILABLE"))?;
+    match writer.repository_command(
+        &command,
+        &actor.principal,
+        &actor.company_id,
+        cas_root,
+        now_ms(),
+    ) {
+        Ok(output) => json_ok(&crate::repository_host::RepositoryCommandResponse { output }),
+        Err(err) => {
+            let code = err.split('：').next().unwrap_or("BOD_REPOSITORY_REJECTED");
+            let status = if err.starts_with("BOD_CAS_UNAVAILABLE") {
+                503
+            } else if err.starts_with("BOD_REPOSITORY_INVALID_INPUT")
+                || err.starts_with("BOD_REPOSITORY_UNKNOWN_OPERATION")
+            {
+                422
+            } else {
+                409
+            };
+            json_status(
+                status,
+                &crate::repository_host::RepositoryCommandErrorResponse {
+                    error: code.to_string(),
+                    message: err,
+                },
+            )
+        }
+    }
+}
+
+/// `POST /api/v1/subject-credentials`（本地管理动作）。
+fn issue_subject_credential(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let command: crate::subject_credential::IssueCommand = parse_json(&endpoint)?;
+    let now = now_ms();
+    match writer.issue_subject_credential(&command, actor, now) {
+        Ok(value) => json_ok(&value),
+        Err(err) => json_status(
+            err.status,
+            &crate::subject_credential::CredentialErrorResponse {
+                error: err.code.to_string(),
+                message: err.message,
+            },
+        ),
+    }
+}
+
+/// `GET /api/v1/subject-credentials`（本地管理动作）。
+fn list_subject_credentials(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    let (actor_owned, reader) = read_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let now = now_ms();
+    match reader.subject_credentials(&actor.company_id) {
+        Ok(rows) => {
+            let value = crate::subject_credential::CredentialListResponse {
+                credentials: rows.iter().map(|row| row.view(now)).collect(),
+            };
+            json_ok(&value)
+        }
+        Err(err) => json_status(
+            503,
+            &crate::subject_credential::CredentialErrorResponse {
+                error: "CREDENTIAL_UNAVAILABLE".to_string(),
+                message: err.explain(),
+            },
+        ),
+    }
+}
+
+/// `POST /api/v1/subject-credentials/revoke`（本地管理动作）。
+fn revoke_subject_credential(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let command: crate::subject_credential::RevokeCommand = parse_json(&endpoint)?;
+    let now = now_ms();
+    match writer.revoke_subject_credential(&command, actor, now) {
+        Ok(value) => json_ok(&value),
+        // 404 由分发层统一生成，契约里不再声明；这里只给稳定码，不回自由文本。
+        Err(err) if err.status == 404 => Err(RouteError::new(404, err.code)),
+        Err(err) => json_status(
+            err.status,
+            &crate::subject_credential::CredentialErrorResponse {
+                error: err.code.to_string(),
+                message: err.message,
+            },
+        ),
+    }
+}
+
+/// `POST /api/v1/sessions`：长期主体凭据换短期令牌。
+fn mint_subject_session(
+    server: &HostServer,
+    endpoint: EndpointRequest,
+) -> Result<Reply, RouteError> {
+    let (actor_owned, reader) = read_ports(server, &endpoint)?;
+    let actor = &actor_owned;
+    let now = now_ms();
+    let presented = endpoint
+        .request
+        .bearer_token()
+        .ok_or_else(|| RouteError::new(401, DENIED_CODE))?;
+    let row = reader
+        .authenticate_subject_credential(&actor.company_id, presented, now)
+        .map_err(|_| RouteError::new(503, "CREDENTIAL_UNAVAILABLE"))?
+        .ok_or_else(|| RouteError::new(401, DENIED_CODE))?;
+    let (token, expires_at_ms) = crate::subject_credential::mint_token(
+        server.subject_signing_key(),
+        server.instance_id(),
+        &actor.company_id,
+        &row.principal_id,
+        &row.credential_id,
+        now,
+    );
+    json_ok(&crate::subject_credential::SessionResponse {
+        token,
+        credential_id: row.credential_id,
+        principal_id: row.principal_id,
+        expires_at_ms,
+    })
+}
+
 /// 三元组是否指向同一个目标。`delivery_targets.deployment_unit` 用空串表示
 /// 「整个环境」，请求体里是缺省——两者同义，比较前统一裁空白。
 fn target_matches(
@@ -2152,7 +3202,8 @@ fn signoff_rejection(verdict: crate::mobile_control::SignatureVerdict) -> RouteE
 /// `POST /api/v1/delivery-observations`
 fn record_observation(server: &HostServer, endpoint: EndpointRequest) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
-    let (actor, writer, reader) = write_ports(server)?;
+    let (actor_owned, writer, reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let body: DeliveryObservationRequest = parse_json(&endpoint)?;
     if body.targets.len() != 1 {
         return Err(RouteError::new(422, "BOD_INVALID_ARGUMENT"));
@@ -2243,6 +3294,7 @@ fn record_observation(server: &HostServer, endpoint: EndpointRequest) -> Result<
             .filter(|value| !value.is_empty())
             .map(str::to_string),
         kind,
+        content_kind: body.content_kind,
         source_kind,
         source_ref: body
             .source_ref
@@ -2345,7 +3397,8 @@ fn create_tracking_draft(
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let tracking_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?;
@@ -2437,7 +3490,8 @@ fn send_tracking_draft(
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let tracking_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?;
@@ -2496,7 +3550,9 @@ fn accept_tracking_dispatch(
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
 
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+
+    let actor = &actor_owned;
     let tracking_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?
@@ -2553,7 +3609,9 @@ fn recheck_tracking_dispatch(
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
 
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+
+    let actor = &actor_owned;
     let dispatch_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?
@@ -2607,7 +3665,9 @@ fn accept_tracking_deploy_correction(
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
 
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+
+    let actor = &actor_owned;
     let original_dispatch_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?
@@ -2659,7 +3719,8 @@ fn dispatch_tracking_send(
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let intent_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?
@@ -2726,7 +3787,9 @@ fn recheck_tracking_send_intent(
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
 
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+
+    let actor = &actor_owned;
     let intent_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?
@@ -2775,7 +3838,9 @@ fn reconcile_tracking_send_intent(
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
 
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+
+    let actor = &actor_owned;
     let intent_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?
@@ -2820,7 +3885,8 @@ fn create_tracking_correction(
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let tracking_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?;
@@ -2901,7 +3967,9 @@ fn create_tracking_delegation(
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
 
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+
+    let actor = &actor_owned;
     let tracking_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?
@@ -2951,7 +4019,9 @@ fn revoke_tracking_delegation(
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
 
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+
+    let actor = &actor_owned;
     let delegation_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?
@@ -3064,7 +4134,8 @@ fn register_project_member(
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let project_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?;
@@ -3097,7 +4168,8 @@ fn deactivate_project_member(
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let project_id = endpoint
         .param("id")
         .ok_or_else(|| deny(RecordRejection::NotFound))?;
@@ -3127,7 +4199,8 @@ fn register_release_operator(
     server: &HostServer,
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let body: ReleaseOperatorRequest = parse_json(&endpoint)?;
     let (correlation_id, decided_at) = audit_context();
     let command = crate::release_operator::ReleaseOperatorCommand {
@@ -3155,7 +4228,8 @@ fn deactivate_release_operator(
     endpoint: EndpointRequest,
 ) -> Result<Reply, RouteError> {
     use crate::authorization::RecordRejection;
-    let (actor, writer, _reader) = write_ports(server)?;
+    let (actor_owned, writer, _reader) = write_ports(server, &endpoint)?;
+    let actor = &actor_owned;
     let principal_id = endpoint
         .param("principal")
         .ok_or_else(|| deny(RecordRejection::NotFound))?;
@@ -3197,6 +4271,76 @@ static ROUTES: &[Route<HostServer>] = &[
             status: crate::http_router::Implementation::Served,
         },
         handler: read_diagnostic_preview,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/privacy/backups/{id}/retention",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "公司范围 ManageScope 才能登记；保留期只写一次，改期拒绝。备份本身不改写。",
+        contract: Contract {
+            summary: "登记备份保留期",
+            request: Some(ContractBody::json(
+                "BackupRetentionRequest",
+                crate::openapi::schema_of::<crate::material_disposal_api::BackupRetentionRequest>,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "保留期登记；replayed=true 表示同一值重放",
+                Some(ContractBody::json(
+                    "BackupRetentionView",
+                    crate::openapi::schema_of::<crate::material_disposal_api::BackupRetentionView>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: crate::material_disposal_api::set_backup_retention,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/api/v1/privacy/retention-review",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话主体 + 项目成员；只读列出已到保留期的材料与已导出副本。\
+               不删除、不写复核回执；备份保留期没有事实源时写未知",
+        contract: Contract {
+            summary: "读取到期复核清单",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "到期材料、到期副本与未知项",
+                Some(ContractBody::json(
+                    "RetentionReviewView",
+                    crate::openapi::schema_of::<crate::retention_review::RetentionReviewView>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: retention_review,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/privacy/materials/{id}/exported-copies",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "只认内部项目成员；登记副本去向与保留窗口。副本离开本系统，登记不声称已删除。",
+        contract: Contract {
+            summary: "登记一份已导出副本",
+            request: Some(ContractBody::json(
+                "ExportedCopyRequest",
+                crate::openapi::schema_of::<crate::material_disposal_api::ExportedCopyRequest>,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "副本登记；replayed=true 表示同一副本已登记",
+                Some(ContractBody::json(
+                    "ExportedCopyView",
+                    crate::openapi::schema_of::<crate::material_disposal_api::ExportedCopyView>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: crate::material_disposal_api::record_exported_copy,
     },
     Route {
         method: Method::Get,
@@ -4045,6 +5189,551 @@ static ROUTES: &[Route<HostServer>] = &[
         },
         handler: deactivate_release_operator,
     },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/management-appointments",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；经 management_api 判当前作用域 ManageScope。               `appointed_by` 只取会话主体；epoch 由宿主按头指针 +1 分配，请求没有该字段。               同一作用域已有在任负责人回 409，不产生第二主",
+        contract: Contract {
+            summary: "任命一个管理负责人（需要作用域 ManageScope）",
+            request: Some(ContractBody::json(
+                "AppointManagerRequest",
+                crate::openapi::schema_of::<crate::management_api::AppointManagerRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "新任委任：epoch、状态、版本与命令集",
+                    Some(ContractBody::json(
+                        "ManagementAppointmentView",
+                        crate::openapi::schema_of::<crate::management_api::ManagementAppointmentView>,
+                    )),
+                ),
+                ContractResponse::new(403, "调用者对该作用域没有 ManageScope", None),
+                ContractResponse::new(409, "作用域已有在任负责人，或并发头指针冲突", None),
+                ContractResponse::new(422, "命令集/scope/时间为空或不合法", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: appoint_manager,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/management-appointments/{id}/revoke",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；撤任需要该作用域 ManageScope。必须带期望版本；               撤任递增 epoch，撤任前签发的管理票证当场失效。已撤销不可恢复",
+        contract: Contract {
+            summary: "撤任一个管理负责人",
+            request: Some(ContractBody::json(
+                "RevokeManagerRequest",
+                crate::openapi::schema_of::<crate::management_api::RevokeManagerRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "撤任后的委任：状态 revoked、版本与头指针已推进",
+                    Some(ContractBody::json(
+                        "ManagementAppointmentView",
+                        crate::openapi::schema_of::<crate::management_api::ManagementAppointmentView>,
+                    )),
+                ),
+                ContractResponse::new(403, "调用者对该作用域没有 ManageScope", None),
+                ContractResponse::new(409, "期望版本不符，或委任已撤销", None),
+                ContractResponse::new(422, "时间不是规范形式", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: revoke_manager,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/api/v1/projects/{id}/management-appointments",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；只读作用域历史与当前头指针。需要该作用域 ManageScope；               无管理权与不存在同答 404。`scope` 缺省为 project:<id>，专项用 issue:<project>/<root>",
+        contract: Contract {
+            summary: "读取一个作用域的负责人委任历史",
+            request: None,
+            query: &[QueryParam {
+                name: "scope",
+                description: "可选：project:<id> 或 issue:<project>/<root>；缺省 project:<路径 id>",
+                required: false,
+            }],
+            responses: &[ContractResponse::new(
+                200,
+                "当前头指针与按 epoch 升序的委任历史",
+                Some(ContractBody::json(
+                    "ManagementScopeView",
+                    crate::openapi::schema_of::<crate::management_api::ManagementScopeView>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: read_management_appointments,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/file-channels",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；经 file_upload_channel 判项目成员与 ManageScope。\
+               路径只在 register 时接受，宿主现场采集目录身份（volume/file），不靠路径字符串；\
+               revoke 只按渠道 id 停用，带 path 直接 422。未装配写端口回 BOD_API_DENIED",
+        contract: Contract {
+            summary: "登记或撤销本地文件上传渠道",
+            request: Some(ContractBody::json(
+                "FileChannelRequest",
+                crate::openapi::schema_of::<FileChannelRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "登记/撤销结果；replay 表示重复登记同目录，revoked 表示重复撤销",
+                    Some(ContractBody::json(
+                        "FileChannelResponse",
+                        crate::openapi::schema_of::<FileChannelResponse>,
+                    )),
+                ),
+                ContractResponse::new(403, "调用者不是项目成员或缺 ManageScope", None),
+                ContractResponse::new(409, "同一目录已被另一渠道占用，或渠道已撤销", None),
+                ContractResponse::new(
+                    422,
+                    "项目/渠道为空，或 register 缺路径、revoke 带路径",
+                    None,
+                ),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: apply_file_channel,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/tier-decisions",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；判一次计算档位并在同一事务里写 work_package_tiers。\
+               公司/主体由宿主装配时定，命令不接受自报；判定用当前权威档位，\
+               显式 --current 只用于演练/纠正。被拒时回 409/422 与完整说明",
+        contract: Contract {
+            summary: "判定计算档位并按结论写入",
+            request: Some(ContractBody::json(
+                "TierCommand",
+                crate::openapi::schema_of::<crate::tier_command::TierCommand>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "判定结果：转换、处置、档位、依据、退出边界与写入行；dry-run/待决不写库",
+                    Some(ContractBody::json(
+                        "TierDecisionReport",
+                        crate::openapi::schema_of::<crate::tier_command::TierDecisionReport>,
+                    )),
+                ),
+                ContractResponse::new(
+                    409,
+                    "写档位被库层拒绝（稳定码与说明在响应体）",
+                    Some(ContractBody::json(
+                        "TierErrorResponse",
+                        crate::openapi::schema_of::<crate::tier_command::TierErrorResponse>,
+                    )),
+                ),
+                ContractResponse::new(
+                    422,
+                    "触发事实/档位/授权轴/恢复条件不合法（稳定码与说明在响应体）",
+                    Some(ContractBody::json(
+                        "TierErrorResponse",
+                        crate::openapi::schema_of::<crate::tier_command::TierErrorResponse>,
+                    )),
+                ),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: decide_tier,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/coordination/regroup",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；装配/研判/规划只读，提交在同一次写事务里落新一代。\
+               公司/主体由宿主装配时定，命令不接受自报；缺口/预算/触发值域由宿主解析拒绝",
+        contract: Contract {
+            summary: "协调改组：装配、研判、规划并按结论提交",
+            request: Some(ContractBody::json(
+                "RegroupCommand",
+                crate::openapi::schema_of::<crate::coordination_command::RegroupCommand>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "运行记录与结论：分支、接线、缺口、重验范围、依据、候选、提交结果与前后代次",
+                    Some(ContractBody::json(
+                        "RegroupReport",
+                        crate::openapi::schema_of::<crate::coordination_command::RegroupReport>,
+                    )),
+                ),
+                ContractResponse::new(
+                    409,
+                    "提交被库层拒绝（稳定码与说明在响应体）",
+                    Some(ContractBody::json(
+                        "RegroupErrorResponse",
+                        crate::openapi::schema_of::<
+                            crate::coordination_command::RegroupErrorResponse,
+                        >,
+                    )),
+                ),
+                ContractResponse::new(
+                    422,
+                    "命令/缺口/预算/触发不合法（稳定码与说明在响应体）",
+                    Some(ContractBody::json(
+                        "RegroupErrorResponse",
+                        crate::openapi::schema_of::<
+                            crate::coordination_command::RegroupErrorResponse,
+                        >,
+                    )),
+                ),
+                ContractResponse::new(
+                    503,
+                    "装配或候选事实读不出来（稳定码与说明在响应体）",
+                    Some(ContractBody::json(
+                        "RegroupErrorResponse",
+                        crate::openapi::schema_of::<
+                            crate::coordination_command::RegroupErrorResponse,
+                        >,
+                    )),
+                ),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: regroup_command,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/subject-credentials",
+        auth: Auth::LocalAdmin(DENIED_CODE),
+        note: "只认宿主会话密钥（本机 OS 身份）；主体令牌不能自我签发。\
+               明文凭据只在 200 响应里出现一次，列表与审计都不含它",
+        contract: Contract {
+            summary: "签发一条主体凭据",
+            request: Some(ContractBody::json(
+                "IssueCommand",
+                crate::openapi::schema_of::<crate::subject_credential::IssueCommand>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "凭据 id、主体与一次性明文；之后任何读路径都不再返回明文",
+                    Some(ContractBody::json(
+                        "IssuedCredential",
+                        crate::openapi::schema_of::<crate::subject_credential::IssuedCredential>,
+                    )),
+                ),
+                ContractResponse::new(
+                    409,
+                    "写库被拒绝（稳定码与说明在响应体）",
+                    Some(ContractBody::json(
+                        "CredentialErrorResponse",
+                        crate::openapi::schema_of::<
+                            crate::subject_credential::CredentialErrorResponse,
+                        >,
+                    )),
+                ),
+                ContractResponse::new(
+                    422,
+                    "主体为空、类型非 user/agent，或到期时间不合法",
+                    Some(ContractBody::json(
+                        "CredentialErrorResponse",
+                        crate::openapi::schema_of::<
+                            crate::subject_credential::CredentialErrorResponse,
+                        >,
+                    )),
+                ),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: issue_subject_credential,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/api/v1/subject-credentials",
+        auth: Auth::LocalAdmin(DENIED_CODE),
+        note: "只认宿主会话密钥；返回 id/主体/状态/到期，不含摘要与明文",
+        contract: Contract {
+            summary: "列出主体凭据",
+            request: None,
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "凭据视图列表；明文与摘要都不出现",
+                    Some(ContractBody::json(
+                        "CredentialListResponse",
+                        crate::openapi::schema_of::<
+                            crate::subject_credential::CredentialListResponse,
+                        >,
+                    )),
+                ),
+                ContractResponse::new(
+                    503,
+                    "凭据表读不出来（稳定码与说明在响应体）",
+                    Some(ContractBody::json(
+                        "CredentialErrorResponse",
+                        crate::openapi::schema_of::<
+                            crate::subject_credential::CredentialErrorResponse,
+                        >,
+                    )),
+                ),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: list_subject_credentials,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/subject-credentials/revoke",
+        auth: Auth::LocalAdmin(DENIED_CODE),
+        note: "只认宿主会话密钥；撤销幂等（已撤销返回当前视图），旧令牌下一次请求即失效",
+        contract: Contract {
+            summary: "撤销一条主体凭据",
+            request: Some(ContractBody::json(
+                "RevokeCommand",
+                crate::openapi::schema_of::<crate::subject_credential::RevokeCommand>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "撤销后的凭据视图（不含明文）",
+                    Some(ContractBody::json(
+                        "CredentialView",
+                        crate::openapi::schema_of::<crate::subject_credential::CredentialView>,
+                    )),
+                ),
+                ContractResponse::new(
+                    409,
+                    "写库被拒绝（稳定码与说明在响应体）",
+                    Some(ContractBody::json(
+                        "CredentialErrorResponse",
+                        crate::openapi::schema_of::<
+                            crate::subject_credential::CredentialErrorResponse,
+                        >,
+                    )),
+                ),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: revoke_subject_credential,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/sessions",
+        auth: Auth::InHandler(DENIED_CODE),
+        note: "请求头 Bearer 携带长期主体凭据；换成短期令牌。不接受查询串令牌",
+        contract: Contract {
+            summary: "用主体凭据换取短期会话令牌",
+            request: None,
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "短期令牌与到期时间；令牌只出现在响应体",
+                Some(ContractBody::json(
+                    "SessionResponse",
+                    crate::openapi::schema_of::<crate::subject_credential::SessionResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: mint_subject_session,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/delivery-acceptance-receipts",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；登记客户签收回执。绑定跟踪项/目标/制品修订/摘要/签署人，\
+               经 access_record 判成员与目标粒度；不写内部接受、不改覆盖判定。\
+               同键异载荷 409；制品与已登记事实不符 409；目标不存在/不可见 404",
+        contract: Contract {
+            summary: "登记一条客户签收回执",
+            request: Some(ContractBody::json(
+                "DeliveryAcceptanceReceiptRequest",
+                crate::openapi::schema_of::<DeliveryAcceptanceReceiptRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "回执；replayed=true 表示同一幂等键的重复提交",
+                    Some(ContractBody::json(
+                        "DeliveryAcceptanceReceiptResponse",
+                        crate::openapi::schema_of::<DeliveryAcceptanceReceiptResponse>,
+                    )),
+                ),
+                ContractResponse::new(403, "缺项目成员或目标授权", None),
+                ContractResponse::new(409, "同键异载荷或制品与已登记事实不符", None),
+                ContractResponse::new(422, "字段缺失或签收时间不合法", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: record_acceptance_receipt,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/impact-edges",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；登记一条显式依赖边。项目成员才可写；\
+               方向固定 from 依赖 to；重复登记返回原记录，不改写",
+        contract: Contract {
+            summary: "登记一条显式依赖边",
+            request: Some(ContractBody::json(
+                "ImpactEdgeRequest",
+                crate::openapi::schema_of::<crate::impact_edges::ImpactEdgeRequest>,
+            )),
+            query: &[],
+            responses: &[ContractResponse::new(
+                200,
+                "依赖边；replayed=true 表示同一条边已登记",
+                Some(ContractBody::json(
+                    "ImpactEdgeResponse",
+                    crate::openapi::schema_of::<crate::impact_edges::ImpactEdgeResponse>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: register_impact_edge,
+    },
+    Route {
+        method: Method::Get,
+        pattern: "/api/v1/workbench/impact-previews",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；只读影响预览。按工作包修订与交付目标关联列出候选影响面；\
+               没有依赖边时明确写范围可能不完整，不把未知说成不受影响；非项目成员 404",
+        contract: Contract {
+            summary: "读取一次变更影响预览",
+            request: None,
+            query: &[
+                QueryParam {
+                    name: "project_id",
+                    required: true,
+                    description: "项目 ID",
+                },
+                QueryParam {
+                    name: "work_package_revision",
+                    required: true,
+                    description: "发生变更的工作包修订 ID",
+                },
+                QueryParam {
+                    name: "compare_to",
+                    required: false,
+                    description: "可选：比较的旧工作包修订 ID；只比较修订标识",
+                },
+            ],
+            responses: &[ContractResponse::new(
+                200,
+                "候选影响面、待复核目标与未知项",
+                Some(ContractBody::json(
+                    "ImpactPreviewView",
+                    crate::openapi::schema_of::<crate::impact_preview::ImpactPreviewView>,
+                )),
+            )],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: impact_preview,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/delivery-attachments",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；登记附件。宿主先把字节写入 CAS，再登记材料、目标引用与 \
+               幂等回执；经 access_record 判成员与目标粒度。CAS 未装配/失败 503 且零业务写入，\
+               超限 413，同键异载荷 409，目标不存在/不可见 404",
+        contract: Contract {
+            summary: "登记一个附件引用",
+            request: Some(ContractBody::json(
+                "DeliveryAttachmentRequest",
+                crate::openapi::schema_of::<DeliveryAttachmentRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "附件元数据；replayed=true 表示同一幂等键的重复提交",
+                    Some(ContractBody::json(
+                        "DeliveryAttachmentResponse",
+                        crate::openapi::schema_of::<DeliveryAttachmentResponse>,
+                    )),
+                ),
+                ContractResponse::new(403, "缺项目成员或目标授权", None),
+                ContractResponse::new(409, "同键异载荷", None),
+                ContractResponse::new(413, "附件超过 8 MiB 上限", None),
+                ContractResponse::new(422, "字段缺失或十六进制载荷不合法", None),
+                ContractResponse::new(503, "宿主未装配 CAS 或 CAS 写入失败", None),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: register_attachment,
+    },
+    Route {
+        method: Method::Post,
+        pattern: "/api/v1/repository-commands",
+        auth: Auth::Bearer(DENIED_CODE),
+        note: "会话密钥 + 会话主体；执行 17 个 repository 操作。宿主采集仓库观察、拥有 CAS、\
+               按 operation 校验必填字段；CLI 不打开可写业务库。未知 operation/缺字段 422，\
+               业务拒绝 409，CAS 未装配 503",
+        contract: Contract {
+            summary: "执行一次 repository 命令（登记/撤销/队列/检查/绑定/计划）",
+            request: Some(ContractBody::json(
+                "RepositoryCommandRequest",
+                crate::openapi::schema_of::<crate::repository_host::RepositoryCommandRequest>,
+            )),
+            query: &[],
+            responses: &[
+                ContractResponse::new(
+                    200,
+                    "原文本或 JSON 输出，装在 `output` 字段里",
+                    Some(ContractBody::json(
+                        "RepositoryCommandResponse",
+                        crate::openapi::schema_of::<
+                            crate::repository_host::RepositoryCommandResponse,
+                        >,
+                    )),
+                ),
+                ContractResponse::new(
+                    409,
+                    "业务拒绝（稳定码与说明在响应体）",
+                    Some(ContractBody::json(
+                        "RepositoryCommandErrorResponse",
+                        crate::openapi::schema_of::<
+                            crate::repository_host::RepositoryCommandErrorResponse,
+                        >,
+                    )),
+                ),
+                ContractResponse::new(
+                    422,
+                    "未知 operation 或缺少字段（稳定码与说明在响应体）",
+                    Some(ContractBody::json(
+                        "RepositoryCommandErrorResponse",
+                        crate::openapi::schema_of::<
+                            crate::repository_host::RepositoryCommandErrorResponse,
+                        >,
+                    )),
+                ),
+                ContractResponse::new(
+                    503,
+                    "CAS 或写端口不可用（稳定码与说明在响应体）",
+                    Some(ContractBody::json(
+                        "RepositoryCommandErrorResponse",
+                        crate::openapi::schema_of::<
+                            crate::repository_host::RepositoryCommandErrorResponse,
+                        >,
+                    )),
+                ),
+            ],
+            status: crate::http_router::Implementation::Served,
+        },
+        handler: repository_command,
+    },
 ];
 
 /// 产品接口的路由表只读视图。分发层用它处理 `/api/v1` 前缀的请求。
@@ -4347,6 +6036,53 @@ pub struct TargetCoverage {
     pub observed_at: Option<String>,
 }
 
+/// 附件登记请求。字节用十六进制传输；宿主先写 CAS，再登记材料与目标引用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryAttachmentRequest {
+    pub tracking_id: String,
+    pub target: TargetRef,
+    pub file_name: String,
+    pub content_type: String,
+    pub content_hex: String,
+    pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryAttachmentResponse {
+    pub attachment: crate::delivery_attachment::AttachmentView,
+    pub replayed: bool,
+}
+
+/// 客户签收回执入站请求。与观察分开：它绑定签署人、时间、制品修订与摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryAcceptanceReceiptRequest {
+    pub tracking_id: String,
+    pub target: TargetRef,
+    pub artifact_revision: String,
+    pub digest: String,
+    pub accepted_at: String,
+    pub signer: String,
+    #[serde(default)]
+    pub signer_role: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryAcceptanceReceiptResponse {
+    pub receipt: crate::delivery_acceptance::AcceptanceReceiptView,
+    pub replayed: bool,
+}
+
 /// 一条证据的时间戳与来源。GET 用它说明「结论是按哪一版证据得出的」。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -4358,6 +6094,10 @@ pub struct EvidenceStamp {
     /// 连接实例在给这条供货」，属于来源信息，不是结论。`revision` 照旧给——结论要靠
     /// 它对上证据，少给它就等于让人无法核对。
     pub source: String,
+    /// 内容语义（执行端报告/测试结果/客户环境观测/客户签收）；`None` = 未分类。
+    /// 与 `source` 并列，不从渠道推断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_kind: Option<crate::delivery_tracking::ContentKind>,
     /// 该证据的观察时间（RFC 3339）。受限时为空串：时间能被拿来反推是哪次外部动作。
     pub observed_at: String,
     /// 来源与时间是否被披露策略裁掉了。
@@ -4677,6 +6417,9 @@ pub struct DeliveryObservationRequest {
     /// 来源内的单调序号，从 1 开始。重复序号回 409，不回 200。
     pub source_sequence: u64,
     pub kind: ObservationKind,
+    /// 内容语义：这条证据证明了什么。缺省为未分类，不从 `source_kind` 推断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_kind: Option<crate::delivery_tracking::ContentKind>,
     /// 来源类别覆盖。缺省按类别推导（部署/回滚是 `connector`，人工补证是 `manual`）。
     /// CLI 允许显式声明「这是人工观察」，因此需要一个显式入口。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4909,6 +6652,46 @@ pub struct DispatchSendRequest {
     /// 审计语境：这次外调的判定时刻。缺省取宿主当前时刻。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_at: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/file-channels
+// ---------------------------------------------------------------------------
+
+/// 登记/撤销本地文件渠道的动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileChannelOperation {
+    Register,
+    Revoke,
+}
+
+/// 渠道登记/撤销请求。`path` 只在 register 时有意义，revoke 带 `path` 直接拒绝。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileChannelRequest {
+    pub operation: FileChannelOperation,
+    pub project_id: String,
+    /// 已登记或待登记的渠道实例标识。
+    pub channel_id: String,
+    /// 目的地目录。只在 register 时接受；宿主会现场采集目录身份。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 调用方的关联 ID；缺省由宿主生成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// 判定时刻（审计用）；缺省取宿主当前时刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+}
+
+/// 渠道登记/撤销结果。`status` 是 `registered` / `revoked` / `replay`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileChannelResponse {
+    pub status: String,
+    pub channel_id: String,
+    pub correlation_id: String,
 }
 
 /// 外调成功后的渠道状态。与受理点的 `DeliveryStatus::Unknown` 分开：
@@ -6031,6 +7814,37 @@ mod tests {
     struct UnreadableFacts;
 
     impl TrackingRead for UnreadableFacts {
+        fn subject_credential(
+            &self,
+            _company_id: &str,
+            _credential_id: &str,
+        ) -> Result<Option<crate::subject_credential::CredentialRow>, StageFactsError> {
+            Ok(None)
+        }
+
+        fn subject_credentials(
+            &self,
+            _company_id: &str,
+        ) -> Result<Vec<crate::subject_credential::CredentialRow>, StageFactsError> {
+            Ok(Vec::new())
+        }
+
+        fn active_subject_credential_count(
+            &self,
+            _company_id: &str,
+            _now_ms: i64,
+        ) -> Result<i64, StageFactsError> {
+            Ok(0)
+        }
+
+        fn authenticate_subject_credential(
+            &self,
+            _company_id: &str,
+            _presented: &str,
+            _now_ms: i64,
+        ) -> Result<Option<crate::subject_credential::CredentialRow>, StageFactsError> {
+            Ok(None)
+        }
         fn stage_facts(
             &self,
             _company_id: &str,
@@ -6068,6 +7882,38 @@ mod tests {
     struct RevokedFacts(crate::store::read_port::StoreTrackingRead);
 
     impl TrackingRead for RevokedFacts {
+        fn subject_credential(
+            &self,
+            company_id: &str,
+            credential_id: &str,
+        ) -> Result<Option<crate::subject_credential::CredentialRow>, StageFactsError> {
+            self.0.subject_credential(company_id, credential_id)
+        }
+
+        fn subject_credentials(
+            &self,
+            company_id: &str,
+        ) -> Result<Vec<crate::subject_credential::CredentialRow>, StageFactsError> {
+            self.0.subject_credentials(company_id)
+        }
+
+        fn active_subject_credential_count(
+            &self,
+            company_id: &str,
+            now_ms: i64,
+        ) -> Result<i64, StageFactsError> {
+            self.0.active_subject_credential_count(company_id, now_ms)
+        }
+
+        fn authenticate_subject_credential(
+            &self,
+            company_id: &str,
+            presented: &str,
+            now_ms: i64,
+        ) -> Result<Option<crate::subject_credential::CredentialRow>, StageFactsError> {
+            self.0
+                .authenticate_subject_credential(company_id, presented, now_ms)
+        }
         fn stage_facts(
             &self,
             company_id: &str,
@@ -6126,6 +7972,7 @@ mod tests {
                     &format!("/api/v1/delivery-tracking/{tracking}"),
                 ),
                 params: vec![("id", tracking.to_string())],
+                subject: None,
             };
             read_tracking(&server, endpoint)
         };
@@ -6161,6 +8008,7 @@ mod tests {
                 "/api/v1/delivery-tracking/tracking-1",
             ),
             params: vec![("id", "tracking-1".to_string())],
+            subject: None,
         };
         let reply = read_tracking(&server, endpoint).expect("装配后成员应可读取");
         match reply {
@@ -6168,7 +8016,9 @@ mod tests {
                 assert_eq!(status, 200);
                 assert_eq!(value["targets"].as_array().map(Vec::len), Some(2));
             }
-            Reply::Upgrade { .. } => panic!("读取产出的是普通响应，不是长连接"),
+            Reply::Upgrade { .. } | Reply::Bytes { .. } => {
+                panic!("读取产出的是普通响应，不是长连接")
+            }
         }
     }
 
@@ -6179,7 +8029,11 @@ mod tests {
     ) -> EndpointRequest {
         let mut request = crate::http_router::Request::new("POST", path);
         request.body = body.to_string();
-        EndpointRequest { request, params }
+        EndpointRequest {
+            request,
+            params,
+            subject: None,
+        }
     }
 
     fn import_body() -> serde_json::Value {
@@ -6285,7 +8139,7 @@ mod tests {
                     .expect("响应必有跟踪项")
                     .to_string()
             }
-            Reply::Upgrade { .. } => panic!("导入产出的是普通响应"),
+            Reply::Upgrade { .. } | Reply::Bytes { .. } => panic!("导入产出的是普通响应"),
         };
         let view = evaluate_read(
             server.delivery_actor().expect("已装配主体"),
@@ -6351,6 +8205,308 @@ mod tests {
         EndpointRequest {
             request: crate::http_router::Request::new("DELETE", path),
             params,
+            subject: None,
+        }
+    }
+
+    /// 负责人切换走真实宿主入口：任命 → 旧票有效 → 撤任 → 新负责人 epoch 前进 → 旧票过期。
+    ///
+    /// 这条覆盖 4.4 的产品入口，不把库内状态机当成“真实项目切换”：请求从 HTTP handler
+    /// 进入，写的是同一把宿主库锁；旧票由 `ManagementGate` 读头指针判定。
+    #[test]
+    fn management_appointment_switch_moves_epoch_and_rejects_old_ticket() {
+        use crate::manager_transfer::{
+            ManagementAppointment, ManagementCommand, ManagementGate, ManagementTicket,
+        };
+
+        let (server, port) = writable_mount();
+        grant_manage_scope(&port, "user-dev", Some("project-1"));
+        let appoint = |manager: &str, at: &str| {
+            appoint_manager(
+                &server,
+                post_endpoint(
+                    "/api/v1/management-appointments",
+                    Vec::new(),
+                    serde_json::json!({
+                        "project_id": "project-1",
+                        "manager_agent_id": manager,
+                        "grant_ref": "grant:manager-r2",
+                        "appointed_at": at,
+                        "expires_at": "2027-01-01T00:00:00Z",
+                        "commands": ["read_status", "plan_revise"],
+                    }),
+                ),
+            )
+        };
+
+        let (status, first) = json_of(appoint("agent-a", "2026-12-08T12:00:00Z").unwrap());
+        assert_eq!(status, 200);
+        assert_eq!(first["manager_agent_id"], "agent-a");
+        assert_eq!(first["authority_epoch"], 1);
+        assert_eq!(first["version"], 1);
+        let first_id = first["appointment_id"].as_str().unwrap().to_string();
+
+        let ticket = port
+            .with_store_mut_typed(
+                |store| {
+                    let appointment = ManagementAppointment::load(store, "company-1", &first_id)?
+                        .expect("委任应存在");
+                    let ticket = ManagementTicket::issue(
+                        &appointment,
+                        ManagementCommand::ReadStatus,
+                        "2026-12-08T12:00:00Z",
+                        "2026-12-08T12:15:00Z",
+                    )?;
+                    let mut gate = ManagementGate::new(store, "company-1", "host:local");
+                    let before = gate.submit(
+                        &ticket,
+                        "cmd-before-switch",
+                        "2026-12-08T12:10:00Z",
+                        now_ms(),
+                    )?;
+                    assert_eq!(before.authority_epoch, 1, "切换前旧票有效");
+                    Ok::<_, crate::manager_transfer::TransferError>(ticket)
+                },
+                || crate::manager_transfer::TransferError::CorruptScopeHead {
+                    scope_key: "project:project-1".to_string(),
+                    detail: "写连接互斥量中毒".to_string(),
+                },
+            )
+            .expect("切换前旧票应通过");
+
+        let (status, revoked) = json_of(
+            revoke_manager(
+                &server,
+                post_endpoint(
+                    &format!("/api/v1/management-appointments/{first_id}/revoke"),
+                    vec![("id", first_id.clone())],
+                    serde_json::json!({
+                        "expected_version": 1,
+                        "decided_at": "2026-12-08T12:20:00Z"
+                    }),
+                ),
+            )
+            .unwrap(),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(revoked["status"], "revoked");
+        assert_eq!(revoked["version"], 2);
+
+        let (status, second) = json_of(appoint("agent-b", "2026-12-08T12:30:00Z").unwrap());
+        assert_eq!(status, 200);
+        assert_eq!(second["manager_agent_id"], "agent-b");
+        assert_eq!(
+            second["authority_epoch"], 3,
+            "撤任占一个 epoch，新任命再 +1"
+        );
+        assert_eq!(second["version"], 1);
+
+        port.with_store_mut_typed(
+            |store| {
+                let mut gate = ManagementGate::new(store, "company-1", "host:local");
+                let err = gate
+                    .submit(
+                        &ticket,
+                        "cmd-after-switch",
+                        "2026-12-08T12:35:00Z",
+                        now_ms(),
+                    )
+                    .expect_err("撤任后旧票必须失效");
+                match err {
+                    crate::manager_transfer::TransferError::Rejected {
+                        code: crate::manager_transfer::CommandRejectionCode::StaleAppointment,
+                        ..
+                    } => {}
+                    other => panic!("期望 stale_appointment，实际 {other:?}"),
+                }
+                Ok::<(), crate::manager_transfer::TransferError>(())
+            },
+            || crate::manager_transfer::TransferError::CorruptScopeHead {
+                scope_key: "project:project-1".to_string(),
+                detail: "写连接互斥量中毒".to_string(),
+            },
+        )
+        .expect("旧票拒绝路径应可审计");
+
+        let endpoint = EndpointRequest {
+            request: crate::http_router::Request::new(
+                "GET",
+                "/api/v1/projects/project-1/management-appointments",
+            ),
+            params: vec![("id", "project-1".to_string())],
+            subject: None,
+        };
+        let (status, view) = json_of(read_management_appointments(&server, endpoint).unwrap());
+        assert_eq!(status, 200);
+        assert_eq!(view["scope"], "project:project-1");
+        assert_eq!(view["authority_epoch"], 3);
+        assert_eq!(view["current_appointment_id"], second["appointment_id"]);
+        assert_eq!(view["appointments"].as_array().map(Vec::len), Some(2));
+    }
+
+    /// 负责人任命不是任何人可做：没有作用域 ManageScope 时拒绝且不写数据库。
+    #[test]
+    fn management_appointment_requires_manage_scope() {
+        let (server, port) = writable_mount();
+        let reply = appoint_manager(
+            &server,
+            post_endpoint(
+                "/api/v1/management-appointments",
+                Vec::new(),
+                serde_json::json!({
+                    "project_id": "project-1",
+                    "manager_agent_id": "agent-a",
+                    "grant_ref": "grant:x",
+                    "commands": ["read_status"],
+                }),
+            ),
+        )
+        .expect("403 是普通 JSON 响应，不是传输错误");
+        let (status, value) = json_of(reply);
+        assert_eq!(status, 403);
+        assert_eq!(value["error"], "BOD_SCOPE_DENIED");
+        assert_eq!(count_rows(&port, "management_appointments"), 0);
+    }
+
+    /// 渠道登记/撤销：路径只在 register 时采身份；撤销只按 id；无管理权 403。
+    #[test]
+    fn file_channel_endpoint_registers_revokes_and_rejects_bad_shapes() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bod-channel-endpoint-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("目的地目录应可建");
+        let path = dir.to_str().expect("临时目录是 UTF-8").to_string();
+
+        let (server, port) = writable_mount();
+        grant_manage_scope(&port, "user-dev", Some("project-1"));
+        let ask = |operation: &str, channel: &str, with_path: Option<&str>| {
+            let mut body = serde_json::json!({
+                "operation": operation,
+                "project_id": "project-1",
+                "channel_id": channel,
+            });
+            if let Some(path) = with_path {
+                body["path"] = serde_json::json!(path);
+            }
+            apply_file_channel(
+                &server,
+                post_endpoint("/api/v1/file-channels", Vec::new(), body),
+            )
+        };
+
+        // 登记 → registered，目录身份落库
+        match ask("register", "ch-a", Some(&path)) {
+            Ok(Reply::Json { status, value }) => {
+                assert_eq!(status, 200);
+                assert_eq!(value["status"], "registered");
+                assert_eq!(value["channel_id"], "ch-a");
+            }
+            _ => panic!("登记应返回普通 JSON 响应"),
+        }
+        assert_eq!(count_rows(&port, "file_upload_channels"), 1);
+
+        // 重复登记同目录 → replay，不产生第二行
+        match ask("register", "ch-a", Some(&path)) {
+            Ok(Reply::Json { status, value }) => {
+                assert_eq!(status, 200);
+                assert_eq!(value["status"], "replay");
+            }
+            _ => panic!("重复登记应重放"),
+        }
+        assert_eq!(count_rows(&port, "file_upload_channels"), 1);
+
+        // register 缺 path、revoke 带 path 都是 422，且不写行
+        let missing = match ask("register", "ch-b", None) {
+            Err(err) => err,
+            Ok(_) => panic!("register 缺 path 必须拒绝"),
+        };
+        assert_eq!(
+            (missing.status, missing.code),
+            (422, "BOD_CHANNEL_PATH_REQUIRED")
+        );
+        let with_path = match ask("revoke", "ch-a", Some(&path)) {
+            Err(err) => err,
+            Ok(_) => panic!("revoke 带 path 必须拒绝"),
+        };
+        assert_eq!(
+            (with_path.status, with_path.code),
+            (422, "BOD_CHANNEL_PATH_NOT_ALLOWED")
+        );
+
+        // 撤销 → revoked；再撤销 → replay
+        match ask("revoke", "ch-a", None) {
+            Ok(Reply::Json { value, .. }) => assert_eq!(value["status"], "revoked"),
+            _ => panic!("撤销应成功"),
+        }
+        match ask("revoke", "ch-a", None) {
+            Ok(Reply::Json { value, .. }) => assert_eq!(value["status"], "replay"),
+            _ => panic!("重复撤销应重放"),
+        }
+        // 未登记渠道 → 404；与「不存在」同答
+        let absent = match ask("revoke", "ch-missing", None) {
+            Err(err) => err,
+            Ok(_) => panic!("未登记渠道必须拒绝"),
+        };
+        assert_eq!(
+            (absent.status, absent.code),
+            (404, "BOD_CHANNEL_NOT_REGISTERED")
+        );
+
+        // 无 ManageScope → 403，且渠道行数不变
+        let (server_denied, port_denied) = writable_mount();
+        let denied = match apply_file_channel(
+            &server_denied,
+            post_endpoint(
+                "/api/v1/file-channels",
+                Vec::new(),
+                serde_json::json!({
+                    "operation": "register",
+                    "project_id": "project-1",
+                    "channel_id": "ch-denied",
+                    "path": path,
+                }),
+            ),
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("无 ManageScope 必须拒绝"),
+        };
+        assert_eq!((denied.status, denied.code), (403, "BOD_CHANNEL_DENIED"));
+        assert_eq!(count_rows(&port_denied, "file_upload_channels"), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 档位命令的宿主入口：本地校验泄漏到接口时用稳定码 + 完整说明，而不是只给一个 422。
+    #[test]
+    fn tier_decision_endpoint_reports_unknown_facts_with_a_message() {
+        let (server, _port) = writable_mount();
+        let endpoint = post_endpoint(
+            "/api/v1/tier-decisions",
+            Vec::new(),
+            serde_json::json!({
+                "issue_uid": "issue-1",
+                "observation_window": "window-1",
+                "fired": ["counter-evidance"],
+            }),
+        );
+        match decide_tier(&server, endpoint) {
+            Ok(Reply::Json { status, value }) => {
+                assert_eq!(status, 422);
+                assert_eq!(value["error"], "TIER_UNKNOWN_TRIGGER");
+                assert!(
+                    value["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("未知的触发事实"),
+                    "应说明是哪个事实名错了：{value}"
+                );
+            }
+            _ => panic!("未知触发事实应返回 422 JSON"),
         }
     }
 
@@ -6526,7 +8682,7 @@ mod tests {
     fn json_of(reply: Reply) -> (u16, serde_json::Value) {
         match reply {
             Reply::Json { status, value } => (status, value),
-            Reply::Upgrade { .. } => panic!("写操作产出的是普通响应"),
+            Reply::Upgrade { .. } | Reply::Bytes { .. } => panic!("写操作产出的是普通响应"),
         }
     }
 
@@ -6597,6 +8753,7 @@ mod tests {
                 &format!("/api/v1/delivery-tracking/{tracking_id}"),
             ),
             params: vec![("id", tracking_id.to_string())],
+            subject: None,
         };
         json_of(read_tracking(server, endpoint).expect("导入后应可读")).1
     }
@@ -7886,6 +10043,7 @@ mod tests {
         let endpoint = EndpointRequest {
             request: crate::http_router::Request::new("GET", "/api/v1/privacy/diagnostic-preview"),
             params: Vec::new(),
+            subject: None,
         };
         let (status, view) =
             json_of(read_diagnostic_preview(&server, endpoint).expect("预览应可读"));
@@ -8115,6 +10273,7 @@ mod tests {
         let endpoint = EndpointRequest {
             request: crate::http_router::Request::new("GET", path),
             params: Vec::new(),
+            subject: None,
         };
         let handler = if path.starts_with("/api/v1/workbench/assignments") {
             read_workbench_assignments
@@ -9508,6 +11667,7 @@ mod tests {
                 &format!("/api/v1/workbench/deliverables/{tracking_id}"),
             ),
             params: vec![("id", tracking_id.to_string())],
+            subject: None,
         };
         read_workbench_deliverable_detail(server, endpoint).map(|reply| json_of(reply).1)
     }
@@ -10644,13 +12804,21 @@ mod tests {
             entries[0]
         );
 
-        // 规格明令：现场未生效时没有「客户已使用」的验收回执。本仓没有这个来源，
-        // 所以它不能以任何字段形式出现——扫全树，不只扫第一层。
+        // 本夹具没有客户签收：字段可以存在，但必须是空数组；不得出现「已使用」，
+        // 也不得把空数组写成一条回执。
+        assert_eq!(
+            body["targets"][0]["acceptance_receipts"]
+                .as_array()
+                .map(Vec::len),
+            Some(0),
+            "没有签收时必须为空，不得凭空造一条：{body}"
+        );
         let mut keys = Vec::new();
         all_keys(&body, &mut keys);
         for key in &keys {
             assert!(
-                !key.contains("used") && !key.contains("acceptance"),
+                !key.contains("used")
+                    && (!key.contains("acceptance") || key == "acceptance_receipts"),
                 "不得凭空输出验收/使用回执字段 `{key}`：{body}"
             );
         }
@@ -11448,13 +13616,17 @@ mod action_rules {
     ) -> EndpointRequest {
         let mut request = crate::http_router::Request::new("POST", path);
         request.body = body.to_string();
-        EndpointRequest { request, params }
+        EndpointRequest {
+            request,
+            params,
+            subject: None,
+        }
     }
 
     fn json_of(reply: Reply) -> (u16, serde_json::Value) {
         match reply {
             Reply::Json { status, value } => (status, value),
-            Reply::Upgrade { .. } => panic!("处置端点不产出长连接"),
+            Reply::Upgrade { .. } | Reply::Bytes { .. } => panic!("处置端点不产出长连接"),
         }
     }
 
@@ -11548,6 +13720,7 @@ mod action_rules {
         EndpointRequest {
             request: crate::http_router::Request::new("GET", path),
             params,
+            subject: None,
         }
     }
 
@@ -11564,6 +13737,7 @@ mod action_rules {
         EndpointRequest {
             request,
             params: vec![("id", "mat-1".to_string())],
+            subject: None,
         }
     }
 

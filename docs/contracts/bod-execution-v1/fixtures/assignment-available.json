@@ -1,0 +1,8 @@
+{
+  "message": "AssignmentAvailable",
+  "request_id": "req-20261210-0011",
+  "node_id": "node-builder-01",
+  "project_ids": [
+    "proj-demo"
+  ]
+}

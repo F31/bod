@@ -14,10 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const CLI_USER: &str = "cli-actor";
 
-/// 测试里的写宿主：`tracking` 的写路径只有宿主。
+/// 测试里的写宿主：`tracking` 与 `channel` 的写路径都只有宿主。
 ///
-/// `channel register` 仍是直连库（5.1 只覆盖 `bod tracking` 这一族），而宿主在跑就
-/// 握着写锁——所以登记必须落在宿主起来之前。
+/// 渠道登记也经宿主（ADR-0011）：先起宿主，再 `channel register --descriptor`。
 struct Host {
     child: std::process::Child,
     descriptor: PathBuf,
@@ -131,17 +130,17 @@ impl Fixture {
         drop(taken);
     }
 
-    /// 登记渠道（直连库）→ 起宿主 → 装配草稿 → 提交发送意图，交回意图 ID。
+    /// 起宿主 → 登记渠道 → 装配草稿 → 提交发送意图，交回意图 ID。
+    ///
+    /// 渠道登记与其它写命令一样只走宿主：`channel register --db` 已不再存在。
     fn prepare_send(&self) -> String {
-        let db = self.db.to_str().unwrap();
+        let desc = self.descriptor();
         let dest = self.dest.to_str().unwrap();
         let (code, stdout, stderr) = self.run(&[
             "channel",
             "register",
-            "--db",
-            db,
-            "--company",
-            "company-default",
+            "--descriptor",
+            desc.as_str(),
             "--project",
             "project-1",
             "--channel-id",
@@ -152,8 +151,6 @@ impl Fixture {
         ]);
         assert_eq!(code, 0, "stderr: {stderr} stdout: {stdout}");
 
-        // 渠道登记已落库；现在起宿主，把后面的写命令全交给它。
-        let desc = self.descriptor();
         let (code, stdout, stderr) = self.run(&[
             "tracking",
             "draft",
@@ -249,6 +246,7 @@ fn seed(path: &Path) {
             tracking_id: "dt-1".to_string(),
             target_id: "t-1".to_string(),
             kind: ObservationKind::Deployment,
+            content_kind: None,
             source_kind: "connector",
             source_ref: "acme/web#318".to_string(),
             source_revision_id: None,
@@ -404,19 +402,13 @@ fn upload_refuses_a_path_argument() {
 #[test]
 fn unauthorized_member_cannot_upload() {
     let fx = Fixture::new();
-    rusqlite::Connection::open(&fx.db)
-        .unwrap()
-        .execute_batch("UPDATE release_operators SET active = 0")
-        .unwrap();
-    let db = fx.db.to_str().unwrap();
+    let desc = fx.descriptor();
     let dest = fx.dest.to_str().unwrap();
     let (code, stdout, stderr) = fx.run(&[
         "channel",
         "register",
-        "--db",
-        db,
-        "--company",
-        "company-default",
+        "--descriptor",
+        desc.as_str(),
         "--project",
         "project-1",
         "--channel-id",
@@ -426,6 +418,12 @@ fn unauthorized_member_cannot_upload() {
         "--json",
     ]);
     assert_eq!(code, 0, "stderr: {stderr} stdout: {stdout}");
+    // 直连改库只在宿主不在时做：它是「造一个已有状态」，不是产品的第二条写路径。
+    fx.stop_host();
+    rusqlite::Connection::open(&fx.db)
+        .unwrap()
+        .execute_batch("UPDATE release_operators SET active = 0")
+        .unwrap();
     let desc = fx.descriptor();
     let (code, _, stderr) = fx.run(&[
         "tracking",

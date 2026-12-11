@@ -1,11 +1,11 @@
 //! P2 任务 4.4 / 5.2：真实演练取样记录。
 //!
-//! 4.4 要「人工耗时」，5.2 要「与手工交接的同类任务对照」。这两项都只能由人跑出来，
-//! 但**「人跑出来的读数」与「人写进去的数字」必须能区分**——否则任何人敲一个
-//! `--human-minutes 12` 就能让报告显示实测值，报告失去证据价值。
+//! 4.4 要「接管耗时」，5.2 要「与裸交接的同类任务对照」。执行者可以是 Agent；
+//! 人类只做需求、审批与验收。但**「动作发生时算出的读数」与「事后填进去的数字」必须能区分**——
+//! 否则任何人敲一个 `--human-minutes 12` 就能让报告显示实测值，报告失去证据价值。
 //!
-//! 本模块把秒表交给机器：演练者只在**动作发生时**打一个档位，时间戳由系统读时钟写入
-//! `drill.timeline`，人工耗时由两端时间戳**算出来**，不接受外部输入。报告的每一项都能
+//! 本模块把秒表交给机器：执行者只在**动作发生时**打一个档位，时间戳由系统读时钟写入
+//! `drill.timeline`，接管耗时由两端时间戳**算出来**，不接受外部输入。报告的每一项都能
 //! 回到「谁、什么时候、按了哪一档」。
 //!
 //! 三条边界：
@@ -27,6 +27,9 @@ pub const META_FILE: &str = "drill.meta";
 pub const TIMELINE_FILE: &str = "drill.timeline";
 pub const SUMMARY_FILE: &str = "drill.summary";
 pub const ARMS_FILE: &str = "drill.arms";
+pub const EXPORT_SCHEMA: &str = "bod.handoff.drill.export/v1";
+pub const EXPORT_HANDOFF: &str = "handoff.md";
+pub const EXPORT_MANIFEST: &str = "handoff.sha256";
 
 /// 演练档位。顺序即约束：`last_action` 之前必须有 `task_ready`，
 /// `handoff_done` 之前必须有 `last_action`，复核段在交接之后且成对。
@@ -38,9 +41,9 @@ pub enum DrillStep {
     LastAction,
     /// 接手者**第一次有效动作**：秒表终点，两者之差即「接管就绪耗时」。
     HandoffDone,
-    /// 人工复核开始（可选）。
+    /// 复核开始（可选）。
     VerifyBegin,
-    /// 人工复核结束（可选），与 `VerifyBegin` 之差即「人工补充时间」的一部分。
+    /// 复核结束（可选），与 `VerifyBegin` 之差即「上下文重建时间」的一部分。
     VerifyEnd,
 }
 
@@ -92,7 +95,7 @@ pub struct TimelineEntry {
     pub note: String,
 }
 
-/// 封存时写入的汇总：人工耗时**只在这里出现一次**，且由时间戳算出。
+/// 封存时写入的汇总：接管耗时**只在这里出现一次**，且由时间戳算出。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrillSummary {
     pub closed_at_ms: i64,
@@ -129,7 +132,7 @@ impl DrillSession {
     pub fn handoff_minutes(&self) -> Result<f64, String> {
         match &self.summary {
             Some(summary) => Ok(summary.handoff_minutes()),
-            None => Err(self.missing_hint("无法给出人工耗时")),
+            None => Err(self.missing_hint("无法给出接管耗时")),
         }
     }
 
@@ -177,7 +180,7 @@ impl DrillSession {
     }
 }
 
-/// 对照实验的一侧。5.2 要「手工交接」和「系统交接」做同一类任务。
+/// 对照实验的一侧。5.2 要「裸交接」和「系统交接」做同一类任务。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arm {
     Manual,
@@ -194,7 +197,7 @@ impl Arm {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Manual => "手工交接",
+            Self::Manual => "裸交接",
             Self::Bod => "bod 交接",
         }
     }
@@ -213,12 +216,14 @@ impl Arm {
 pub struct ArmMetrics {
     /// 接管就绪耗时（秒）。
     pub ready_seconds: f64,
-    /// 员工中断数。
+    /// 操作者介入。
     pub interruptions: u32,
     /// 重复执行数。
     pub duplicate_runs: u32,
-    /// 人工补充时间（分钟）。
+    /// 上下文重建时间（分钟）。
     pub manual_minutes: f64,
+    /// 上下文重建工具调用数（可选；与分钟二选一即可，至少记一项）。
+    pub context_calls: Option<u32>,
 }
 
 impl ArmMetrics {
@@ -381,6 +386,10 @@ pub fn load(root: &Path) -> Result<DrillSession, String> {
                     interruptions: integer(&value, "interruptions").max(0) as u32,
                     duplicate_runs: integer(&value, "duplicate_runs").max(0) as u32,
                     manual_minutes: float(&value, "manual_minutes"),
+                    context_calls: value
+                        .get("context_calls")
+                        .and_then(|item| item.as_u64())
+                        .map(|item| item as u32),
                 },
                 recorded_at_ms: integer(&value, "recorded_at_ms"),
                 note: text(&value, "note"),
@@ -622,6 +631,7 @@ pub fn record_arm(
         "interruptions": metrics.interruptions,
         "duplicate_runs": metrics.duplicate_runs,
         "manual_minutes": metrics.manual_minutes,
+        "context_calls": metrics.context_calls,
         "recorded_at_ms": at_ms,
         "note": note.trim(),
     })
@@ -634,6 +644,72 @@ pub fn record_arm(
     writeln!(file, "{line}").map_err(|error| format!("追加对照记录失败: {error}"))?;
     let _ = session;
     load(root)
+}
+
+/// 导出一份只读交接快照：原始 drill 目录不被接手方写入，快照本身带摘要。
+///
+/// 用途：把 `drill.meta` / `drill.timeline` / 渲染后的 `handoff.md` 复制到新目录，
+/// 文件置为只读，并写 `handoff.sha256` 清单。接手方只读快照，不碰原始时间线。
+pub fn export(root: &Path, out: &Path) -> Result<String, String> {
+    let session = load(root)?;
+    if out.exists() {
+        let mut entries = fs::read_dir(out)
+            .map_err(|error| format!("读导出目录 {} 失败: {error}", out.display()))?;
+        if entries.next().is_some() {
+            return Err(format!(
+                "导出目录 {} 非空；换一个新目录，不覆盖已有交接快照",
+                out.display()
+            ));
+        }
+    }
+    fs::create_dir_all(out)
+        .map_err(|error| format!("建导出目录 {} 失败: {error}", out.display()))?;
+    let handoff = to_markdown(&session);
+    let meta =
+        fs::read(meta_path(root)).map_err(|error| format!("读 {META_FILE} 失败: {error}"))?;
+    let timeline = fs::read(timeline_path(root))
+        .map_err(|error| format!("读 {TIMELINE_FILE} 失败: {error}"))?;
+    let files = [
+        (META_FILE, meta.as_slice()),
+        (TIMELINE_FILE, timeline.as_slice()),
+        (EXPORT_HANDOFF, handoff.as_bytes()),
+    ];
+    let mut manifest = serde_json::Map::new();
+    for (name, bytes) in files {
+        let path = out.join(name);
+        fs::write(&path, bytes).map_err(|error| format!("写 {} 失败: {error}", path.display()))?;
+        let mut permissions = fs::metadata(&path)
+            .map_err(|error| format!("读 {} 元数据失败: {error}", path.display()))?
+            .permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions)
+            .map_err(|error| format!("置只读 {} 失败: {error}", path.display()))?;
+        manifest.insert(
+            name.to_string(),
+            serde_json::Value::String(format!("sha256:{}", bod_core::artifact::sha256_hex(bytes))),
+        );
+    }
+    let value = serde_json::json!({
+        "schema": EXPORT_SCHEMA,
+        "source": root.display().to_string(),
+        "files": manifest,
+    });
+    let manifest_path = out.join(EXPORT_MANIFEST);
+    fs::write(&manifest_path, value.to_string())
+        .map_err(|error| format!("写 {} 失败: {error}", manifest_path.display()))?;
+    let mut permissions = fs::metadata(&manifest_path)
+        .map_err(|error| format!("读 {} 元数据失败: {error}", manifest_path.display()))?
+        .permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&manifest_path, permissions)
+        .map_err(|error| format!("置只读 {} 失败: {error}", manifest_path.display()))?;
+    Ok(format!(
+        "已导出只读交接快照：{}\n- 渲染文件: {}\n- 摘要清单: {}\n- 来源: {}\n",
+        out.display(),
+        out.join(EXPORT_HANDOFF).display(),
+        manifest_path.display(),
+        root.display()
+    ))
 }
 
 // ---------------------------------------------------------------- 报告
@@ -677,7 +753,7 @@ fn incomplete_items(session: &DrillSession) -> Vec<String> {
         }
     }
     if session.arms.is_empty() {
-        items.push("没有任何对照记录；5.2 需要手工交接与 bod 交接各至少一次".to_string());
+        items.push("没有任何对照记录；5.2 需要裸交接与 bod 交接各至少一次".to_string());
     }
     items
 }
@@ -722,7 +798,7 @@ pub fn to_markdown(session: &DrillSession) -> String {
         out.push('\n');
     }
 
-    out.push_str("## 人工耗时\n\n");
+    out.push_str("## 接管耗时\n\n");
     match &session.summary {
         Some(summary) => {
             out.push_str(&format!(
@@ -732,9 +808,9 @@ pub fn to_markdown(session: &DrillSession) -> String {
             ));
             match summary.verify_minutes() {
                 Some(minutes) => out.push_str(&format!(
-                    "- 人工复核: {minutes:.1} 分钟（`verify_begin` → `verify_end`）\n"
+                    "- 复核: {minutes:.1} 分钟（`verify_begin` → `verify_end`）\n"
                 )),
-                None => out.push_str("- 人工复核: 未成对记录复核段（不是 0，是没测到）\n"),
+                None => out.push_str("- 复核: 未成对记录复核段（不是 0，是没测到）\n"),
             }
             out.push_str(&format!(
                 "- 来源: `{}`（{} 档，封存于 {}）\n\n",
@@ -754,7 +830,7 @@ pub fn to_markdown(session: &DrillSession) -> String {
         }
     }
 
-    out.push_str("## 与手工交接的对照（5.2）\n\n");
+    out.push_str("## 与裸交接的对照（5.2）\n\n");
     out.push_str(&arms_markdown(session));
     out
 }
@@ -767,14 +843,14 @@ pub fn arms_markdown(session: &DrillSession) -> String {
         out.push_str("没有任何对照记录。\n\n");
     } else {
         out.push_str(
-            "| 对照臂 | 样本数 | 接管就绪（s） | 员工中断数 | 重复执行数 | 人工补充（min） |\n",
+            "| 对照臂 | 样本数 | 接管就绪（s） | 操作者介入 | 重复执行数 | 上下文重建（min） | 上下文调用 |\n",
         );
-        out.push_str("| --- | --- | --- | --- | --- | --- |\n");
+        out.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
         for arm in [Arm::Manual, Arm::Bod] {
             let rows: Vec<&ArmRecord> =
                 session.arms.iter().filter(|item| item.arm == arm).collect();
             if rows.is_empty() {
-                out.push_str(&format!("| {} | 0 | — | — | — | — |\n", arm.label()));
+                out.push_str(&format!("| {} | 0 | — | — | — | — | — |\n", arm.label()));
                 continue;
             }
             let count = rows.len() as f64;
@@ -796,19 +872,27 @@ pub fn arms_markdown(session: &DrillSession) -> String {
                 .map(|item| item.metrics.manual_minutes)
                 .sum::<f64>()
                 / count;
+            let calls = rows
+                .iter()
+                .map(|item| item.metrics.context_calls)
+                .collect::<Option<Vec<u32>>>();
+            let calls = calls
+                .map(|items| items.iter().sum::<u32>().to_string())
+                .unwrap_or_else(|| "—".to_string());
             out.push_str(&format!(
-                "| {} | {} | {:.1} | {} | {} | {:.1} |\n",
+                "| {} | {} | {:.1} | {} | {} | {:.1} | {} |\n",
                 arm.label(),
                 rows.len(),
                 ready,
                 interruptions,
                 duplicates,
-                manual
+                manual,
+                calls
             ));
         }
         out.push('\n');
         out.push_str(
-            "口径：多样本时接管就绪与人工补充取均值，中断数与重复执行数取合计；未做归一化。\n",
+            "口径：多样本时接管就绪与上下文重建取均值，中断数、重复执行数与上下文调用取合计；未做归一化。\n",
         );
         out.push_str(
             "**本表只列原始读数**：样本量这么小，任何「提升 X%」的说法都不成立，5.2 也不预设提升比例。\n\n",
@@ -817,7 +901,7 @@ pub fn arms_markdown(session: &DrillSession) -> String {
 
     let incomplete = incomplete_items(session);
     if incomplete.is_empty() {
-        out.push_str("未完成项: 无（两臂各有样本，四项指标齐全）\n");
+        out.push_str("未完成项: 无（两臂各有样本，指标齐全）\n");
     } else {
         out.push_str("未完成项:\n");
         for item in &incomplete {
@@ -849,6 +933,7 @@ pub fn to_json(session: &DrillSession) -> String {
                 "interruptions": item.metrics.interruptions,
                 "duplicate_runs": item.metrics.duplicate_runs,
                 "manual_minutes": item.metrics.manual_minutes,
+                "context_calls": item.metrics.context_calls,
                 "recorded_at_ms": item.recorded_at_ms,
                 "note": item.note,
             })
@@ -906,6 +991,39 @@ mod tests {
         assert!((minutes - 3.4).abs() < 1e-9, "实际 {minutes}");
         assert!(session.finished());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_is_read_only_and_does_not_mutate_source() {
+        let root = temp_root("export-src");
+        let out = temp_root("export-out");
+        start(&root, "eson", "bug", 1_000).expect("start");
+        mark(&root, DrillStep::TaskReady, "ready", 1_100).expect("ready");
+        mark(&root, DrillStep::LastAction, "stop", 2_000).expect("last");
+        let source_before = fs::read(timeline_path(&root)).expect("source timeline");
+        let report = export(&root, &out).expect("export");
+        assert!(report.contains("handoff.md"), "{report}");
+        for name in [META_FILE, TIMELINE_FILE, EXPORT_HANDOFF, EXPORT_MANIFEST] {
+            let meta = fs::metadata(out.join(name)).expect(name);
+            assert!(meta.permissions().readonly(), "{name} 必须只读");
+        }
+        assert_eq!(
+            fs::read(timeline_path(&root)).expect("source after"),
+            source_before,
+            "导出不得改写原始时间线"
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join(EXPORT_MANIFEST)).expect("manifest"))
+                .expect("manifest json");
+        assert_eq!(manifest["schema"], EXPORT_SCHEMA);
+        assert!(
+            manifest["files"][EXPORT_HANDOFF]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("sha256:")
+        );
+        let second = export(&root, &out);
+        assert!(second.is_err(), "非空导出目录必须拒绝覆盖");
     }
 
     #[test]
@@ -997,12 +1115,13 @@ mod tests {
             interruptions: 3,
             duplicate_runs: 1,
             manual_minutes: 18.5,
+            context_calls: Some(12),
         };
         record_arm(&root, Arm::Manual, &metrics, "手工邮件交接", 300_000).expect("arm");
         let session = load(&root).expect("load");
         let report = to_markdown(&session);
         assert!(
-            report.contains("| 手工交接 | 1 | 412.0 | 3 | 1 | 18.5 |"),
+            report.contains("| 裸交接 | 1 | 412.0 | 3 | 1 | 18.5 | 12 |"),
             "{report}"
         );
         assert!(report.contains("未完成项"), "{report}");
@@ -1024,6 +1143,7 @@ mod tests {
             interruptions: 0,
             duplicate_runs: 0,
             manual_minutes: 1.0,
+            context_calls: None,
         };
         assert!(record_arm(&root, Arm::Bod, &bad, "", 300_000).is_err());
         let negative = ArmMetrics {
@@ -1031,6 +1151,7 @@ mod tests {
             interruptions: 0,
             duplicate_runs: 0,
             manual_minutes: -1.0,
+            context_calls: None,
         };
         assert!(record_arm(&root, Arm::Bod, &negative, "", 300_000).is_err());
         let session = load(&root).expect("load");

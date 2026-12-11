@@ -1,0 +1,13 @@
+{
+  "description": "意图请求摘要测试向量。request_digest = sha256(bod-canonical-json-v1(action))，带 sha256: 前缀，无域分隔。",
+  "action": {
+    "type": "terminal.exec",
+    "argv": [
+      "make",
+      "test"
+    ],
+    "cwd": "services/api"
+  },
+  "canonical_action_json": "{\"argv\":[\"make\",\"test\"],\"cwd\":\"services/api\",\"type\":\"terminal.exec\"}",
+  "request_digest": "sha256:6ff5c8603410c7101ac7ed7d485ead2527acab27640e92ce3aef4c15242aa76d"
+}

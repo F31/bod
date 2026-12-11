@@ -1,0 +1,47 @@
+{
+  "description": "主版本不是 bod-execution/v1：宿主先判版本再判结构。",
+  "message": {
+    "message": "Register",
+    "request_id": "req-20261210-0001",
+    "node_id": "node-builder-01",
+    "node_version": "0.4.0",
+    "protocol_version": "bod-execution/v2",
+    "contract_revision": 2,
+    "platform": {
+      "os": "linux",
+      "arch": "x86_64"
+    },
+    "adapters": [
+      {
+        "adapter_id": "workbuddy-acp",
+        "version": "0.5.0",
+        "protocol": "acp",
+        "capabilities": [
+          "fs",
+          "terminal",
+          "observe",
+          "cancel",
+          "artifacts"
+        ],
+        "isolation_level": "process",
+        "evidence_level": "probed",
+        "platform": {
+          "os": "windows",
+          "arch": "x86_64"
+        },
+        "session_strategies": [
+          "per-attempt"
+        ]
+      }
+    ],
+    "key_id": "node-key-1",
+    "public_key": "ed25519:YVCkfMBRLV1v9TvNlRcO6HKsVTxmsbbcaoiJntjFZOo=",
+    "projects_offered": [
+      "proj-demo"
+    ]
+  },
+  "expect": {
+    "schema_valid": false,
+    "error": "BOD_NODE_PROTOCOL_INCOMPATIBLE"
+  }
+}

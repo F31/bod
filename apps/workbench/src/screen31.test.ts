@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 import {
   ASSIGNMENT_KINDS,
+  describeImpactPreview,
+  impactPreviewPath,
   buildAssignment,
   buildDraft,
   buildObservation,
@@ -266,4 +268,32 @@ test("补证回执写清落在哪个目标、结论有没有变，不替人宣�
   assert.match(text, /证据不足以改判/);
   assert.match(describeObservation({ ...response, applied: true }), /已按新证据重算/);
   assert.match(describeObservation({ ...response, replayed: true }), /同键重放/);
+});
+
+
+test("影响预览文案不把空候选写成没有影响，并明确没有差异事实源", () => {
+  const view = {
+    project_id: "p 1",
+    work_package_revision: "wp-1",
+    affected_targets: [],
+    revalidation_targets: [],
+    cost_basis: "unknown：没有成本事实源",
+    unknowns: ["没有登记依赖边"],
+  };
+  const lines = describeImpactPreview(view);
+  assert.match(lines.join("\n"), /不等于没有影响/);
+  assert.match(lines.join("\n"), /没有登记依赖边/);
+  assert.match(lines.join("\n"), /没有差异事实源/);
+  assert.equal(
+    impactPreviewPath("p 1", "wp/1"),
+    "/api/v1/workbench/impact-previews?project_id=p%201&work_package_revision=wp%2F1",
+  );
+  assert.match(describeImpactPreview({ ...view, revision_diff: {
+    compare_to: "wp-0",
+    spec_revision: "spec-0 -> spec-1",
+    acceptance_revision: "acc-0 -> acc-1",
+    spec_changed: true,
+    acceptance_changed: true,
+    note: "只比较修订标识，不比较内容",
+  } }).join("\n"), /只比较修订标识/);
 });

@@ -27,6 +27,13 @@ schemars = { version = "1.2.3", features = ["derive"] }
 # 级别由 BOD_LOG 映射到 LevelFilter 即可，不需要按 target 做正则匹配。
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json"] }
+# P6 2.10—2.16：bod-execution/v1 要求宿主独立验证 Ed25519 事件/批次签名并计算
+# bod-canonical-json-v1 的 SHA-256；令牌来自 OS 熵。三者都是节点接入的契约必需项，
+# 不引入 HTTP/TLS 运行时（TLS 仍由 ADR-0016 规定的前置代理终止）。
+base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"
+getrandom = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 # P3：通过已打开目录句柄读取卷号/文件号；std 对应接口尚未稳定。

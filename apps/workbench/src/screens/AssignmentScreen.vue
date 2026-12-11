@@ -20,6 +20,8 @@ import {
   buildSend,
   describeAssignment,
   describeDraft,
+  describeImpactPreview,
+  impactPreviewPath,
   describeObservation,
   describeSend,
   toTargets,
@@ -28,6 +30,7 @@ import type { AssignmentForm, DraftForm, ObservationForm, TargetInput } from "..
 import type {
   DeliveryObservationResponse,
   DraftResponse,
+  ImpactPreviewView,
   DraftSendResponse,
   WorkbenchAssignmentResponse,
 } from "../generated/api.js";
@@ -73,6 +76,15 @@ const savedDraft = ref<DraftResponse | null>(null);
 const receipt = ref<DraftSendResponse | null>(null);
 const observed = ref<DeliveryObservationResponse | null>(null);
 
+const impactRevision = ref("");
+const impactCompareTo = ref("");
+const impactPreview = ref<ImpactPreviewView | null>(null);
+const impactError = ref("");
+const impactBusy = ref(false);
+const impactLines = computed(() =>
+  impactPreview.value ? describeImpactPreview(impactPreview.value) : [],
+);
+
 /** 幂等键由界面持有：失败重试要落回同一次，改表单才换新键。 */
 const assignKey = ref("");
 const obsKey = ref("");
@@ -116,6 +128,27 @@ async function run(task: () => Promise<void>) {
     error.value = describeError(err);
   } finally {
     busy.value = false;
+  }
+}
+
+async function loadImpactPreview() {
+  const projectId = form.projectId.trim();
+  const revision = impactRevision.value.trim();
+  impactError.value = "";
+  if (!projectId || !revision) {
+    impactError.value = "影响预览需要项目标识与工作包修订";
+    return;
+  }
+  impactBusy.value = true;
+  try {
+    impactPreview.value = await props.client.get<ImpactPreviewView>(
+      impactPreviewPath(projectId, revision, impactCompareTo.value),
+    );
+  } catch (err) {
+    impactPreview.value = null;
+    impactError.value = describeError(err);
+  } finally {
+    impactBusy.value = false;
   }
 }
 
@@ -347,6 +380,31 @@ async function submitDraft() {
         宿主引用 {{ assignment.tracking_id }} · 修订 {{ assignment.version }} ·
         {{ assignment.created ? "新建" : "同键重放" }}
       </p>
+    </article>
+
+    <article class="card">
+      <h2>影响预览（只读）</h2>
+      <p class="hint">
+        预览只回答「哪些交付目标可能与这次工作包修订有关」。没有依赖边或目标关联时，
+        未知项会原样列出；界面不会把候选为空写成「没有影响」。
+      </p>
+      <div class="grid">
+        <label>
+          工作包修订
+          <input v-model="impactRevision" type="text" placeholder="wp-rev-1" />
+        </label>
+        <label>
+          对比旧修订（可空）
+          <input v-model="impactCompareTo" type="text" placeholder="wp-rev-0" />
+        </label>
+      </div>
+      <button type="button" :disabled="impactBusy" @click="loadImpactPreview">
+        {{ impactBusy ? "读取中…" : "读取影响预览" }}
+      </button>
+      <p v-if="impactError" class="error" role="alert">{{ impactError }}</p>
+      <ul v-if="impactLines.length > 0" class="reconciliation">
+        <li v-for="(line, index) in impactLines" :key="index">{{ line }}</li>
+      </ul>
     </article>
 
     <article class="card" :class="{ inactive: !assignment }">

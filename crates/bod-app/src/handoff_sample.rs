@@ -1,7 +1,7 @@
 //! P2 任务 4.4：接续样本驱动。
 //!
 //! 规格（`conformance-toolkit`「双运行时接续证据」）要求**至少两个已测运行配置在相同任务样本上
-//! 完成 L1/L2 接续**，报告记录环境、版本、样本、失败路径与人工耗时；缺任一项保持
+//! 完成 L1/L2 接续**，报告记录环境、版本、样本、失败路径与接管耗时；缺任一项保持
 //! Planned/Unverified。说明文字满足不了这条——缺的是一次真实可复跑的采样。
 //!
 //! 样本 `sample.resume-from-snapshot/v1` 做四件事：
@@ -21,7 +21,7 @@
 //!
 //! 三条边界，本模块不去越过：
 //!
-//! - **人工耗时不由本模块编造**。`HumanTime::Scripted` 表示「实测没有人工介入」，与
+//! - **接管耗时不由本模块编造**。`HumanTime::Scripted` 表示「实测没有操作者介入」，与
 //!   `HumanTime::Unrecorded`（没测）是两件事，报告分开呈现。
 //! - **L3 不做**。L3 还要求「核验输入与结论后再接续」，本样本没有该步骤，如实报
 //!   `unsupported(verified_continuation)`，不用 L1/L2 的通过冒充。
@@ -111,14 +111,14 @@ pub trait SampleConfig {
     }
 }
 
-/// 人工介入的实测值。
+/// 接管耗时的实测值（`HumanTime` 是历史类型名）。
 ///
 /// **实测与口述必须分开**：`Drilled` 来自 `drill.summary`（时间戳由系统时钟写入、由两端档位
 /// 算出），`Claimed` 是命令行徒手给的数字。两者都能写进报告，但只有前者能算 4.4 的
-/// 「人工耗时」证据——否则敲一个数字就能让报告显示实测值。
+/// 「接管耗时」证据——否则敲一个数字就能让报告显示实测值。执行者可以是 Agent。
 #[derive(Debug, Clone, PartialEq)]
 pub enum HumanTime {
-    /// 脚本驱动：实测**没有**人工介入。是测到的 0，不是没测。
+    /// 脚本驱动：实测**没有**操作者介入。是测到的 0，不是没测。
     Scripted,
     /// 真实演练记录算出分钟数（秒表：原执行者最后一次有效动作 → 接手者第一次有效动作）。
     Drilled { minutes: f64, source: String },
@@ -131,7 +131,7 @@ pub enum HumanTime {
 impl HumanTime {
     pub fn label(&self) -> String {
         match self {
-            Self::Scripted => "0（脚本化，无人工介入）".to_string(),
+            Self::Scripted => "0（脚本化，无操作者介入）".to_string(),
             Self::Drilled { minutes, source } => {
                 format!("{minutes:.1} 分钟（演练记录 {source}）")
             }
@@ -152,14 +152,14 @@ impl HumanTime {
     /// 报告里给「为什么不算」的一句话。
     pub fn caveat(&self) -> Option<&'static str> {
         match self {
-            Self::Claimed(_) => Some("口述值：没有演练记录，不能算 4.4 的人工耗时证据"),
+            Self::Claimed(_) => Some("口述值：没有演练记录，不能算 4.4 的接管耗时证据"),
             Self::Unrecorded => Some("未测：不能按 0 处理"),
             _ => None,
         }
     }
 }
 
-/// 从真实演练记录取人工耗时。**未封存或缺档位就报错**，不退回默认值。
+/// 从真实演练记录取接管耗时。**未封存或缺档位就报错**，不退回默认值。
 pub fn human_time_from_drill(root: &Path) -> Result<HumanTime, String> {
     let session = crate::handoff_drill::load(root)?;
     let minutes = session.handoff_minutes()?;
@@ -896,7 +896,7 @@ pub struct SampleReport {
     pub level: HandoffLevel,
     pub generated_at_ms: i64,
     pub records: Vec<SampleRecord>,
-    /// 真实演练记录：给了就附在报告里，让「人工耗时」与「5.2 对照」有出处可查。
+    /// 真实演练记录：给了就附在报告里，让「接管耗时」与「5.2 对照」有出处可查。
     pub drill: Option<crate::handoff_drill::DrillSession>,
 }
 
@@ -968,7 +968,7 @@ impl SampleReport {
         }
         out.push('\n');
 
-        out.push_str("| # | 运行配置 | 结果 | 人工耗时 | 用时 |\n");
+        out.push_str("| # | 运行配置 | 结果 | 接管耗时 | 用时 |\n");
         out.push_str("| --- | --- | --- | --- | --- |\n");
         for (index, record) in self.records.iter().enumerate() {
             out.push_str(&format!(
@@ -1025,13 +1025,13 @@ impl SampleReport {
             .filter(|item| item.human_time.is_evidenced())
             .count();
         out.push_str(&format!(
-            "\n人工耗时证据: {evidenced}/{}（脚本化零介入与演练记录算，口述值不算）\n",
+            "\n接管耗时证据: {evidenced}/{}（脚本化零介入与演练记录算，口述值不算）\n",
             self.records.len()
         ));
         if unrecorded.is_empty() {
-            out.push_str("\n人工耗时: 每条都有记录（脚本化样本记 0，不记“没测”）。\n");
+            out.push_str("\n接管耗时: 每条都有记录（脚本化样本记 0，不记“没测”）。\n");
         } else {
-            out.push_str("\n人工耗时: 下列配置未记录，不能按 0 处理。\n");
+            out.push_str("\n接管耗时: 下列配置未记录，不能按 0 处理。\n");
             for record in unrecorded {
                 out.push_str(&format!("- {}\n", record.profile.label()));
             }
@@ -1048,7 +1048,7 @@ impl SampleReport {
         }
 
         if let Some(drill) = &self.drill {
-            out.push_str("\n## 附：真实演练记录（4.4 人工耗时 / 5.2 对照）\n\n");
+            out.push_str("\n## 附：真实演练记录（4.4 接管耗时 / 5.2 对照）\n\n");
             out.push_str(&format!(
                 "- 演练者: {} / 任务类别: {}\n",
                 drill.meta.operator, drill.meta.task
@@ -1061,7 +1061,7 @@ impl SampleReport {
                     drill.source_label()
                 )),
                 None => out.push_str(
-                    "- 演练未封存：不能提供人工耗时（先 `bod handoff drill finish`）\n\n",
+                    "- 演练未封存：不能提供接管耗时（先 `bod handoff drill finish`）\n\n",
                 ),
             }
             out.push_str(&crate::handoff_drill::arms_markdown(drill));
@@ -1511,7 +1511,7 @@ mod tests {
         assert!(report.claim().line().contains("(1/2)"));
     }
 
-    /// 失败与不适用都要留在报告里，且人工耗时未记录不能被当成 0。
+    /// 失败与不适用都要留在报告里，且接管耗时未记录不能被当成 0。
     #[test]
     fn failures_are_kept_and_unrecorded_human_time_is_flagged() {
         let mut report = SampleReport::new(HandoffLevel::L2, 1_763_600_500_000);

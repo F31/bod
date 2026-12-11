@@ -44,6 +44,45 @@ test("客户端把密钥放进 Authorization 而不是 URL", async () => {
   }
 });
 
+test("有主体令牌时用它，没有时才回退会话密钥", async () => {
+  const seen: RequestInit[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    seen.push(init ?? {});
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    let calls = 0;
+    const client = createClient({
+      address: "127.0.0.1:53001",
+      sessionKey: "s3cret",
+      subjectToken: async () => {
+        calls += 1;
+        return "subject-token";
+      },
+    });
+    await client.get("/api/v1/one");
+    await client.get("/api/v1/two");
+    const headers = seen.map(
+      (init) => (init.headers as Record<string, string>).authorization,
+    );
+    assert.deepEqual(headers, ["Bearer subject-token", "Bearer subject-token"]);
+    assert.equal(calls, 2, "每次请求都问一次，过期由提供方重换");
+
+    const fallback = createClient({
+      address: "127.0.0.1:53001",
+      sessionKey: "fallback",
+      subjectToken: async () => null,
+    });
+    await fallback.get("/api/v1/three");
+    const last = seen[seen.length - 1]?.headers as Record<string, string>;
+    assert.equal(last.authorization, "Bearer fallback");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test("宿主拒绝映射成带稳定码的 ApiError，GET 不带 Content-Type", async () => {
   const seen: RequestInit[] = [];
   const original = globalThis.fetch;
@@ -90,4 +129,28 @@ test("错误文本展示前脱敏", () => {
   const text = describeError(new ApiError(500, "BOD_INTERNAL", "token sk-abcdefgh1234 leaked"));
   assert.match(text, /<redacted>/);
   assert.ok(!text.includes("sk-abcdefgh1234"), text);
+});
+
+test("控制面调用只认宿主会话密钥，即使有主体令牌也不用它", async () => {
+  const seen: RequestInit[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    seen.push(init ?? {});
+    return new Response(JSON.stringify({ items: [] }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    const client = createClient({
+      address: "127.0.0.1:53001",
+      sessionKey: "session-key",
+      subjectToken: async () => "subject-token",
+    });
+    await client.getControl("/_bod/node/pairings");
+    await client.postControl("/_bod/node/pairing-codes", {});
+    const headers = seen.map(
+      (init) => (init.headers as Record<string, string>).authorization,
+    );
+    assert.deepEqual(headers, ["Bearer session-key", "Bearer session-key"]);
+  } finally {
+    globalThis.fetch = original;
+  }
 });

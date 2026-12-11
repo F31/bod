@@ -1,0 +1,11 @@
+{
+  "candidate": "4164977f9ed98e9f7c52d874bc2412d631c2784c",
+  "artifact": "target/release/danmaku",
+  "artifact_sha256": "d4dfc3c70acd509610f9a7338a40fe21c4200fc9d2aa6cfb79ec30fd0f4edec3",
+  "artifact_bytes": 8189088,
+  "tests_passed": 85,
+  "tests_failed": 0,
+  "platform": "linux-x86_64-wsl2",
+  "complete": true,
+  "baselines": ["interruption", "interface_change", "spec_to_run"]
+}

@@ -20,6 +20,7 @@ function open(): EvidenceStamp {
   return {
     revision: "rev-1",
     source: "connector",
+    content_kind: "execution-report",
     observed_at: "2026-11-20T00:00:00Z",
   };
 }
@@ -39,6 +40,7 @@ test("未受限的证据写出类别与时间", () => {
   assert.equal(line.unknown, false);
   assert.match(line.text, /rev-1/);
   assert.match(line.text, /来源 connector/);
+  assert.match(line.text, /内容 执行端报告/);
   assert.match(line.text, /2026-11-20T00:00:00Z/);
 });
 
@@ -48,7 +50,18 @@ test("受限证据只留修订号，类别与时间一个字都不出现", () =>
   assert.match(line.text, /rev-2/, "结论要靠修订对上证据");
   assert.ok(line.text.includes(RESTRICTED_EVIDENCE_TEXT));
   assert.doesNotMatch(line.text, /connector|manual|internal/);
+  assert.doesNotMatch(line.text, /执行端报告|测试结果|客户环境观测|客户签收/);
   assert.doesNotMatch(line.text, /2026-|\d{2}:\d{2}/, "时间一点都不给");
+});
+
+test("缺省内容语义显示未分类，不从来源推断", () => {
+  const line = describeEvidenceStamp({
+    revision: "rev-3",
+    source: "manual",
+    observed_at: "2026-11-20T00:00:00Z",
+  });
+  assert.match(line.text, /内容 未分类/);
+  assert.doesNotMatch(line.text, /执行端报告|测试结果|客户环境观测|客户签收/);
 });
 
 test("证据戳缺字段时是未知，不是「正常」", () => {

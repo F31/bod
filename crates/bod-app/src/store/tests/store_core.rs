@@ -252,7 +252,7 @@ fn migration_creates_all_d1_tables() {
         )
         .expect("应能查询表目录");
     assert_eq!(
-        count, 124,
+        count, 145,
         "应创建 9 张 D1 + 3 张 D2 + 4 张 D3 + 6 张 D4 + 10 张 D5 + 5 张 D6 + 12 张 P2 表 \
              + 1 张审计表 + 3 张交付跟踪表（016）+ 4 张来源表（017：身份/候选/修订/观察关联）\
              + 2 张去重表（018：命令回执/来源关系）\
@@ -297,7 +297,15 @@ fn migration_creates_all_d1_tables() {
              + 3 张处置回执与恢复表（060：material_disposal_receipts / material_receipt_items / material_recovery_runs）\
              + 1 张设备签署表（061：delivery_signoffs）\
              + 1 张人工拒绝表（062：delivery_rejections）\
-             + 1 张上下文引用表（063：delivery_context_refs）"
+             + 1 张上下文引用表（063：delivery_context_refs）\
+             + 1 张主体凭据表（064：subject_credentials）\
+             + 1 张观察内容语义表（065：delivery_observation_semantics）\
+             + 1 张客户签收回执表（066：delivery_acceptance_receipts）\
+             + 1 张附件元数据表（067：material_attachments）\
+             + 1 张委任 epoch 表（068：observation_delegation_authority）\
+             + 1 张影响依赖边表（069：impact_dependency_edges）\
+             + 1 张已导出副本表（070：material_exported_copies）\
+             + 1 张备份保留期表（071：backup_retention）\n             + 13 张节点接入表（072：配对码/配对/节点/公钥/令牌/适配器/项目/任务/事件/请求/意图/下行/制品票）"
     );
 }
 

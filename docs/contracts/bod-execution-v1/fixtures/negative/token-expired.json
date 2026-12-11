@@ -1,0 +1,14 @@
+{
+  "description": "运行令牌过期后重放续租，不取得新的租约与运行令牌。",
+  "message": {
+    "message": "LeaseRenew",
+    "request_id": "req-20261210-0004",
+    "node_id": "node-builder-01",
+    "lease_id": "lease-0001",
+    "current_sequence": 42
+  },
+  "expect": {
+    "schema_valid": true,
+    "error": "BOD_NODE_TOKEN_EXPIRED"
+  }
+}

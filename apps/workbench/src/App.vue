@@ -5,8 +5,8 @@
  * 连接页降级成顶部状态条：ADR-0012 §5 要求 Vue 壳接入宿主后不双轨维护两套界面状态，
  * 所以连接事实仍来自 `connection.ts` 的判读，只是不再占满一屏。
  *
- * 凭据只在这一层出现一次：`host_session` 的返回值直接进客户端闭包，不存 ref、
- * 不进 DOM、不进错误文案。界面拿不到密钥，也就没有「顺手渲染出来」的机会。
+ * 凭据只在这一层出现一次：`host_session` / `subject_session` 的返回值直接进客户端闭包，
+ * 不存 ref、不进 DOM、不进错误文案。短期令牌在闭包里按到期时间重换，界面拿不到它。
  *
  * 一级入口与项目过滤由 URL 承载（`route.ts`）。三条边界写在那里，这里只负责执行：
  * 换入口或换项目 → 整块重建（旧实例卸载时作废在途，新实例从头装配）。
@@ -16,6 +16,7 @@ import { computed, onMounted, onUnmounted, ref, shallowRef } from "vue";
 import AssignmentScreen from "./screens/AssignmentScreen.vue";
 import DecisionScreen from "./screens/DecisionScreen.vue";
 import DeliverableScreen from "./screens/DeliverableScreen.vue";
+import NodeScreen from "./screens/NodeScreen.vue";
 import { SettingsScreen } from "./settings.js";
 import type { DiagnosticPreview } from "./generated/api.js";
 import { createClient, describeError } from "./api.js";
@@ -111,6 +112,23 @@ async function selectTab(entry: Entry): Promise<void> {
   }
 }
 
+/** 短期主体令牌：有效期 ≤10 分钟，提前 30 秒换；令牌只在闭包里。 */
+function subjectTokenProvider(
+  bridge: NonNullable<ReturnType<typeof connectBridge>>,
+): () => Promise<string | null> {
+  let cached: { token: string; expires_at_ms: number } | null = null;
+  return async () => {
+    if (cached && Date.now() < cached.expires_at_ms - 30_000) {
+      return cached.token;
+    }
+    const minted = await bridge.subjectSession();
+    cached = minted
+      ? { token: minted.token, expires_at_ms: minted.expires_at_ms }
+      : null;
+    return cached?.token ?? null;
+  };
+}
+
 function toState(raw: RawConnectionStatus): ConnectionState {
   return {
     address: raw.address,
@@ -130,7 +148,7 @@ onMounted(async () => {
   applyHash(window.location.hash);
   window.addEventListener("hashchange", handleHashChange);
 
-  // 桥接只经 `bridge.ts`：那条路上只有两条只读命令，业务写不从这里走。
+  // 桥接只经 `bridge.ts`：那条路上只有三条只读命令，业务写不从这里走。
   const bridge = connectBridge();
   if (!bridge) {
     phase.value = "no-bridge";
@@ -148,9 +166,13 @@ onMounted(async () => {
     // 地址与密钥分两条命令取：`connection_status` 是给人看的，
     // `host_session` 只服务于 HTTP 调用。合成一条会让「展示」与「凭据」再也分不开。
     const session = await bridge.session();
+    const subjectToken = subjectTokenProvider(bridge);
+    // 有长期凭据就在启动时换一次：换不到要当场报错，不静默退回宿主账户。
+    await subjectToken();
     client.value = createClient({
       address: session.address,
       sessionKey: session.session_key,
+      subjectToken,
     });
     phase.value = "ready";
   } catch (error) {
@@ -211,6 +233,7 @@ onUnmounted(() => {
         :initial-project="route.project"
         :target="route.target"
       />
+      <NodeScreen v-else-if="route.entry === 'nodes' && client" :key="screenKey" :client="client" />
       <SettingsScreen
         v-else-if="route.entry === 'settings' && preview"
         :preview="preview"

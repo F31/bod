@@ -1,0 +1,11 @@
+{
+  "message": "KeyRotated",
+  "request_id": "req-20261210-0008",
+  "node_id": "node-builder-01",
+  "active_key_ids": [
+    "node-key-2"
+  ],
+  "retired_key_ids": [
+    "node-key-1"
+  ]
+}

@@ -297,6 +297,57 @@ fn real_window_renders_three_screens_and_imports_an_assignment() {
     );
 }
 
+/// 真窗口走主体令牌：长期凭据由壳读、短期令牌只进内存，DOM 与审计都能对上。
+#[test]
+fn real_window_uses_subject_token_and_keeps_it_out_of_dom() {
+    let fixture = Fixture::start("subject");
+    fixture.seed_deliverable();
+    let credential = fixture.issue_subject("window-subject");
+    let report = fixture.run_window_with("view", Some(&credential));
+    assert_eq!(
+        report["ok"],
+        json!(true),
+        "主体令牌冒烟未通过：{}",
+        report["failure"]
+    );
+
+    let steps = report["steps"].as_array().expect("报告里必须有步骤");
+    let find = |name: &str| {
+        steps
+            .iter()
+            .find(|step| step["name"] == json!(name))
+            .unwrap_or_else(|| panic!("报告里缺步骤 {name}：{steps:?}"))
+    };
+
+    let leak = find("session_key_not_in_dom");
+    assert_eq!(leak["ok"], json!(true), "{leak}");
+    assert_eq!(
+        leak["detail"]["subject_tokens_checked"],
+        json!(1),
+        "真窗口没有换出主体令牌，这条等于没验：{leak}"
+    );
+    assert_eq!(
+        leak["detail"]["subject_token_present"],
+        json!(false),
+        "主体令牌出现在 DOM 里：{leak}"
+    );
+
+    // 窗口里那次导入的审计主体必须是令牌主体，不是宿主账户。
+    let store =
+        SqliteStore::open_existing_readonly(&fixture.root.join("bod.db"), &BodConfig::default())
+            .expect("应能只读挂载");
+    let events = store.latest_audit_events(COMPANY, 200).expect("应能读审计");
+    let actor = events
+        .iter()
+        .find(|record| record.event.action.as_str() == "import-source")
+        .map(|record| record.event.actor.as_str().to_string());
+    assert_eq!(
+        actor.as_deref(),
+        Some("window-subject"),
+        "窗口写入的审计主体不是令牌主体：{actor:?}"
+    );
+}
+
 /// 切片 1 的完整提交链：导入 → 补证 → 草稿 → 提交意图。
 ///
 /// 两道缺口先后被撞出来、先后被修：
@@ -471,45 +522,13 @@ impl Fixture {
     fn provision(&self, dest: &Path) {
         let principal = bod_app::host_handshake::local_principal_id()
             .expect("本机必须有可识别的主体（USERNAME / USER / LOGNAME）");
-        let member = self.bod(&[
-            "member",
-            "add",
-            "--project",
-            PROJECT,
-            "--principal",
-            &principal,
-            "--descriptor",
-            self.descriptor.to_str().expect("描述文件路径"),
-            "--json",
-        ]);
-        assert!(
-            member.status.success(),
-            "登记项目成员失败：{}",
-            String::from_utf8_lossy(&member.stderr)
-        );
-        let operator = self.bod(&[
-            "operator",
-            "add",
-            "--principal",
-            &principal,
-            "--descriptor",
-            self.descriptor.to_str().expect("描述文件路径"),
-            "--json",
-        ]);
-        assert!(
-            operator.status.success(),
-            "登记发布操作人失败：{}",
-            String::from_utf8_lossy(&operator.stderr)
-        );
-        // 渠道登记只认 `--db`（没有 HTTP 入口）。宿主运行期这条写仍然能过——
-        // 实测如此，但它与 ADR-0011「宿主唯一写者」的关系需要单独定夺，见报告第七节。
+        self.grant_roles(&principal);
+        // 渠道登记同样只走宿主：`channel register --db` 已删除（ADR-0011）。
         let channel = self.bod(&[
             "channel",
             "register",
-            "--db",
-            self.root.join("bod.db").to_str().expect("库路径"),
-            "--company",
-            COMPANY,
+            "--descriptor",
+            self.descriptor.to_str().expect("描述文件路径"),
             "--project",
             PROJECT,
             "--channel-id",
@@ -523,6 +542,64 @@ impl Fixture {
             "登记本地渠道失败：{}",
             String::from_utf8_lossy(&channel.stderr)
         );
+    }
+
+    /// 给一个主体项目成员与发布操作人资格。会员与操作人都是产品写入口。
+    fn grant_roles(&self, principal: &str) {
+        let member = self.bod(&[
+            "member",
+            "add",
+            "--project",
+            PROJECT,
+            "--principal",
+            principal,
+            "--descriptor",
+            self.descriptor.to_str().expect("描述文件路径"),
+            "--json",
+        ]);
+        assert!(
+            member.status.success(),
+            "登记项目成员失败：{}",
+            String::from_utf8_lossy(&member.stderr)
+        );
+        let operator = self.bod(&[
+            "operator",
+            "add",
+            "--principal",
+            principal,
+            "--descriptor",
+            self.descriptor.to_str().expect("描述文件路径"),
+            "--json",
+        ]);
+        assert!(
+            operator.status.success(),
+            "登记发布操作人失败：{}",
+            String::from_utf8_lossy(&operator.stderr)
+        );
+    }
+
+    /// 给一个主体签发长期凭据，返回明文（只给壳用，测试不落盘）。
+    fn issue_subject(&self, principal: &str) -> String {
+        self.grant_roles(principal);
+        let output = self.bod(&[
+            "subject",
+            "issue",
+            "--principal",
+            principal,
+            "--descriptor",
+            self.descriptor.to_str().expect("描述文件路径"),
+            "--json",
+        ]);
+        assert!(
+            output.status.success(),
+            "签发主体凭据失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).expect("签发回执是 JSON");
+        value["credential"]
+            .as_str()
+            .expect("签发回执有明文")
+            .to_string()
     }
 
     /// 预置一条「跟踪项 + 一个客户目标」：交付物与详情的接线要有真事实才验得出来。
@@ -579,18 +656,25 @@ impl Fixture {
     }
 
     fn run_window(&self, mode: &str) -> Value {
+        self.run_window_with(mode, None)
+    }
+
+    fn run_window_with(&self, mode: &str, credential: Option<&str>) -> Value {
         let report = self.root.join(format!("report-{mode}.json"));
         let _ = fs::remove_file(&report);
-        let mut shell = Command::new(env!("CARGO_BIN_EXE_bod-desktop-shell"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bod-desktop-shell"));
+        command
             .env("BOD_DESCRIPTOR", &self.descriptor)
             .env("BOD_SMOKE_REPORT", &report)
             .env("BOD_SMOKE_STEPS", mode)
             .env("BOD_SMOKE_TIMEOUT_MS", "180000")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("应能启动桌面壳");
+            .stderr(Stdio::null());
+        if let Some(credential) = credential {
+            command.env("BOD_SUBJECT_CREDENTIAL", credential);
+        }
+        let mut shell = command.spawn().expect("应能启动桌面壳");
 
         let deadline = Instant::now() + REPORT_WAIT;
         while Instant::now() < deadline {

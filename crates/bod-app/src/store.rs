@@ -8,9 +8,11 @@
 //! 边界：`Connection` 由结构体独占，不跨线程共享可变引用；异步层用有界写请求
 //! 队列把命令送进单一写线程（§37.5）。不在事务内执行网络、Agent 或人工等待。
 
+pub mod acceptance;
 /// 产品统计开关与独立待发队列（PRIV-T1），与业务 Outbox 物理分离。
 pub mod analytics;
-pub mod artifact;
+mod artifact;
+pub mod attachment;
 pub mod audit;
 pub mod bootstrap;
 pub mod budget;
@@ -36,20 +38,25 @@ pub mod git_source;
 pub mod governance;
 /// 写宿主世代（切片 1 / ADR-0011）：`host_runtime` 一行一个 Company。
 pub mod host;
+pub mod impact;
+pub mod impact_edge;
 pub mod maintenance;
 /// 材料处置三分开的装配与写入（切片 1 / 1.4 / PRIV-T2）。
 pub mod material_disposal;
 pub mod membership;
 pub mod merge_binding;
 pub mod merge_queue;
+pub mod node_gateway;
 pub mod project;
 pub mod queue;
 pub mod read_port;
 pub mod release_operator;
 pub mod repository;
+pub mod retention;
 pub mod revoke;
 pub mod rows;
 pub mod signoff;
+pub mod subject;
 pub mod tiers;
 
 #[cfg(test)]
@@ -189,6 +196,15 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/061_delivery_signoffs.sql"),
     include_str!("../migrations/062_delivery_rejections.sql"),
     include_str!("../migrations/063_delivery_context_refs.sql"),
+    include_str!("../migrations/064_subject_credentials.sql"),
+    include_str!("../migrations/065_delivery_observation_semantics.sql"),
+    include_str!("../migrations/066_delivery_acceptance_receipts.sql"),
+    include_str!("../migrations/067_material_attachments.sql"),
+    include_str!("../migrations/068_observation_delegation_authority.sql"),
+    include_str!("../migrations/069_impact_dependency_edges.sql"),
+    include_str!("../migrations/070_material_exported_copies.sql"),
+    include_str!("../migrations/071_backup_retention.sql"),
+    include_str!("../migrations/072_node_gateway.sql"),
 ];
 
 /// 与 `MIGRATIONS` 一一对应的文件名，供迁移登记与 checksum 校验使用。
@@ -271,6 +287,15 @@ pub const MIGRATION_NAMES: &[&str] = &[
     "062_delivery_rejections.sql",
     // 063 是 P2 任务 3.1：待决/接续的上下文引用前置（追加式，本版不参与判定）。
     "063_delivery_context_refs.sql",
+    "064_subject_credentials.sql",
+    "065_delivery_observation_semantics.sql",
+    "066_delivery_acceptance_receipts.sql",
+    "067_material_attachments.sql",
+    "068_observation_delegation_authority.sql",
+    "069_impact_dependency_edges.sql",
+    "070_material_exported_copies.sql",
+    "071_backup_retention.sql",
+    "072_node_gateway.sql",
 ];
 
 /// 已编译进二进制的迁移脚本（文件名 → SQL 正文）。

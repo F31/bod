@@ -343,6 +343,8 @@ onUnmounted(() => {
         </ul>
 
         <p class="claim">{{ card.claimNote }}</p>
+        <p class="hint">客户签收：{{ card.acceptance }}</p>
+        <p class="hint">附件：{{ card.attachments }}</p>
       </section>
 
       <h3>证据时间线</h3>

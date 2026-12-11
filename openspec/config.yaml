@@ -1,14 +1,14 @@
 schema: spec-driven
 
 # 全局架构规范：context 会注入每个 Change 的所有工件指令。
-# 产品与技术架构以 docs/ 下 v1.6.1 两份规格为准；V2.9.9 是承接基线。
+# 产品与技术架构以 docs/ 下 v1.6.5 两份规格为准；V2.9.9 是承接基线。
 context: |
-  # bod v1.6.1 总体架构规范
+  # bod v1.6.5 总体架构规范
 
   ## 1. 产品与系统边界
   - bod 是智能体协作开放平台：宿主可信控制面 + 外部 Agent 执行端。控制面负责权限、原子认领、调度、账本、状态与接受决策；外部 Agent 执行智能任务。
   - 首个稳定目标为本地单用户、默认 Company 多 Project、Linux/WSL。SQLite 是权威业务记录，文件存储是默认制品位置，无外部服务硬依赖。
-  - 技术基线：独立 bod Rust 服务（`bod serve`）是唯一业务写入者（ADR-0011）；bod-core、bod-app、bod、bod-desktop 与开发工具 xtask 构成主工作区，Tauri 窗口壳是独立 workspace。工作台采用 Vue 3（ADR-0012），屏幕排在写路由 `served` 之后；CLI 与桌面共用宿主 API，不另建 DB 或调度。ADR-0001 保持 accepted，撤销条件见 ADR-0013：未满足条件 A（单进程并发 SSE > 50）或条件 B（第三类长连客户端进入生产）前不得引入 Tokio/Axum；v1.6.1 架构规格中的 Axum/Tower 为拟实施。当前切片为 `openspec/changes/v16-slice1-alignment`（V1.6.1 切片 1 对齐）。
+  - 技术基线：独立 bod Rust 服务（`bod serve`）是唯一业务写入者（ADR-0011）；bod-core、bod-app、bod、bod-desktop 与开发工具 xtask 构成主工作区，Tauri 窗口壳是独立 workspace。工作台采用 Vue 3（ADR-0012），屏幕排在写路由 `served` 之后；CLI 与桌面共用宿主 API，不另建 DB 或调度。ADR-0001 保持 accepted，撤销条件见 ADR-0013：未满足条件 A（单进程并发 SSE > 50）或条件 B（第三类长连客户端进入生产）前不得引入 Tokio/Axum；v1.6.5 架构规格中的 Axum/Tower 为拟实施。`v16-slice1-alignment` 已于 2026-12-06 归档（7/25 勾，18 项未勾以「已知缺口 + 重评触发条件」保留）；后续按归档报告 §43 的重评触发条件另立 Change。
   - 明确不做：自研 Harness、内置模型工具推理循环、全局 Agent 互调网络、IDE 反向编排插件、固定四级递归团队、替代 Git/知识库/制品库的独立专业系统。
   - 按需后置且非默认依赖：集群高可用、PostgreSQL、多机执行、容器/WASM 沙箱、向量检索、在线市场、自动模型路由学习、大型组织图。
   - 逻辑边界不自动变成独立 crate、进程、插件协议或数据库。新增常驻服务、默认依赖、一级对象、配置字段或协议前，必须说明真实场景、现有实现不足、依赖/运维代价与撤除路径（§2.4）。
@@ -61,16 +61,16 @@ context: |
   - 支持矩阵按 Supported / Experimental / Planned / Unsupported 声明；协议、CLI、Git、工具链和平台组合固定测试版本。只完成 schema 不能称支持接续、影响分析或运行验收。
 
   ## 7. 阶段切片与放行顺序
-  - v1.6.1 技术架构 §9 的产品主线为切片 1 零 Agent 工作台 → 单执行者 → 有界多 Agent；交付契约为 T01–T06 / MP / LR。现行 Change 为 `v16-slice1-alignment`。分别按适用场景与真实证据放行。
-  - P0/P1 与 P8—P11 已归档；P2—P7 及接续范围的未归档 Change 继续承载其未闭环任务，不阻塞切片 1，也不因切片 1 升 Supported。离线核验和校准尚需独立 Change；不得因既有切片归档而推断整体放行。
+  - v1.6.5 技术架构 §9 的产品主线为切片 1 零 Agent 工作台 → 单执行者 → 有界多 Agent；交付契约为 T01–T06 / MP / LR。`v16-slice1-alignment` 已于 2026-12-06 归档；后续切片按适用场景与真实证据另立 Change 放行。
+  - P0/P1 与 P8—P11 已归档；s1、multi-subject、delivery-evidence-sources、delivery-attachments、delegation-authority-binding、p3、impact-preview-projection、impact-edge-registry 与 impact-preview-ui、impact-revision-diff 与 material-exported-copies、retention-review、backup-retention 与 retention-sweep、retention-sweep-confirm、retention-sweep-record、retention-sweep-runs 与 retention-sweep-rotate 已归档（2026-12-07/08）；P2—P7 及接续范围的未归档 Change 继续承载其未闭环任务，不阻塞切片 1，也不因切片 1 升 Supported。离线核验和校准尚需独立 Change；不得因既有切片归档而推断整体放行。
   - 每个 Change 按纵向切片实施；出口证据来自实际运行与故障用例，不是设计完成。依赖与安全出口不跳过，阶段不是固定工期。
   - P7 是评估与决策门：按真实 RTO、写入争用、数据体积和多机需求评估，不按日事件数机械迁移，容量结论不自动扩大支持矩阵。
 
   ## 8. OpenSpec 工件约定
-  - 现行 openspec/specs/ 含 18 个已归档 capability；P2—P7 的未归档需求仍在各 Change 的 specs delta 中，评估覆盖时须同时核对。修改已有 capability 用 MODIFIED/REMOVED，新增能力用 ADDED；不得把已归档规格当可随意改写的草稿。
+  - 现行 openspec/specs/ 含 45 个已归档 capability；P2—P7 的未归档需求仍在各 Change 的 specs delta 中，评估覆盖时须同时核对。修改已有 capability 用 MODIFIED/REMOVED，新增能力用 ADDED；不得把已归档规格当可随意改写的草稿。
   - 规格需求用 SHALL 表达可测试义务，每条至少配一个 Given/When/Then 场景，并绑定相关 I/G/RM/MD/AZ/SB 编号或方案文档章节。
   - 任务按垂直切片和依赖排序，逐条带验证出口；未取得真实证据不得勾选，也不得把设计路径写成已通过。
-  - 产品与技术权威来源分别为 docs/智能体协作与可验证交付规范-v1.6.1.md 和 docs/bod智能体协作与可验证交付技术架构规格-v1.6.1.md；客户端设计切片 1 · v0.6 约束桌面、移动 Web 与插件入口。本上下文冲突时以两份现行规格和有效 ADR 为准并修订配置。复用 authorization::access_record 与 coverage_receipt::judge_coverage。
+  - 产品与技术权威来源分别为 docs/智能体协作与可验证交付规范-v1.6.5.md 和 docs/bod智能体协作与可验证交付技术架构规格-v1.6.5.md；客户端设计切片 1 · v0.9 约束桌面、移动 Web 与插件入口；执行节点控制面契约以 docs/contracts/bod-execution-v1/ 的 schema 与 fixtures 为验收依据。本上下文冲突时以两份现行规格和有效 ADR 为准并修订配置。复用 authorization::access_record 与 coverage_receipt::judge_coverage。
 
   ## 9. 开发语言、组件与版本来源
   - 版本以 rust-toolchain.toml、Cargo.lock、各 package-lock.json、CI 配置与兼容性记录为准；历史 D0 候选版本不是当前依赖清单。禁止以浮动 latest 或仅凭文档声明兼容。
@@ -106,7 +106,7 @@ context: |
 # 按工件追加的强制规则（与 schema 内置指导叠加）。
 rules:
   proposal:
-    - 写明对应 v1.6.1 切片及相关 P 阶段、规格章节、范围、非目标与前置 Change；非目标须包含文档明确移除或后置的能力。
+    - 写明对应 v1.6.5 切片及相关 P 阶段、规格章节、范围、非目标与前置 Change；非目标须包含文档明确移除或后置的能力。
     - 写清该阶段退出证据与 Dependencies；不得把工件完成、schema 完成或设计数量写成出口证据。
     - 不提前声明后续阶段支持；能力状态仅用 Supported / Experimental / Planned / Unsupported。
     - 列出本阶段涉及的组件/版本变化及对兼容矩阵的影响；版本状态用 Target / Unverified / Locked，不用设计推断已兼容。

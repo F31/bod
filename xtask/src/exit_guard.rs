@@ -28,7 +28,7 @@ pub const REPORT: &str = "docs/reports/s1-zero-agent-workbench.md";
 pub const MATRIX: &str = "docs/spec-notes/p0-support-matrix.md";
 
 /// 本 Change 的 tasks.md。
-pub const TASKS: &str = "openspec/changes/s1-zero-agent-workbench/tasks.md";
+pub const TASKS: &str = "openspec/changes/archive/2026-12-07-s1-zero-agent-workbench/tasks.md";
 
 /// 结论词表。**只有这两个**——想表达「已就绪」「已支持」请去改支持矩阵，而不是改这里。
 pub const VOCABULARY: &[&str] = &["met", "unmet"];

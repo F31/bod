@@ -18,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{SqliteStore, StoreError, UnitOfWork};
 use crate::audit_log::{AuditAction, AuditEvent};
 use crate::domain::{DomainId, Scope};
+use crate::material_disposal::ExportedCopyCommand;
 use crate::material_disposal::{
     self, BackupWindow, DisposalAction, DisposalFacts, DisposalPreview, ImpactArea, OtherTargetRef,
     ReadFacts, ReadVerdict, Receipt, ReceiptItem, ReceiptOutcome, ReceiptState, ViewerScope,
@@ -123,6 +124,8 @@ pub enum DisposalError {
     UnknownAction(String),
     /// 库里的枚举值不合法（回执状态、影响项类别等）。
     InvalidField(&'static str, &'static str),
+    /// 备份保留期已登记且与本次不同；改期需要新的决定流程。
+    RetentionAlreadyRegistered,
 }
 
 impl DisposalError {
@@ -136,6 +139,7 @@ impl DisposalError {
             Self::AccessGrantNotFound => "material-access-not-found",
             Self::UnknownAction(_) => "material-disposal-unknown-action",
             Self::InvalidField(_, _) => "material-disposal-invalid-field",
+            Self::RetentionAlreadyRegistered => "backup-retention-already-registered",
         }
     }
 
@@ -149,6 +153,9 @@ impl DisposalError {
             Self::AccessGrantNotFound => "该主体没有这条共享访问".to_string(),
             Self::UnknownAction(action) => format!("未知的处置动作：{action}"),
             Self::InvalidField(field, why) => format!("{field} 不合法：{why}"),
+            Self::RetentionAlreadyRegistered => {
+                "备份保留期已登记且与本次不同；改期需要新的决定流程".to_string()
+            }
         }
     }
 }
@@ -203,12 +210,34 @@ pub(crate) fn disposal_facts(
 
     // 备份只按「已核验」的登记说话。本表没有保留期列，所以窗口一律未定：
     // 预览会把它标成「无法控制」，而不是编一个具体到期时刻。
-    let mut stmt = conn
-        .prepare("SELECT 1 FROM backups WHERE company_id = ?1 AND status = 'verified' LIMIT 32")?;
+    let mut stmt = conn.prepare(
+        "SELECT r.retain_until_ms
+         FROM backups b
+         LEFT JOIN backup_retention r
+           ON r.backup_id = b.backup_id AND r.company_id = b.company_id
+         WHERE b.company_id = ?1 AND b.status = 'verified'
+         ORDER BY b.created_at_ms, b.backup_id
+         LIMIT 32",
+    )?;
     let backups = stmt
-        .query_map(params![company_id], |_row| {
+        .query_map(params![company_id], |row| {
+            let retain_until_ms: Option<i64> = row.get(0)?;
             Ok(BackupWindow {
-                retain_until_ms: None,
+                retain_until_ms: retain_until_ms.filter(|value| *value > 0),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut stmt = conn.prepare(
+        "SELECT retain_until_ms FROM material_exported_copies
+         WHERE company_id = ?1 AND material_id = ?2
+         ORDER BY exported_at_ms, copy_id",
+    )?;
+    let exported_copies = stmt
+        .query_map(params![company_id, material_id], |row| {
+            let retain_until_ms: i64 = row.get(0)?;
+            Ok(BackupWindow {
+                retain_until_ms: (retain_until_ms > 0).then_some(retain_until_ms),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -219,8 +248,7 @@ pub(crate) fn disposal_facts(
         other_targets,
         active_shared_access,
         backups,
-        // 系统没有副本追踪表，登记数恒为 0；`preview` 不把它当成「没有副本」。
-        registered_exports: 0,
+        exported_copies,
         active_references,
         viewer: viewer_scope(conn, company_id, viewer_principal_id)?,
         now_ms,
@@ -1362,6 +1390,216 @@ fn finish_savepoint<T>(
     }
 }
 
+/// 备份保留期登记。只允许一次；同一值重放，不同值拒绝改期。
+pub fn set_backup_retention(
+    store: &mut SqliteStore,
+    command: &crate::material_disposal::BackupRetentionCommand,
+    now_ms: i64,
+) -> Result<crate::material_disposal_api::BackupRetentionView, StoreError> {
+    if command.retain_until_ms <= 0 {
+        return Err(
+            crate::store::material_disposal::DisposalError::InvalidField(
+                "backup-retention",
+                "retain_until 必须大于 0",
+            )
+            .into(),
+        );
+    }
+    let backup_company: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT company_id FROM backups WHERE backup_id = ?1",
+            params![command.backup_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if backup_company.as_deref() != Some(command.company_id.as_str()) {
+        return Err(StoreError::Disposal(
+            crate::store::material_disposal::DisposalError::MaterialNotFound,
+        ));
+    }
+    let existing: Option<i64> = store
+        .conn
+        .query_row(
+            "SELECT retain_until_ms FROM backup_retention WHERE backup_id = ?1",
+            params![command.backup_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(retain_until_ms) = existing {
+        if retain_until_ms == command.retain_until_ms {
+            return Ok(crate::material_disposal_api::BackupRetentionView {
+                backup_id: command.backup_id.clone(),
+                retain_until_ms,
+                replayed: true,
+            });
+        }
+        return Err(StoreError::Disposal(
+            crate::store::material_disposal::DisposalError::RetentionAlreadyRegistered,
+        ));
+    }
+    let uow = store.transaction()?;
+    uow.conn.execute(
+        "INSERT INTO backup_retention (
+            backup_id, company_id, retain_until_ms, registered_by, correlation_id,
+            decided_at, recorded_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            command.backup_id,
+            command.company_id,
+            command.retain_until_ms,
+            command.actor_id,
+            command.correlation_id,
+            command.decided_at,
+            now_ms
+        ],
+    )?;
+    let event = crate::audit_log::AuditEvent::for_write(
+        command.company_id.as_str(),
+        command.correlation_id.as_str(),
+        crate::domain::DomainId::new(command.actor_id.as_str()),
+        crate::audit_log::AuditAction::SetBackupRetention,
+        crate::domain::Scope {
+            company_id: crate::domain::DomainId::new(command.company_id.as_str()),
+            project_id: None,
+            issue_id: None,
+        },
+        command.backup_id.as_str(),
+        command.decided_at.as_str(),
+    )
+    .map_err(StoreError::Audit)?;
+    uow.append_audit_event(&event, now_ms)?;
+    uow.commit()?;
+    Ok(crate::material_disposal_api::BackupRetentionView {
+        backup_id: command.backup_id.clone(),
+        retain_until_ms: command.retain_until_ms,
+        replayed: false,
+    })
+}
+
+/// 已导出副本登记。副本是外部事实；同一身份重复登记返回原记录。
+pub fn record_exported_copy(
+    store: &mut SqliteStore,
+    command: &ExportedCopyCommand,
+    now_ms: i64,
+) -> Result<crate::material_disposal_api::ExportedCopyView, StoreError> {
+    let fail = |_detail: &str| -> StoreError {
+        crate::store::material_disposal::DisposalError::InvalidField(
+            "exported-copy",
+            "destination/exported_at 不合法",
+        )
+        .into()
+    };
+    if command.destination.trim().is_empty() {
+        return Err(fail("destination 为空"));
+    }
+    if command.exported_at_ms < 0 {
+        return Err(fail("exported_at 为负"));
+    }
+    if command.destination.chars().any(|ch| ch.is_control()) {
+        return Err(fail("destination 含控制字符"));
+    }
+    let project: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT project_id FROM materials WHERE company_id = ?1 AND material_id = ?2",
+            params![command.company_id, command.material_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(project_id) = project else {
+        return Err(StoreError::Disposal(
+            crate::store::material_disposal::DisposalError::MaterialNotFound,
+        ));
+    };
+    let copy_id = copy_id(command);
+    let existing: Option<(String, String, i64, i64)> = store
+        .conn
+        .query_row(
+            "SELECT copy_id, destination, exported_at_ms, retain_until_ms
+             FROM material_exported_copies
+             WHERE company_id = ?1 AND material_id = ?2 AND destination = ?3
+               AND customer_id = ?4 AND exported_at_ms = ?5",
+            params![
+                command.company_id,
+                command.material_id,
+                command.destination,
+                command.customer_id,
+                command.exported_at_ms
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    if let Some((id, destination, exported_at_ms, retain_until_ms)) = existing {
+        return Ok(crate::material_disposal_api::ExportedCopyView {
+            copy_id: id,
+            material_id: command.material_id.clone(),
+            destination,
+            customer_id: command.customer_id.clone(),
+            exported_at_ms,
+            retain_until_ms: (retain_until_ms > 0).then_some(retain_until_ms),
+            replayed: true,
+        });
+    }
+    let uow = store.transaction()?;
+    uow.conn.execute(
+        "INSERT INTO material_exported_copies (
+            copy_id, company_id, material_id, destination, customer_id,
+            exported_at_ms, retain_until_ms, recorded_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            copy_id,
+            command.company_id,
+            command.material_id,
+            command.destination,
+            command.customer_id,
+            command.exported_at_ms,
+            command.retain_until_ms.unwrap_or(0),
+            now_ms
+        ],
+    )?;
+    let event = crate::audit_log::AuditEvent::for_write(
+        command.company_id.as_str(),
+        command.correlation_id.as_str(),
+        crate::domain::DomainId::new(command.actor_id.as_str()),
+        crate::audit_log::AuditAction::RegisterExportedCopy,
+        crate::domain::Scope {
+            company_id: crate::domain::DomainId::new(command.company_id.as_str()),
+            project_id: Some(crate::domain::DomainId::new(project_id.as_str())),
+            issue_id: None,
+        },
+        copy_id.as_str(),
+        command.decided_at.as_str(),
+    )
+    .map_err(StoreError::Audit)?;
+    uow.append_audit_event(&event, now_ms)?;
+    uow.commit()?;
+    Ok(crate::material_disposal_api::ExportedCopyView {
+        copy_id,
+        material_id: command.material_id.clone(),
+        destination: command.destination.clone(),
+        customer_id: command.customer_id.clone(),
+        exported_at_ms: command.exported_at_ms,
+        retain_until_ms: command.retain_until_ms,
+        replayed: false,
+    })
+}
+
+fn copy_id(command: &ExportedCopyCommand) -> String {
+    let digest = bod_core::artifact::sha256_hex(
+        format!(
+            "{}|{}|{}|{}|{}",
+            command.company_id,
+            command.material_id,
+            command.destination,
+            command.customer_id,
+            command.exported_at_ms
+        )
+        .as_bytes(),
+    );
+    format!("copy-{}", &digest[..32])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1600,6 +1838,125 @@ mod tests {
     }
 
     /// 引用清零后仍受保留期约束；到点才删得掉，删掉之后所有路径都读不到。
+    #[test]
+    fn backup_retention_flows_into_preview_and_review() {
+        let mut store = store();
+        seed_shared_material(&store);
+        store
+            .execute_batch_for_test(&format!(
+                "INSERT INTO backups (backup_id, company_id, path, db_sha256, status, created_at_ms)
+                 VALUES ('b-1', 'company-default', '/tmp/b-1', 'sha', 'verified', {});",
+                NOW - 100
+            ))
+            .expect("插入备份");
+        let command = crate::material_disposal::BackupRetentionCommand {
+            company_id: COMPANY.to_string(),
+            backup_id: "b-1".to_string(),
+            retain_until_ms: NOW - 1,
+            actor_id: "user-staff".to_string(),
+            correlation_id: "req-backup-retention".to_string(),
+            decided_at: "2026-12-07T00:00:00Z".to_string(),
+        };
+        let first = set_backup_retention(&mut store, &command, NOW).expect("登记保留期");
+        assert!(!first.replayed);
+        let replay = set_backup_retention(&mut store, &command, NOW + 1).expect("重放");
+        assert!(replay.replayed);
+
+        let facts =
+            disposal_facts(&store.conn, COMPANY, "mat-1", "user-staff", "", NOW).expect("装配事实");
+        assert_eq!(facts.backups[0].retain_until_ms, Some(NOW - 1));
+
+        let review = store
+            .retention_review(COMPANY, "user-staff", NOW)
+            .expect("复核可读");
+        assert_eq!(review.due_backups.len(), 1);
+        assert_eq!(review.due_backups[0].backup_id, "b-1");
+    }
+
+    #[test]
+    fn retention_review_lists_due_materials_and_copies_for_members_only() {
+        let mut store = store();
+        seed_shared_material(&store);
+        store
+            .execute_batch_for_test(&format!(
+                "UPDATE materials SET retain_until_ms = {} WHERE material_id = 'mat-1';",
+                NOW - 1
+            ))
+            .expect("设置材料保留期");
+        let command = crate::material_disposal::ExportedCopyCommand {
+            company_id: COMPANY.to_string(),
+            material_id: "mat-1".to_string(),
+            destination: "customer-portal".to_string(),
+            customer_id: "customer-a".to_string(),
+            exported_at_ms: NOW - 10,
+            retain_until_ms: Some(NOW - 1),
+            actor_id: "user-staff".to_string(),
+            correlation_id: "req-copy-review".to_string(),
+            decided_at: "2026-12-07T00:00:00Z".to_string(),
+        };
+        record_exported_copy(&mut store, &command, NOW).expect("登记副本");
+        store
+            .execute_batch_for_test(&format!(
+                "INSERT INTO backups (backup_id, company_id, path, db_sha256, status, created_at_ms)
+                 VALUES ('b-review', 'company-default', '/tmp/b-review', 'sha', 'verified', {});",
+                NOW - 100
+            ))
+            .expect("插入无保留期备份");
+
+        let view = store
+            .retention_review(COMPANY, "user-staff", NOW)
+            .expect("复核可读");
+        assert_eq!(view.due_materials.len(), 1);
+        assert_eq!(view.due_copies.len(), 1);
+        assert!(view.unknowns.iter().any(|item| item.contains("备份")));
+
+        let hidden = store
+            .retention_review(COMPANY, "user-a", NOW)
+            .expect("复核可读");
+        assert!(hidden.due_materials.is_empty(), "客户协作者不是项目成员");
+        assert!(hidden.due_copies.is_empty());
+    }
+
+    #[test]
+    fn exported_copies_are_registered_and_change_the_preview() {
+        let mut store = store();
+        seed_shared_material(&store);
+        let command = crate::material_disposal::ExportedCopyCommand {
+            company_id: COMPANY.to_string(),
+            material_id: "mat-1".to_string(),
+            destination: "customer-portal".to_string(),
+            customer_id: "customer-a".to_string(),
+            exported_at_ms: NOW,
+            retain_until_ms: Some(NOW + 10_000),
+            actor_id: "user-staff".to_string(),
+            correlation_id: "req-copy".to_string(),
+            decided_at: "2026-12-07T00:00:00Z".to_string(),
+        };
+        let first = record_exported_copy(&mut store, &command, NOW).expect("登记副本");
+        assert!(!first.replayed);
+        let replay = record_exported_copy(&mut store, &command, NOW + 1).expect("重放");
+        assert!(replay.replayed);
+        assert_eq!(replay.copy_id, first.copy_id);
+
+        let facts =
+            disposal_facts(&store.conn, COMPANY, "mat-1", "user-staff", "", NOW).expect("装配事实");
+        assert_eq!(facts.exported_copies.len(), 1);
+        assert_eq!(facts.exported_copies[0].retain_until_ms, Some(NOW + 10_000));
+        let preview = crate::material_disposal::preview(
+            crate::material_disposal::DisposalAction::DeleteMaterial,
+            &facts,
+        );
+        let copy = preview
+            .items
+            .iter()
+            .find(|item| item.area == crate::material_disposal::ImpactArea::ExportedCopies)
+            .expect("副本影响项");
+        assert!(matches!(
+            copy.clearance,
+            crate::material_disposal::ImpactClearance::PendingWindow { .. }
+        ));
+    }
+
     #[test]
     fn deletion_waits_for_the_retention_window_and_closes_every_path() {
         let mut store = store();

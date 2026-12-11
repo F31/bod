@@ -17,8 +17,9 @@ use bod_app::config::BodConfig;
 use bod_app::store::SqliteStore;
 use bod_app::store::gaps::{GapKey, GapState, NewGap, SubjectKind};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const COMPANY: &str = "company-default";
 const PROJECT: &str = "project-alpha";
@@ -54,6 +55,65 @@ fn run(args: &[String]) -> (i32, String, String) {
         String::from_utf8_lossy(&output.stdout).to_string(),
         String::from_utf8_lossy(&output.stderr).to_string(),
     )
+}
+
+struct Host {
+    child: std::process::Child,
+    descriptor: PathBuf,
+    dir: PathBuf,
+}
+
+impl Host {
+    fn start(db: &Path) -> Self {
+        let dir = db.with_extension("host");
+        std::fs::create_dir_all(&dir).expect("建宿主目录");
+        let descriptor = dir.join("host.endpoint.json");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bod"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--descriptor"])
+            .arg(&descriptor)
+            .arg("--db")
+            .arg(db)
+            .env("USERNAME", ACTOR)
+            .env("USER", ACTOR)
+            .env("LOGNAME", ACTOR)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("应能启动 bod serve");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if descriptor.is_file() {
+                return Self {
+                    child,
+                    descriptor,
+                    dir,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("宿主未在 20 s 内写出描述文件");
+    }
+
+    fn descriptor(&self) -> &str {
+        self.descriptor.to_str().expect("描述文件路径是 UTF-8")
+    }
+
+    fn stop(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 fn exec(path: &Path, sql: &str) {
@@ -180,12 +240,12 @@ fn seed_capability_ready(path: &Path) {
     );
 }
 
-fn regroup_args(db: &Path) -> Vec<String> {
+fn regroup_args(host: &Host) -> Vec<String> {
     vec![
         "coordination".to_string(),
         "regroup".to_string(),
-        "--db".to_string(),
-        db.to_string_lossy().to_string(),
+        "--descriptor".to_string(),
+        host.descriptor().to_string(),
         "--package".to_string(),
         ISSUE.to_string(),
         "--revision".to_string(),
@@ -213,7 +273,8 @@ fn a_pending_assessment_leaves_a_run_record_and_no_authority() {
     let path = db_path();
     seed_base(&path);
 
-    let (code, stdout, stderr) = run(&regroup_args(&path));
+    let host = Host::start(&path);
+    let (code, stdout, stderr) = run(&regroup_args(&host));
 
     assert_eq!(code, 0, "结论不是命令失败：{stderr}");
     assert!(stdout.contains("分支 pending"), "{stdout}");
@@ -235,6 +296,7 @@ fn a_pending_assessment_leaves_a_run_record_and_no_authority() {
         0,
         "没有差量就不许前进代次"
     );
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -256,7 +318,8 @@ fn an_undetermined_candidate_is_reported_as_undetermined_and_blocks() {
         ),
     );
 
-    let (code, stdout, stderr) = run(&regroup_args(&path));
+    let host = Host::start(&path);
+    let (code, stdout, stderr) = run(&regroup_args(&host));
 
     assert_eq!(code, 0, "结论不是命令失败：{stderr}");
     assert!(stdout.contains("分支 request-adjustment"), "{stdout}");
@@ -282,6 +345,7 @@ fn an_undetermined_candidate_is_reported_as_undetermined_and_blocks() {
         0,
         "判不了不能变成一次改组"
     );
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -317,7 +381,8 @@ fn a_confirmed_candidate_produces_a_real_transfer() {
     let reservations_before = count(&path, "SELECT COUNT(*) FROM reservations");
     let ledger_before = count(&path, "SELECT COUNT(*) FROM ledger_entries");
 
-    let (code, stdout, stderr) = run(&regroup_args(&path));
+    let host = Host::start(&path);
+    let (code, stdout, stderr) = run(&regroup_args(&host));
 
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("分支 request-adjustment"), "{stdout}");
@@ -403,6 +468,7 @@ fn a_confirmed_candidate_produces_a_real_transfer() {
         ledger_before,
         "已发生费用的账目不动"
     );
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -411,7 +477,8 @@ fn a_confirmed_candidate_produces_a_real_transfer() {
 fn missing_in_flight_count_is_refused_instead_of_defaulting_to_zero() {
     let path = db_path();
     seed_base(&path);
-    let mut args = regroup_args(&path);
+    let host = Host::start(&path);
+    let mut args = regroup_args(&host);
     let at = args
         .iter()
         .position(|item| item == "--in-flight-runs")
@@ -422,6 +489,7 @@ fn missing_in_flight_count_is_refused_instead_of_defaulting_to_zero() {
 
     assert_eq!(code, 2, "参数缺失是命令失败：{stderr}");
     assert!(stderr.contains("--in-flight-runs"), "{stderr}");
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -452,7 +520,8 @@ fn d01_a_site_gap_transfer_keeps_the_ci_conclusion() {
         ),
     );
 
-    let (code, stdout, stderr) = run(&regroup_args(&path));
+    let host = Host::start(&path);
+    let (code, stdout, stderr) = run(&regroup_args(&host));
 
     assert_eq!(code, 0, "stderr: {stderr}");
     // 缺口 → 请求调整 → 移交（三类中唯一会改修订的那一类）。
@@ -538,6 +607,7 @@ fn d01_a_site_gap_transfer_keeps_the_ci_conclusion() {
         0,
         "改组不是「取代既有结论」：没有新的验收就不该把旧的标成被取代"
     );
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -591,14 +661,15 @@ fn d06_a_stale_generation_cannot_write_after_a_transfer() {
     );
 
     // ---- 一：改组真的发生（新派发复核授权后落成第 2 代）----
-    let (code, stdout, stderr) = run(&regroup_args(&path));
+    let host = Host::start(&path);
+    let (code, stdout, stderr) = run(&regroup_args(&host));
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("提交：committed"), "第一次应落成：{stdout}");
     assert!(stdout.contains("组织代次：1 → 2"), "{stdout}");
 
     // ---- 二：旧成员随后报告完成，带着规划时看到的第 1 代 ----
     seed_gap(&path, "win-2");
-    let mut args = regroup_args(&path);
+    let mut args = regroup_args(&host);
     let gap_at = args
         .iter()
         .position(|item| item == "--gap")
@@ -688,6 +759,7 @@ fn d06_a_stale_generation_cannot_write_after_a_transfer() {
         "needs-evidence",
         "被拒的改组不能把缺口关掉"
     );
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -721,7 +793,8 @@ fn a_revoked_dispatcher_cannot_land_the_transfer() {
         ),
     );
 
-    let (code, stdout, stderr) = run(&regroup_args(&path));
+    let host = Host::start(&path);
+    let (code, stdout, stderr) = run(&regroup_args(&host));
 
     assert_eq!(code, 0, "被拒不是命令失败：{stderr}");
     // 研判照旧走请求调整：它不知道「谁在跑这条命令」，也不该知道。
@@ -774,6 +847,7 @@ fn a_revoked_dispatcher_cannot_land_the_transfer() {
         text(&path, "SELECT commit_note FROM coordination_runs").contains("派工权"),
         "记录里要写清是哪种权失掉了"
     );
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -800,7 +874,8 @@ fn a_drifted_revision_cannot_land_the_transfer() {
     );
 
     // 先让指针真的走到 r2：别人的改组已经落了第 2 代。
-    let (code, stdout, stderr) = run(&regroup_args(&path));
+    let host = Host::start(&path);
+    let (code, stdout, stderr) = run(&regroup_args(&host));
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("提交：committed"), "{stdout}");
     assert_eq!(
@@ -813,7 +888,7 @@ fn a_drifted_revision_cannot_land_the_transfer() {
 
     // 我手里仍是按 r1 算的差量，另开一条缺口再来一次。
     seed_gap(&path, "win-2");
-    let mut args = regroup_args(&path);
+    let mut args = regroup_args(&host);
     let gap_at = args
         .iter()
         .position(|item| item == "--gap")
@@ -866,6 +941,7 @@ fn a_drifted_revision_cannot_land_the_transfer() {
         ),
         "rejected|2→2"
     );
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -875,7 +951,8 @@ fn a_drifted_revision_cannot_land_the_transfer() {
 fn a_zero_generation_declaration_is_refused_before_assembly() {
     let path = db_path();
     seed_base(&path);
-    let mut args = regroup_args(&path);
+    let host = Host::start(&path);
+    let mut args = regroup_args(&host);
     args.push("--expected-generation".to_string());
     args.push("0".to_string());
 
@@ -887,6 +964,7 @@ fn a_zero_generation_declaration_is_refused_before_assembly() {
         stderr.contains("第 1 代起"),
         "要说清为什么 0 不行：{stderr}"
     );
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -927,7 +1005,8 @@ fn p01_a_candidate_shortage_returns_the_gap_and_expands_nothing() {
     let members_before = count(&path, "SELECT COUNT(*) FROM project_members");
     let queue_before = count(&path, "SELECT COUNT(*) FROM work_queue");
 
-    let (code, stdout, stderr) = run(&regroup_args(&path));
+    let host = Host::start(&path);
+    let (code, stdout, stderr) = run(&regroup_args(&host));
 
     assert_eq!(code, 0, "结论不是命令失败：{stderr}");
     assert!(stdout.contains("分支 request-adjustment"), "{stdout}");
@@ -1013,6 +1092,7 @@ fn p01_a_candidate_shortage_returns_the_gap_and_expands_nothing() {
         "也不许给谁新开一条队列项"
     );
 
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1047,7 +1127,8 @@ fn p01_an_exhausted_quota_is_pending_and_never_raises_it() {
     );
     let reservations_before = count(&path, "SELECT COUNT(*) FROM reservations");
 
-    let (code, stdout, stderr) = run(&regroup_args(&path));
+    let host = Host::start(&path);
+    let (code, stdout, stderr) = run(&regroup_args(&host));
 
     assert_eq!(code, 0, "结论不是命令失败：{stderr}");
     assert!(stdout.contains("分支 pending"), "{stdout}");
@@ -1103,6 +1184,7 @@ fn p01_an_exhausted_quota_is_pending_and_never_raises_it() {
         "待决不产生对外投递"
     );
 
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1141,7 +1223,8 @@ fn p03_a_self_reviewing_author_is_excluded() {
         ),
     );
 
-    let (code, stdout, stderr) = run(&regroup_args(&path));
+    let host = Host::start(&path);
+    let (code, stdout, stderr) = run(&regroup_args(&host));
 
     assert_eq!(code, 0, "结论不是命令失败：{stderr}");
     assert!(stdout.contains("分支 request-adjustment"), "{stdout}");
@@ -1165,6 +1248,7 @@ fn p03_a_self_reviewing_author_is_excluded() {
         text(&path, "SELECT branch FROM coordination_runs"),
         "request-adjustment"
     );
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1183,7 +1267,8 @@ fn p03_a_checker_under_the_same_grant_root_is_not_a_conflict() {
     seed_base(&path);
     seed_capability_ready(&path);
 
-    let (code, stdout, stderr) = run(&regroup_args(&path));
+    let host = Host::start(&path);
+    let (code, stdout, stderr) = run(&regroup_args(&host));
 
     assert_eq!(code, 0, "结论不是命令失败：{stderr}");
     assert!(
@@ -1206,6 +1291,7 @@ fn p03_a_checker_under_the_same_grant_root_is_not_a_conflict() {
         ),
         "1→1"
     );
+    host.stop();
     let _ = std::fs::remove_file(&path);
 }
 

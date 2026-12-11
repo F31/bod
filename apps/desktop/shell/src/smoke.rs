@@ -16,7 +16,7 @@
 //! `eval` / `Function` 构造必须抛错。这条此前只到「配置被接受且能构建」。
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -24,6 +24,28 @@ use tauri::{AppHandle, Manager, WebviewWindow, Wry};
 
 /// 会话密钥（只在 Rust 侧用于泄漏比对，绝不进日志、绝不回页面）。
 static SESSION_KEY: OnceLock<Option<String>> = OnceLock::new();
+
+/// 壳换出来的短期令牌。同样只在 Rust 侧比对，不进页面、不进报告。
+static SUBJECT_TOKENS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 记下本次换出的令牌（只有冒烟模式）。令牌只用于 DOM 泄漏比对。
+pub fn record_subject_token(token: &str) {
+    if !requested() {
+        return;
+    }
+    if let Ok(mut tokens) = SUBJECT_TOKENS.lock()
+        && !tokens.iter().any(|existing| existing == token)
+    {
+        tokens.push(token.to_string());
+    }
+}
+
+fn subject_tokens() -> Vec<String> {
+    SUBJECT_TOKENS
+        .lock()
+        .map(|tokens| tokens.clone())
+        .unwrap_or_default()
+}
 
 /// 冒烟是否被请求。没请求时调用方不该做任何额外的事。
 pub fn requested() -> bool {
@@ -473,10 +495,21 @@ fn sequence(app: &AppHandle<Wry>, deadline: Instant, steps: &mut Vec<Value>) -> 
                 outer.len()
             ));
         }
+        let tokens = subject_tokens();
+        for token in &tokens {
+            if outer.contains(token) {
+                return Err(format!(
+                    "主体令牌出现在 DOM 里（DOM 长 {} 字节）",
+                    outer.len()
+                ));
+            }
+        }
         Ok(json!({
             "html_len": outer.len(),
             "key_checked": true,
             "key_present": false,
+            "subject_tokens_checked": tokens.len(),
+            "subject_token_present": false,
         }))
     });
 

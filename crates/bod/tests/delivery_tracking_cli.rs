@@ -150,6 +150,7 @@ fn seed(path: &Path) {
             tracking_id: "dt-1".to_string(),
             target_id: "t-1".to_string(),
             kind: ObservationKind::Deployment,
+            content_kind: None,
             source_kind: "connector",
             source_ref: "acme/web#318".to_string(),
             // 3.1 的观察还没有来源身份（3.2 起连接器观察必须带来源修订，属 3.5 的导入路径）。
@@ -1423,6 +1424,598 @@ fn observe_records_a_deployment_without_bumping_the_version() {
     );
 }
 
+/// 客户签收经宿主落库、幂等重放，且同键异载荷冲突。
+#[test]
+fn accept_records_a_customer_receipt_and_replays_idempotently() {
+    let path = db_path();
+    seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
+    let db = path.to_string_lossy().to_string();
+    let desc = host.descriptor();
+
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "tracking",
+            "observe",
+            "--descriptor",
+            desc,
+            "--id",
+            "dt-1",
+            "--key",
+            "k-obs-accept",
+            "--kind",
+            "deployment",
+            "--target",
+            "acme:prod:web",
+            "--observed-at",
+            "2026-11-21T12:00:00Z",
+            "--artifact-revision",
+            "rev-1",
+            "--digest",
+            "sha256:abc",
+            "--source-kind",
+            "manual",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    let accept = |signer: &str| {
+        run_as(
+            CLI_USER,
+            &[
+                "tracking",
+                "accept",
+                "--descriptor",
+                desc,
+                "--id",
+                "dt-1",
+                "--target",
+                "acme:prod:web",
+                "--artifact-revision",
+                "rev-1",
+                "--digest",
+                "sha256:abc",
+                "--accepted-at",
+                "2026-11-21T12:05:00Z",
+                "--signer",
+                signer,
+                "--key",
+                "k-acc-1",
+                "--json",
+            ],
+        )
+    };
+
+    let (code, stdout, stderr) = accept("customer-a");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let receipt: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(receipt["replayed"], serde_json::json!(false));
+    let receipt_id = receipt["receipt"]["receipt_id"]
+        .as_str()
+        .expect("receipt_id")
+        .to_string();
+
+    let (code, stdout, stderr) = accept("customer-a");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let replay: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(replay["replayed"], serde_json::json!(true));
+    assert_eq!(replay["receipt"]["receipt_id"], receipt_id.as_str());
+
+    let (code, _stdout, stderr) = accept("someone-else");
+    assert_ne!(code, 0, "同键异载荷必须失败");
+    assert!(
+        stderr.contains("IDEMPOTENCY_KEY_REUSED_WITH_OTHER_PAYLOAD"),
+        "{stderr}"
+    );
+    let stored: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM delivery_acceptance_receipts",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 1, "冲突不得写第二行");
+}
+
+#[test]
+fn attach_stages_bytes_and_replays_idempotently() {
+    let path = db_path();
+    seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
+    let db = path.to_string_lossy().to_string();
+    let desc = host.descriptor();
+    let file = path.with_extension("log");
+    std::fs::write(&file, b"hello bod\n").expect("写测试附件");
+
+    let attach = |key: &str, file: &Path| {
+        run_as(
+            CLI_USER,
+            &[
+                "tracking",
+                "attach",
+                "--descriptor",
+                desc,
+                "--id",
+                "dt-1",
+                "--target",
+                "acme:prod:web",
+                "--file",
+                file.to_str().expect("路径是 UTF-8"),
+                "--file-name",
+                "run.log",
+                "--content-type",
+                "text/plain",
+                "--key",
+                key,
+                "--json",
+            ],
+        )
+    };
+
+    let (code, stdout, stderr) = attach("k-att-1", &file);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let first: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(first["replayed"], serde_json::json!(false));
+    assert_eq!(first["attachment"]["size_bytes"], serde_json::json!(10));
+    assert_eq!(
+        first["attachment"]["file_name"],
+        serde_json::json!("run.log")
+    );
+    let digest = first["attachment"]["content_digest"]
+        .as_str()
+        .expect("content_digest")
+        .to_string();
+    assert_eq!(digest.len(), 64, "{stdout}");
+    let attachment_id = first["attachment"]["attachment_id"]
+        .as_str()
+        .expect("attachment_id")
+        .to_string();
+
+    let (code, stdout, stderr) = attach("k-att-1", &file);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let replay: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    assert_eq!(replay["replayed"], serde_json::json!(true));
+    assert_eq!(
+        replay["attachment"]["attachment_id"],
+        attachment_id.as_str()
+    );
+
+    let other = path.with_extension("other.log");
+    std::fs::write(&other, b"different\n").expect("写第二个附件");
+    let (code, _stdout, stderr) = attach("k-att-1", &other);
+    assert_ne!(code, 0, "同键异载荷必须失败");
+    assert!(
+        stderr.contains("IDEMPOTENCY_KEY_REUSED_WITH_OTHER_PAYLOAD"),
+        "{stderr}"
+    );
+
+    let stored: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM material_attachments", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored, 1, "冲突不得写第二行");
+    let object = path
+        .parent()
+        .expect("parent")
+        .join("cas/objects")
+        .join(&digest[..2])
+        .join(&digest);
+    assert!(object.is_file(), "CAS 对象应已转正：{}", object.display());
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_file(&other);
+}
+
+#[test]
+fn impact_preview_reads_work_package_targets_and_flags_unknown_scope() {
+    let path = db_path();
+    seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    {
+        let conn = rusqlite::Connection::open(&path).expect("打开库");
+        conn.execute(
+            "INSERT INTO work_package_revisions
+             (revision_id, company_id, issue_uid, spec_revision, acceptance_revision, created_at)
+             VALUES ('wp-rev-1', 'company-default', 'issue-1', 'spec-1', 'acc-1', '2026-12-07T00:00:00Z')",
+            [],
+        )
+        .expect("工作包修订");
+        conn.execute(
+            "INSERT INTO work_package_revisions
+             (revision_id, company_id, issue_uid, spec_revision, acceptance_revision, created_at)
+             VALUES ('wp-rev-2', 'company-default', 'issue-1', 'spec-2', 'acc-2', '2026-12-07T00:00:00Z')",
+            [],
+        )
+        .expect("第二个工作包修订");
+        conn.execute(
+            "INSERT INTO delivery_tracking_work_packages
+             (company_id, tracking_id, work_package_revision, linked_by, linked_at_ms)
+             VALUES ('company-default', 'dt-1', 'wp-rev-1', 'alice', 1)",
+            [],
+        )
+        .expect("工作包关联");
+    }
+    let host = start_host(&path);
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "impact",
+            "preview",
+            "--descriptor",
+            host.descriptor(),
+            "--project",
+            "project-1",
+            "--revision",
+            "wp-rev-1",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let preview: serde_json::Value = serde_json::from_str(&stdout).expect("合法 JSON");
+    assert_eq!(preview["issue_uid"], serde_json::json!("issue-1"));
+    assert_eq!(preview["affected_targets"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        preview["affected_targets"][0]["target"]["customer_id"],
+        serde_json::json!("acme")
+    );
+    assert!(
+        preview["unknowns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item.as_str().unwrap_or("").contains("依赖边")),
+        "{stdout}"
+    );
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "impact",
+            "edge",
+            "--descriptor",
+            host.descriptor(),
+            "--project",
+            "project-1",
+            "--from",
+            "wp-rev-1",
+            "--to",
+            "wp-rev-2",
+            "--kind",
+            "implements",
+            "--basis",
+            "工作包依赖",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let edge: serde_json::Value = serde_json::from_str(&stdout).expect("合法 JSON");
+    assert_eq!(edge["replayed"], serde_json::json!(false));
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "impact",
+            "preview",
+            "--descriptor",
+            host.descriptor(),
+            "--project",
+            "project-1",
+            "--revision",
+            "wp-rev-2",
+            "--compare-to",
+            "wp-rev-1",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let preview: serde_json::Value = serde_json::from_str(&stdout).expect("合法 JSON");
+    assert_eq!(
+        preview["affected_targets"][0]["status"],
+        serde_json::json!("certain"),
+        "{stdout}"
+    );
+    assert_eq!(
+        preview["revision_diff"]["spec_changed"],
+        serde_json::json!(true),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn retention_sweep_dry_run_lists_and_apply_deletes_due_material() {
+    let path = db_path();
+    seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    {
+        let conn = rusqlite::Connection::open(&path).expect("打开库");
+        conn.execute(
+            "INSERT INTO materials (material_id, company_id, project_id, customer_id, storage_ref, retain_until_ms, state, created_at_ms)
+             VALUES ('mat-sweep', 'company-default', 'project-1', '', 'sha256:sweep', 1, 'present', 1)",
+            [],
+        )
+        .expect("插入到期材料");
+    }
+    let host = start_host(&path);
+    let desc = host.descriptor();
+    let record = path.with_extension("sweep.jsonl");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "retention",
+            "sweep",
+            "--descriptor",
+            desc,
+            "--record",
+            record.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("mat-sweep"), "{stdout}");
+    let plan: serde_json::Value = serde_json::from_str(&stdout).expect("合法 JSON");
+    let digest = plan["plan_digest"].as_str().expect("计划摘要").to_string();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM materials WHERE material_id = 'mat-sweep'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "present", "dry-run 不得删除");
+
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "retention",
+            "sweep",
+            "--descriptor",
+            desc,
+            "--apply",
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0, "缺 confirm 必须失败");
+    assert!(stderr.contains("--confirm"), "{stderr}");
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM materials WHERE material_id = 'mat-sweep'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "present");
+
+    let wrong = "0".repeat(64);
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "retention",
+            "sweep",
+            "--descriptor",
+            desc,
+            "--apply",
+            "--confirm",
+            &wrong,
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0, "错摘要必须失败");
+    assert!(stderr.contains("确认摘要不匹配"), "{stderr}");
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM materials WHERE material_id = 'mat-sweep'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "present");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "retention",
+            "sweep",
+            "--descriptor",
+            desc,
+            "--apply",
+            "--confirm",
+            &digest,
+            "--record",
+            record.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("\"deleted\":1"), "{stdout}");
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM materials WHERE material_id = 'mat-sweep'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "deleted");
+    let lines: Vec<String> = std::fs::read_to_string(&record)
+        .expect("运行记录")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2, "dry-run 与 apply 各一行：{lines:?}");
+    assert!(lines[0].contains("\"applied\":false"));
+    assert!(lines[1].contains("\"deleted\":1"));
+    let _ = std::fs::remove_file(record);
+}
+
+#[test]
+fn retention_runs_reports_skipped_and_malformed_lines() {
+    let path = db_path().with_extension("runs.jsonl");
+    let digest = "a".repeat(64);
+    let lines = [
+        serde_json::json!({"at_ms": 1, "applied": false, "plan_digest": digest, "deleted": 0, "skipped": 0}),
+        serde_json::json!({"at_ms": 2, "applied": true, "plan_digest": digest, "deleted": 1, "skipped": 1}),
+    ];
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&serde_json::to_string(&line).unwrap());
+        text.push('\n');
+    }
+    text.push_str("{not-json}\n");
+    std::fs::write(&path, text).expect("写运行记录");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "retention",
+            "runs",
+            "--record",
+            path.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("合法 JSON");
+    let anomalies = report["anomalies"].as_array().expect("anomalies 数组");
+    assert!(anomalies.len() >= 2, "{stdout}");
+
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "retention",
+            "runs",
+            "--record",
+            path.to_str().unwrap(),
+            "--fail-on-anomaly",
+        ],
+    );
+    assert_ne!(code, 0, "有异常时应非零退出");
+    assert!(stderr.contains("异常"), "{stderr}");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn retention_rotate_keeps_recent_lines_and_refuses_to_overwrite_archive() {
+    let path = db_path().with_extension("rotate.jsonl");
+    let archive = path.with_file_name(format!("{}.1", path.file_name().unwrap().to_str().unwrap()));
+    let mut text = String::new();
+    for index in 0..5 {
+        text.push_str(&format!("{{\"line\":{index}}}\n"));
+    }
+    std::fs::write(&path, text).expect("写记录");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "retention",
+            "rotate",
+            "--record",
+            path.to_str().unwrap(),
+            "--keep",
+            "2",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("3 行移入"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+    assert_eq!(
+        std::fs::read_to_string(&archive).unwrap().lines().count(),
+        3
+    );
+
+    // 再添一行后 keep=1：已有 .1，必须拒绝覆盖。
+    let mut more = std::fs::read_to_string(&path).unwrap();
+    more.push_str("{\"line\":9}\n");
+    std::fs::write(&path, more).unwrap();
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &[
+            "retention",
+            "rotate",
+            "--record",
+            path.to_str().unwrap(),
+            "--keep",
+            "1",
+        ],
+    );
+    assert_ne!(code, 0, "已有归档时应拒绝");
+    assert!(stderr.contains("已存在"), "{stderr}");
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(archive);
+}
+
+/// 内容语义独立于来源渠道：manual 也可以证明测试结果；缺省不推断。
+#[test]
+fn observe_records_content_kind_independently_of_source_kind() {
+    let path = db_path();
+    seed(&path);
+    seed_project_member(&path, CLI_USER, "project-1");
+    let host = start_host(&path);
+    let db = path.to_string_lossy().to_string();
+    let desc = host.descriptor();
+
+    let mut args = observe_args(desc, "k-obs-content", "deployment", "2026-11-21T12:00:00Z");
+    args.extend(["--content-kind", "test-result"]);
+    let (code, stdout, stderr) = run_as(CLI_USER, &args);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let outcome: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let observation_id = outcome["observation_id"].as_str().expect("observation_id");
+
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &["tracking", "--db", &db, "--id", "dt-1", "--json"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let view: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let stamp = view["evidence"]
+        .as_array()
+        .expect("evidence 是数组")
+        .iter()
+        .find(|item| item["revision"] == serde_json::json!(observation_id))
+        .expect("应能找到刚写入的证据");
+    assert_eq!(stamp["source"], "manual");
+    assert_eq!(stamp["content_kind"], "test-result");
+
+    let (code, _stdout, stderr) = run_as(
+        CLI_USER,
+        &observe_args(
+            desc,
+            "k-obs-unclassified",
+            "deployment",
+            "2026-11-21T12:01:00Z",
+        ),
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let (code, stdout, stderr) = run_as(
+        CLI_USER,
+        &["tracking", "--db", &db, "--id", "dt-1", "--json"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let view: serde_json::Value = serde_json::from_str(&stdout).expect("应输出合法 JSON");
+    let unclassified = view["evidence"]
+        .as_array()
+        .expect("evidence 是数组")
+        .iter()
+        .find(|item| item["revision"] == "k-obs-unclassified");
+    // 证据 revision 是观察 ID，不是幂等键；按 source/时间找第二条。
+    let unclassified = unclassified.or_else(|| {
+        view["evidence"]
+            .as_array()
+            .expect("evidence 是数组")
+            .iter()
+            .find(|item| item["source"] == "manual" && item.get("content_kind").is_none())
+    });
+    assert!(
+        unclassified.is_some(),
+        "缺省 content_kind 不应被推断出来：{stdout}"
+    );
+}
+
 /// 缺 `--observed-at` 就失败，并说清为什么不替人填「现在」。
 ///
 /// 这条是这条命令与 `import` / `link` 最大的不同：那两条的时间由入口取当前时刻就够了，
@@ -2026,6 +2619,7 @@ fn append_rollback(path: &Path) {
         tracking_id: "dt-1".to_string(),
         target_id: "t-1".to_string(),
         kind: ObservationKind::Rollback,
+        content_kind: None,
         source_kind: "connector",
         source_ref: "acme/web#319".to_string(),
         source_revision_id: None,
@@ -2911,6 +3505,7 @@ fn seed_two_customers(path: &Path) {
         tracking_id: "dt-1".to_string(),
         target_id: "t-1".to_string(),
         kind: ObservationKind::Deployment,
+        content_kind: None,
         source_kind: "connector",
         source_ref: "acme/web#318".to_string(),
         source_revision_id: None,
@@ -2931,6 +3526,7 @@ fn seed_two_customers(path: &Path) {
         tracking_id: "dt-1".to_string(),
         target_id: "t-2".to_string(),
         kind: ObservationKind::ManualEvidence,
+        content_kind: None,
         source_kind: "manual",
         source_ref: "beta/offline-install".to_string(),
         source_revision_id: None,

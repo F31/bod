@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bod.dev/contracts/bod-execution-v1/artifact-manifest.schema.json",
+  "title": "bod-execution/v1 候选制品清单",
+  "description": "in-toto Statement 仅作序列化外壳，不宣称任何 SLSA 等级。首版必填最小集：路径、大小、SHA-256、来源、材料引用。宿主未部署验签器时，本清单只登记为候选制品清单，不构成可信 provenance。",
+  "type": "object",
+  "required": ["_type", "subject", "predicateType", "predicate"],
+  "properties": {
+    "_type": { "const": "https://in-toto.io/Statement/v1" },
+    "subject": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "size", "digest"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "工作区相对路径；上传前已检查路径穿越与符号链接逃逸。"
+          },
+          "size": { "type": "integer", "minimum": 0 },
+          "digest": {
+            "type": "object",
+            "required": ["sha256"],
+            "properties": {
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            },
+            "additionalProperties": false
+          },
+          "mediaType": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "predicateType": { "const": "https://slsa.dev/provenance/v1" },
+    "predicate": {
+      "type": "object",
+      "required": ["buildType", "builder", "invocation", "materials"],
+      "properties": {
+        "buildType": { "const": "bod/artifact-candidate/v1" },
+        "builder": {
+          "type": "object",
+          "required": ["id"],
+          "properties": {
+            "id": { "type": "string", "description": "节点不可变标识（node_id）。" }
+          },
+          "additionalProperties": false
+        },
+        "invocation": {
+          "type": "object",
+          "required": ["run_id", "attempt", "generation"],
+          "properties": {
+            "run_id": { "type": "string" },
+            "attempt": { "type": "integer", "minimum": 1 },
+            "generation": { "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
+        },
+        "materials": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["uri", "digest"],
+            "properties": {
+              "uri": { "type": "string", "description": "来源引用，如 git 仓库与 revision。" },
+              "digest": {
+                "type": "object",
+                "required": ["sha256"],
+                "properties": {
+                  "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

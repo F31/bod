@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 
-const TASKS: &str = include_str!("../../../openspec/changes/p5-team-reuse/tasks.md");
+const TASKS: &str =
+    include_str!("../../../openspec/changes/archive/2026-12-08-p5-team-reuse/tasks.md");
 
 #[test]
 fn tasks_2_1_to_2_7_are_checked_only_with_the_note_in_place() {

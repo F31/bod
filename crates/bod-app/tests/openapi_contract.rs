@@ -123,7 +123,7 @@ fn rejection_codes_come_from_the_route_itself() {
     for route in documented_routes() {
         let code = match route.auth {
             Auth::Public => continue,
-            Auth::Bearer(code) | Auth::InHandler(code) => code,
+            Auth::Bearer(code) | Auth::LocalAdmin(code) | Auth::InHandler(code) => code,
         };
         let operation = &doc["paths"][route.pattern][route.method.as_str().to_ascii_lowercase()];
         let example =
@@ -160,7 +160,7 @@ fn security_scheme_follows_the_auth_kind() {
         let has_security = operation.get("security").is_some();
         assert_eq!(
             has_security,
-            matches!(route.auth, Auth::Bearer(_)),
+            matches!(route.auth, Auth::Bearer(_) | Auth::LocalAdmin(_)),
             "{} 的 security 声明与 Auth 档位不符",
             route.pattern
         );
@@ -433,6 +433,7 @@ fn product_schemas_match_what_the_types_serialize() {
             evidence: vec![EvidenceStamp {
                 revision: "rev-9".to_string(),
                 source: "connector".to_string(),
+                content_kind: None,
                 observed_at: "2026-11-21T00:00:00Z".to_string(),
                 restricted: false,
             }],

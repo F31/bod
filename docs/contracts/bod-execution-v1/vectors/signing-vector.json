@@ -1,0 +1,71 @@
+{
+  "description": "bod-execution/v1 契约修订号 1 的真实签名测试向量。密钥仅用于测试，禁止用于任何真实节点。",
+  "canonicalization": "bod-canonical-json-v1",
+  "curve": "Ed25519",
+  "encoding": "原始字节的标准 base64（带填充）；公钥 32 字节，签名 64 字节",
+  "test_private_key_seed_hex": "f9e7ba2eac4859adcedbbdb3fdb240a47ea4ed5364cac2518aada6dc2aae4114",
+  "public_key": "ed25519:YVCkfMBRLV1v9TvNlRcO6HKsVTxmsbbcaoiJntjFZOo=",
+  "event_rule": "event_digest = SHA-256(事件对象去掉 signature 字段后的 bod-canonical-json-v1 编码)；signature = Ed25519(UTF8('bod-execution/v1 event\\n') + 原始 32 字节 event_digest)",
+  "batch_rule": "batch_digest = SHA-256(batch_object 的 bod-canonical-json-v1 编码)；signature = Ed25519(UTF8('bod-execution/v1 batch\\n') + 原始 32 字节 batch_digest)",
+  "event_1": {
+    "event_without_signature": {
+      "schema": "bod-execution/event/v1",
+      "node_id": "node-builder-01",
+      "run_id": "run-0001",
+      "attempt": 1,
+      "generation": 3,
+      "source_sequence": 42,
+      "event_id": "evt-20261210-0001",
+      "kind": "node.state.changed",
+      "observed_at": "2026-12-10T08:05:00Z",
+      "payload": {
+        "state": "WorkspaceReady"
+      },
+      "payload_digest": "sha256:588bb763cfb3de421fce5bad45a9991b3c9cb543e40d97c727ec79ad822f51c2",
+      "key_id": "node-key-1"
+    },
+    "canonical_event_json": "{\"attempt\":1,\"event_id\":\"evt-20261210-0001\",\"generation\":3,\"key_id\":\"node-key-1\",\"kind\":\"node.state.changed\",\"node_id\":\"node-builder-01\",\"observed_at\":\"2026-12-10T08:05:00Z\",\"payload\":{\"state\":\"WorkspaceReady\"},\"payload_digest\":\"sha256:588bb763cfb3de421fce5bad45a9991b3c9cb543e40d97c727ec79ad822f51c2\",\"run_id\":\"run-0001\",\"schema\":\"bod-execution/event/v1\",\"source_sequence\":42}",
+    "event_digest": "sha256:f8f1930b07482f5a70e32f6d90485e1a85c86bbe70de1be056a03c823cb20708",
+    "signature": "ed25519:JzI3hN3pMNf1igWXFf2faGPqeBpXJZSMhHANbZ/lwq+x2WmkGVbpdFKNuEFcc9KiHSnIB0+wOkutd4NiTJxGDw=="
+  },
+  "event_2": {
+    "event_without_signature": {
+      "schema": "bod-execution/event/v1",
+      "node_id": "node-builder-01",
+      "run_id": "run-0001",
+      "attempt": 1,
+      "generation": 3,
+      "source_sequence": 43,
+      "event_id": "evt-20261210-0002",
+      "kind": "agent.output",
+      "observed_at": "2026-12-10T08:05:04Z",
+      "payload": {
+        "stream": "stdout",
+        "text": "compiling..."
+      },
+      "payload_digest": "sha256:9e2cd7bfa5da46fc1c0f6e7c2744a7c58af4cffbf64d8c68123f0efb557c4678",
+      "key_id": "node-key-1"
+    },
+    "canonical_event_json": "{\"attempt\":1,\"event_id\":\"evt-20261210-0002\",\"generation\":3,\"key_id\":\"node-key-1\",\"kind\":\"agent.output\",\"node_id\":\"node-builder-01\",\"observed_at\":\"2026-12-10T08:05:04Z\",\"payload\":{\"stream\":\"stdout\",\"text\":\"compiling...\"},\"payload_digest\":\"sha256:9e2cd7bfa5da46fc1c0f6e7c2744a7c58af4cffbf64d8c68123f0efb557c4678\",\"run_id\":\"run-0001\",\"schema\":\"bod-execution/event/v1\",\"source_sequence\":43}",
+    "event_digest": "sha256:e4ce39b03844e81197804bce57f89cae2c2e316ea10ec6b8d3323858a3ad5de0",
+    "signature": "ed25519:PmfGrw9z33vmh3a7jiENPzDujqJfO7AOsQQuhcpcmY9bn7BOvCFzq+avw6+nh/j2DT3OMM/CjK4j6cf3tHa0BA=="
+  },
+  "batch": {
+    "batch_object": {
+      "node_id": "node-builder-01",
+      "run_id": "run-0001",
+      "attempt": 1,
+      "generation": 3,
+      "key_id": "node-key-1",
+      "from_sequence": 42,
+      "to_sequence": 43,
+      "event_digests": [
+        "sha256:f8f1930b07482f5a70e32f6d90485e1a85c86bbe70de1be056a03c823cb20708",
+        "sha256:e4ce39b03844e81197804bce57f89cae2c2e316ea10ec6b8d3323858a3ad5de0"
+      ]
+    },
+    "canonical_batch_json": "{\"attempt\":1,\"event_digests\":[\"sha256:f8f1930b07482f5a70e32f6d90485e1a85c86bbe70de1be056a03c823cb20708\",\"sha256:e4ce39b03844e81197804bce57f89cae2c2e316ea10ec6b8d3323858a3ad5de0\"],\"from_sequence\":42,\"generation\":3,\"key_id\":\"node-key-1\",\"node_id\":\"node-builder-01\",\"run_id\":\"run-0001\",\"to_sequence\":43}",
+    "batch_digest": "sha256:5d04acf8c3b591c36f953f67b45d68be88f942e795729c8f3fa8d0f8b4e88d5f",
+    "signature": "ed25519:Sp7NYUYpZcv+POyzwNLkfJtFwHZOavr4kwXnaiRX3dZM4ri2hvbLGTKL6lBwhOpP3mWJpSnAP4jMm4MHraWIBA=="
+  }
+}

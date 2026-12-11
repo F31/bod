@@ -128,8 +128,8 @@ where
         // 401：码来自 Auth，例子也从 Auth 取——两边不许各写一份。
         match route.auth {
             Auth::Public => {}
-            Auth::Bearer(code) | Auth::InHandler(code) => {
-                uses_bearer |= matches!(route.auth, Auth::Bearer(_));
+            Auth::Bearer(code) | Auth::LocalAdmin(code) | Auth::InHandler(code) => {
+                uses_bearer |= matches!(route.auth, Auth::Bearer(_) | Auth::LocalAdmin(_));
                 register_body(
                     &mut schemas,
                     "ErrorResponse",
@@ -170,6 +170,7 @@ where
             json!(match route.auth {
                 Auth::Public => "public",
                 Auth::Bearer(_) => "bearer",
+                Auth::LocalAdmin(_) => "local-admin",
                 Auth::InHandler(_) => "in-handler",
             }),
         );
@@ -193,7 +194,7 @@ where
         );
         // 只有 Bearer 档能在这里声明标准安全方案；InHandler 档的令牌位置各不相同
         // （握手在请求体、事件流在头），写进 `security` 会造成「文档比事实更强」。
-        if matches!(route.auth, Auth::Bearer(_)) {
+        if matches!(route.auth, Auth::Bearer(_) | Auth::LocalAdmin(_)) {
             operation.insert("security".to_string(), json!([{ "bearerAuth": [] }]));
         }
 
@@ -245,9 +246,23 @@ fn register(
             schemas.insert(component.to_string(), schema);
             Ok(())
         }
-        Some(existing) if existing == &schema => Ok(()),
+        Some(existing) if same_schema_ignoring_title(existing, &schema) => Ok(()),
         Some(_) => Err(format!("组件 {component} 被两个不同的 schema 占用")),
     }
+}
+
+/// 同一个类型既作为独立响应、又作为嵌套字段出现时，schemars 只在独立形态里写
+/// `title`，嵌套 `$defs` 里不写。两者结构相同，仅差这一个装饰字段；把它当成
+/// 「两个不同 schema」会让契约自洽检查误报。
+fn same_schema_ignoring_title(left: &Value, right: &Value) -> bool {
+    let (Value::Object(a), Value::Object(b)) = (left, right) else {
+        return left == right;
+    };
+    let mut a = a.clone();
+    let mut b = b.clone();
+    a.remove("title");
+    b.remove("title");
+    a == b
 }
 
 /// 登记一个 schema，并把它内部引用的子类型一并登记。

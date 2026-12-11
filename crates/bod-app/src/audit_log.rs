@@ -74,6 +74,16 @@ pub enum AuditAction {
     /// 而证据类别已经写在业务行的 `kind` 上——词表里再分三种，
     /// 只是把同一件事说三遍，且新增类别时又要改一次词表。
     RecordObservation,
+    /// 登记客户签收回执。与内部 `Accept` 分开：客户签收是外部事实，不改成果接受。
+    RecordAcceptanceReceipt,
+    /// 登记附件引用。附件字节已在 CAS；这条只记材料与目标引用，不是内部接受。
+    RegisterAttachment,
+    /// 登记一条显式依赖边；推测边不落库。
+    RegisterImpactEdge,
+    /// 登记一份已导出副本；副本离开本系统，不能声称已删除。
+    RegisterExportedCopy,
+    /// 设置备份保留期；备份本身不改写。
+    SetBackupRetention,
     /// 核对某个客户目标的当前事实（功能开关状态、受影响人群是否已知）。
     ///
     /// 与 `RecordObservation` 分开记：观察回答「发生过什么」，这条回答「现在是什么」。
@@ -201,6 +211,11 @@ impl AuditAction {
             Self::ImportSource => "import-source",
             Self::AppendLink => "append-link",
             Self::RecordObservation => "record-observation",
+            Self::RecordAcceptanceReceipt => "record-acceptance-receipt",
+            Self::RegisterAttachment => "register-attachment",
+            Self::RegisterImpactEdge => "register-impact-edge",
+            Self::RegisterExportedCopy => "register-exported-copy",
+            Self::SetBackupRetention => "set-backup-retention",
             Self::RecordTargetFacts => "record-target-facts",
             Self::CreateDraft => "create-draft",
             Self::SendDraft => "send-draft",
@@ -264,6 +279,11 @@ impl AuditAction {
             "import-source" => Some(Self::ImportSource),
             "append-link" => Some(Self::AppendLink),
             "record-observation" => Some(Self::RecordObservation),
+            "record-acceptance-receipt" => Some(Self::RecordAcceptanceReceipt),
+            "register-attachment" => Some(Self::RegisterAttachment),
+            "register-impact-edge" => Some(Self::RegisterImpactEdge),
+            "register-exported-copy" => Some(Self::RegisterExportedCopy),
+            "set-backup-retention" => Some(Self::SetBackupRetention),
             "create-draft" => Some(Self::CreateDraft),
             "send-draft" => Some(Self::SendDraft),
             "block-send" => Some(Self::BlockSend),

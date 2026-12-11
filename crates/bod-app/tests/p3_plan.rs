@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 const MODULE: &str = include_str!("../src/collaboration_plan.rs");
 const LIB: &str = include_str!("../src/lib.rs");
-const TASKS: &str = include_str!("../../../openspec/changes/p3-change-collaboration/tasks.md");
+const TASKS: &str =
+    include_str!("../../../openspec/changes/archive/2026-12-07-p3-change-collaboration/tasks.md");
 
 #[test]
 fn module_is_exported_and_session_key_has_six_parts() {

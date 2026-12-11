@@ -462,6 +462,7 @@ fn record_rollback(
         },
         delegation_id: None,
         kind: ObservationKind::Rollback,
+        content_kind: None,
         source_kind: "manual",
         source_ref: "acme/web#318".to_string(),
         source_revision_id: None,

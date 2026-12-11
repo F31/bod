@@ -20,9 +20,10 @@ use std::path::Path;
 
 /// 允许前端调用的命令全集。改这里是一次有意的扩大授权，不是顺手补一行。
 ///
-/// 每条都必须只读：`connection_status` 回可公开的连接事实，`host_session` 回会话密钥。
+/// 每条都必须只读：`connection_status` 回可公开的连接事实，`host_session` 回会话密钥，
+/// `subject_session` 把本地长期凭据换成短期令牌（明文不过桥，也不写业务库）。
 /// 任何「写」「查库」「跑命令」的命令都不该出现在这里——业务读写走宿主 HTTP 接口。
-const ALLOWED: &[&str] = &["connection_status", "host_session"];
+const ALLOWED: &[&str] = &["connection_status", "host_session", "subject_session"];
 
 /// 壳侧源码里不应出现的存储访问痕迹。`bod-app` 虽然作为路径依赖进来（取
 /// `default_descriptor_path`），但窗口层自己不该开库。

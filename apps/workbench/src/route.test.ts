@@ -42,6 +42,7 @@ test("只给有「某一条」的入口留 target", () => {
   assert.equal(isTargetable("decisions"), true);
   assert.equal(isTargetable("deliverables"), true);
   assert.equal(isTargetable("assign"), false);
+  assert.equal(isTargetable("nodes"), false);
   assert.equal(isTargetable("settings"), false);
 });
 

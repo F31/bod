@@ -1,0 +1,15 @@
+{
+  "message": "IntentDecision",
+  "request_id": "req-20261210-0007",
+  "node_id": "node-builder-01",
+  "run_id": "run-0001",
+  "attempt": 1,
+  "generation": 3,
+  "intent_id": "intent-20261210-0001",
+  "request_event_id": "evt-20261210-0002",
+  "request_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "decision": "allow",
+  "reason_code": "approved",
+  "decided_at": "2026-12-10T08:05:10Z",
+  "allow_expires_at": "2026-12-10T08:06:10Z"
+}

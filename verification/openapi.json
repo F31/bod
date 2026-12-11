@@ -1,6 +1,47 @@
 {
   "components": {
     "schemas": {
+      "AcceptanceReceiptView": {
+        "additionalProperties": false,
+        "description": "客户签收视图。`target` 是签收时的目标身份；`receipt_id` 是回执的稳定 ID。",
+        "properties": {
+          "accepted_at": {
+            "type": "string"
+          },
+          "artifact_revision": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "receipt_id": {
+            "type": "string"
+          },
+          "signer": {
+            "type": "string"
+          },
+          "signer_role": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetRef"
+          }
+        },
+        "required": [
+          "receipt_id",
+          "target",
+          "artifact_revision",
+          "digest",
+          "accepted_at",
+          "signer",
+          "signer_role",
+          "note"
+        ],
+        "type": "object"
+      },
       "Applicability": {
         "description": "`superseded` 的含义是「有更晚的更正动了同一批目标」，不是「这条写错了」。",
         "enum": [
@@ -8,6 +49,58 @@
           "superseded"
         ],
         "type": "string"
+      },
+      "AppointManagerRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "appointed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "audience": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commands": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grant_ref": {
+            "type": "string"
+          },
+          "manager_agent_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "manager_agent_id",
+          "grant_ref"
+        ],
+        "title": "AppointManagerRequest",
+        "type": "object"
       },
       "ArtifactRef": {
         "additionalProperties": false,
@@ -28,6 +121,231 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "Assignment": {
+        "additionalProperties": false,
+        "properties": {
+          "adapter_id": {
+            "description": "宿主选定的适配器，必须属于该节点 Register 中声明的适配器；节点不支持时以 BOD_NODE_ASSIGNMENT_UNSUPPORTED 报告，不得自行换成隔离级别更低的适配器。",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "assignment_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "attempt": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "context": {
+            "additionalProperties": false,
+            "properties": {
+              "digest": {
+                "$ref": "#/components/schemas/sha256ref"
+              },
+              "format": {
+                "const": "bod-context/v1",
+                "type": "string"
+              },
+              "package_ref": {
+                "description": "任务上下文包的限域引用。节点经 GET /_bod/node/context/{run_id} 取回，凭运行令牌鉴权；包内含 manifest.json 与 payload/，可包含 base_revision 对应的 git bundle。取不到或摘要不符时不得启动智能体。",
+                "minLength": 1,
+                "type": "string"
+              },
+              "size": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "package_ref",
+              "digest",
+              "size",
+              "format"
+            ],
+            "type": "object"
+          },
+          "decision_timeout_ms": {
+            "description": "决策点意图的宿主裁定时限。节点在此时限内未收到裁定即按拒绝处理（fail-closed）并产生可观察事件。",
+            "minimum": 1000,
+            "type": "integer"
+          },
+          "generation": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "maxLength": 128,
+            "minLength": 8,
+            "type": "string"
+          },
+          "isolation_required": {
+            "$ref": "#/components/schemas/isolationLevel"
+          },
+          "lease": {
+            "additionalProperties": false,
+            "properties": {
+              "expires_at": {
+                "$ref": "#/components/schemas/rfc3339"
+              },
+              "lease_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "lease_id",
+              "expires_at"
+            ],
+            "type": "object"
+          },
+          "message": {
+            "const": "Assignment",
+            "type": "string"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/projectId"
+          },
+          "run_id": {
+            "$ref": "#/components/schemas/runId",
+            "description": "宿主在原子认领时分配的运行标识。节点随后的事件批次、结果与制品票申请都必须使用它。"
+          },
+          "run_token": {
+            "description": "按单次认领签发的运行令牌，只用于 Authorization 请求头。只进节点内存，不得写入 Agent 工作区、日志、事件载荷或持久文件；节点重启后由 Registered.assignments 重新签发。",
+            "minLength": 16,
+            "type": "string"
+          },
+          "run_token_expires_at": {
+            "$ref": "#/components/schemas/rfc3339"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "allowed_actions": {
+                "description": "执行级动作闭集。适配器闸门与决策点都以此为界；terminal.exec 仅约束 cwd，不对 argv 做白名单，获准即等价本机任意执行，高隔离任务必须调度到宿主可独立证明的环境。",
+                "items": {
+                  "enum": [
+                    "file.write",
+                    "file.delete",
+                    "terminal.exec",
+                    "network"
+                  ],
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "allowed_paths": {
+                "description": "工作区相对路径前缀，区分大小写。匹配规则：路径等于前缀，或以「前缀 + /」开头；拒绝绝对路径、含 .. 的路径和真实路径逃逸工作区的符号链接。不设通配符。",
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "allowed_paths",
+              "allowed_actions"
+            ],
+            "type": "object"
+          },
+          "session_strategy": {
+            "$ref": "#/components/schemas/sessionStrategy"
+          },
+          "trigger": {
+            "enum": [
+              "manual",
+              "schedule",
+              "event"
+            ],
+            "type": "string"
+          },
+          "work_package_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "work_package_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "workspace": {
+            "additionalProperties": false,
+            "properties": {
+              "base_revision": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "path_hint": {
+                "type": "string"
+              },
+              "repo_ref": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "base_revision"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "message",
+          "assignment_id",
+          "idempotency_key",
+          "run_id",
+          "project_id",
+          "work_package_id",
+          "work_package_revision",
+          "attempt",
+          "generation",
+          "lease",
+          "run_token",
+          "run_token_expires_at",
+          "workspace",
+          "context",
+          "scope",
+          "adapter_id",
+          "isolation_required",
+          "trigger",
+          "session_strategy",
+          "decision_timeout_ms"
+        ],
+        "type": "object"
+      },
+      "AssignmentAvailable": {
+        "additionalProperties": false,
+        "description": "下行提示：有可派任务。节点收到后主动发送 Claim；本消息不携带任务内容。",
+        "properties": {
+          "message": {
+            "const": "AssignmentAvailable",
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "project_ids": {
+            "items": {
+              "$ref": "#/components/schemas/projectId"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id"
+        ],
         "type": "object"
       },
       "AssignmentFormKind": {
@@ -100,6 +418,205 @@
         ],
         "title": "AssignmentList",
         "type": "object"
+      },
+      "AttachmentView": {
+        "additionalProperties": false,
+        "properties": {
+          "attachment_id": {
+            "type": "string"
+          },
+          "content_digest": {
+            "type": "string"
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "file_name": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetRef"
+          },
+          "uploaded_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "attachment_id",
+          "target",
+          "file_name",
+          "content_type",
+          "size_bytes",
+          "content_digest",
+          "uploaded_at"
+        ],
+        "type": "object"
+      },
+      "BackupRetentionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "retain_until": {
+            "description": "RFC 3339；必须晚于现在。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "retain_until"
+        ],
+        "title": "BackupRetentionRequest",
+        "type": "object"
+      },
+      "BackupRetentionView": {
+        "properties": {
+          "backup_id": {
+            "type": "string"
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "retain_until_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "backup_id",
+          "retain_until_ms",
+          "replayed"
+        ],
+        "title": "BackupRetentionView",
+        "type": "object"
+      },
+      "BasisObservation": {
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "observed": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "observed"
+        ],
+        "type": "object"
+      },
+      "Cancel": {
+        "additionalProperties": false,
+        "description": "只表示取消请求已送达。节点以 node.state.changed（Cancelling、Cancelled）确认停止，最终以 Result=Cancelled 结束；停止确认需要独立证据。",
+        "properties": {
+          "assignment_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "message": {
+            "const": "Cancel",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          },
+          "run_id": {
+            "$ref": "#/components/schemas/runId"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "assignment_id",
+          "run_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "CandidateView": {
+        "properties": {
+          "capability": {
+            "type": "string"
+          },
+          "capacity": {
+            "type": "string"
+          },
+          "granted_scopes": {
+            "type": "string"
+          },
+          "independence": {
+            "type": "string"
+          },
+          "principal_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_id",
+          "capability",
+          "granted_scopes",
+          "capacity",
+          "independence"
+        ],
+        "type": "object"
+      },
+      "CheckRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "argv"
+        ],
+        "type": "object"
+      },
+      "ClaimRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "note": {
+            "default": "",
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "value",
+          "attempt"
+        ],
+        "type": "object"
+      },
+      "ContentKind": {
+        "description": "证据内容语义：独立于来源渠道，回答「这条证据证明了什么」。",
+        "enum": [
+          "execution-report",
+          "test-result",
+          "customer-environment-observation",
+          "customer-signoff"
+        ],
+        "type": "string"
       },
       "ContextRefState": {
         "description": "读面的状态。`Absent` 与 `Present` 必须分开：前者是「宿主查过，没有登记」，\n后者是「登记了」。把两者都写成空结构，界面就无法区分「旧记录」与「登记为空」。",
@@ -259,6 +776,83 @@
           "unknown"
         ],
         "type": "string"
+      },
+      "CredentialErrorResponse": {
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message"
+        ],
+        "title": "CredentialErrorResponse",
+        "type": "object"
+      },
+      "CredentialListResponse": {
+        "properties": {
+          "credentials": {
+            "items": {
+              "$ref": "#/components/schemas/CredentialView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "credentials"
+        ],
+        "title": "CredentialListResponse",
+        "type": "object"
+      },
+      "CredentialView": {
+        "properties": {
+          "created_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "credential_id": {
+            "type": "string"
+          },
+          "expires_at_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "principal_kind": {
+            "type": "string"
+          },
+          "revoked_at_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "revoked_reason": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "credential_id",
+          "principal_id",
+          "principal_kind",
+          "created_at_ms",
+          "revoked_reason",
+          "status"
+        ],
+        "type": "object"
       },
       "DecisionDisposition": {
         "description": "宿主对一条待决的处置类别（规格 §二之五·1、§3.2）。\n\n四类里前两类是「不需要人在本屏裁定」：`auto-decided` 是宿主按策略已经定完，界面只\n展示策略与结果；`auto-evidence` 是宿主自己核对了来源，人只需确认来源可用。后两类\n要人：`manual` 分补资料 / 批准动作 / 签署目标，`reconcile` 是发出去就失联、结果未明。\n\n**本切片的产出点只有后两类**：待决队列收的是「缺证据 / 发送被拦 / 回执未知 / 待澄清\n/ 对账案件」，自动决定与自动补证在没有委任自动裁决与自动核对通道时不会产生条目，\n所以这两种值前端能渲染、宿主产不出，如实记在报告里，不用构造值凑满四格。",
@@ -746,6 +1340,132 @@
         ],
         "type": "string"
       },
+      "DeliveryAcceptanceReceiptRequest": {
+        "additionalProperties": false,
+        "description": "客户签收回执入站请求。与观察分开：它绑定签署人、时间、制品修订与摘要。",
+        "properties": {
+          "accepted_at": {
+            "type": "string"
+          },
+          "artifact_revision": {
+            "type": "string"
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "digest": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "note": {
+            "default": "",
+            "type": "string"
+          },
+          "signer": {
+            "type": "string"
+          },
+          "signer_role": {
+            "default": "",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetRef"
+          },
+          "tracking_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tracking_id",
+          "target",
+          "artifact_revision",
+          "digest",
+          "accepted_at",
+          "signer",
+          "idempotency_key"
+        ],
+        "title": "DeliveryAcceptanceReceiptRequest",
+        "type": "object"
+      },
+      "DeliveryAcceptanceReceiptResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "receipt": {
+            "$ref": "#/components/schemas/AcceptanceReceiptView"
+          },
+          "replayed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "receipt",
+          "replayed"
+        ],
+        "title": "DeliveryAcceptanceReceiptResponse",
+        "type": "object"
+      },
+      "DeliveryAttachmentRequest": {
+        "additionalProperties": false,
+        "description": "附件登记请求。字节用十六进制传输；宿主先写 CAS，再登记材料与目标引用。",
+        "properties": {
+          "content_hex": {
+            "type": "string"
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file_name": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetRef"
+          },
+          "tracking_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tracking_id",
+          "target",
+          "file_name",
+          "content_type",
+          "content_hex",
+          "idempotency_key"
+        ],
+        "title": "DeliveryAttachmentRequest",
+        "type": "object"
+      },
+      "DeliveryAttachmentResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "attachment": {
+            "$ref": "#/components/schemas/AttachmentView"
+          },
+          "replayed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "attachment",
+          "replayed"
+        ],
+        "title": "DeliveryAttachmentResponse",
+        "type": "object"
+      },
       "DeliveryCorrectionRequest": {
         "additionalProperties": false,
         "description": "更正请求。跟踪项 ID 在路径上；Company 由会话主体解析。\n\n没有 `coverage`：覆盖范围由系统判定。没有文件字节。",
@@ -1145,6 +1865,17 @@
                 "type": "null"
               }
             ]
+          },
+          "content_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContentKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "内容语义：这条证据证明了什么。缺省为未分类，不从 `source_kind` 推断。"
           },
           "correlation_id": {
             "description": "调用方的关联 ID；缺省由宿主生成。同一次动作的拒绝与回执要靠它串成一条链。",
@@ -2001,6 +2732,36 @@
         ],
         "type": "string"
       },
+      "DownlinkItem": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "message": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Cancel"
+              },
+              {
+                "$ref": "#/components/schemas/Revoke"
+              },
+              {
+                "$ref": "#/components/schemas/IntentDecision"
+              },
+              {
+                "$ref": "#/components/schemas/AssignmentAvailable"
+              }
+            ]
+          }
+        },
+        "required": [
+          "cursor",
+          "message"
+        ],
+        "type": "object"
+      },
       "DraftCitation": {
         "additionalProperties": false,
         "description": "草稿里的一条引用。",
@@ -2279,6 +3040,69 @@
         ],
         "type": "string"
       },
+      "DueBackupView": {
+        "additionalProperties": false,
+        "properties": {
+          "backup_id": {
+            "type": "string"
+          },
+          "retain_until_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "backup_id",
+          "retain_until_ms"
+        ],
+        "type": "object"
+      },
+      "DueCopyView": {
+        "additionalProperties": false,
+        "properties": {
+          "copy_id": {
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "material_id": {
+            "type": "string"
+          },
+          "retain_until_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "copy_id",
+          "material_id",
+          "destination",
+          "retain_until_ms"
+        ],
+        "type": "object"
+      },
+      "DueMaterialView": {
+        "additionalProperties": false,
+        "properties": {
+          "material_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "retain_until_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "material_id",
+          "project_id",
+          "retain_until_ms"
+        ],
+        "type": "object"
+      },
       "ErrorResponse": {
         "description": "统一错误体。\n\n两种形态共用一个类型：\n- 带解释：`{\"error\":\"BOD_HOST_REJECTED\",\"reason\":\"...\"}`，用于需要区分\n  「为什么拒」的场景（Host/Origin 校验、事件流授权）；\n- 只有码：`{\"error\":\"BOD_NOT_FOUND\"}`，用于码本身已经说清的场景。\n\n`reason` 用 `skip_serializing_if` 而不是输出 `null`：既有客户端按「字段存在与否」\n判断是否有解释，补一个 `null` 会改变它们的解析结果。",
         "properties": {
@@ -2302,6 +3126,17 @@
         "additionalProperties": false,
         "description": "一条证据的时间戳与来源。GET 用它说明「结论是按哪一版证据得出的」。",
         "properties": {
+          "content_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContentKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "内容语义（执行端报告/测试结果/客户环境观测/客户签收）；`None` = 未分类。\n与 `source` 并列，不从渠道推断。"
+          },
           "observed_at": {
             "description": "该证据的观察时间（RFC 3339）。受限时为空串：时间能被拿来反推是哪次外部动作。",
             "type": "string"
@@ -2323,6 +3158,149 @@
           "source",
           "observed_at"
         ],
+        "type": "object"
+      },
+      "ExportedCopyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "customer_id": {
+            "default": "",
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "exported_at": {
+            "description": "RFC 3339；离开系统的时间。",
+            "type": "string"
+          },
+          "retain_until": {
+            "description": "可选 RFC 3339；缺省表示没有登记保留期。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "destination",
+          "exported_at"
+        ],
+        "title": "ExportedCopyRequest",
+        "type": "object"
+      },
+      "ExportedCopyView": {
+        "properties": {
+          "copy_id": {
+            "type": "string"
+          },
+          "customer_id": {
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "exported_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "material_id": {
+            "type": "string"
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "retain_until_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "copy_id",
+          "material_id",
+          "destination",
+          "customer_id",
+          "exported_at_ms",
+          "replayed"
+        ],
+        "title": "ExportedCopyView",
+        "type": "object"
+      },
+      "FileChannelOperation": {
+        "description": "登记/撤销本地文件渠道的动作。",
+        "enum": [
+          "register",
+          "revoke"
+        ],
+        "type": "string"
+      },
+      "FileChannelRequest": {
+        "additionalProperties": false,
+        "description": "渠道登记/撤销请求。`path` 只在 register 时有意义，revoke 带 `path` 直接拒绝。",
+        "properties": {
+          "channel_id": {
+            "description": "已登记或待登记的渠道实例标识。",
+            "type": "string"
+          },
+          "correlation_id": {
+            "description": "调用方的关联 ID；缺省由宿主生成。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "description": "判定时刻（审计用）；缺省取宿主当前时刻。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operation": {
+            "$ref": "#/components/schemas/FileChannelOperation"
+          },
+          "path": {
+            "description": "目的地目录。只在 register 时接受；宿主会现场采集目录身份。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation",
+          "project_id",
+          "channel_id"
+        ],
+        "title": "FileChannelRequest",
+        "type": "object"
+      },
+      "FileChannelResponse": {
+        "additionalProperties": false,
+        "description": "渠道登记/撤销结果。`status` 是 `registered` / `revoked` / `replay`。",
+        "properties": {
+          "channel_id": {
+            "type": "string"
+          },
+          "correlation_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "channel_id",
+          "correlation_id"
+        ],
+        "title": "FileChannelResponse",
         "type": "object"
       },
       "GitCommitImportView": {
@@ -2440,6 +3418,105 @@
         "title": "HealthResponse",
         "type": "object"
       },
+      "ImpactEdgeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "basis": {
+            "type": "string"
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from_revision": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "requires / implements / verifies / built_from / deployed_to",
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "scope": {
+            "default": "",
+            "type": "string"
+          },
+          "to_revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "from_revision",
+          "to_revision",
+          "kind",
+          "basis"
+        ],
+        "title": "ImpactEdgeRequest",
+        "type": "object"
+      },
+      "ImpactEdgeResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "edge": {
+            "$ref": "#/components/schemas/ImpactEdgeView"
+          },
+          "replayed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "edge",
+          "replayed"
+        ],
+        "title": "ImpactEdgeResponse",
+        "type": "object"
+      },
+      "ImpactEdgeView": {
+        "additionalProperties": false,
+        "properties": {
+          "basis": {
+            "type": "string"
+          },
+          "edge_id": {
+            "type": "string"
+          },
+          "from_revision": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "to_revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "edge_id",
+          "project_id",
+          "from_revision",
+          "to_revision",
+          "kind",
+          "scope",
+          "basis"
+        ],
+        "type": "object"
+      },
       "ImpactItemView": {
         "description": "影响项结论。四态与领域同口径；`Uncontrolled` 不会被写成 `Cleared`。",
         "properties": {
@@ -2483,6 +3560,142 @@
         ],
         "type": "object"
       },
+      "ImpactPreviewView": {
+        "additionalProperties": false,
+        "properties": {
+          "affected_targets": {
+            "items": {
+              "$ref": "#/components/schemas/ImpactTargetView"
+            },
+            "type": "array"
+          },
+          "cost_basis": {
+            "description": "成本估算依据。本仓没有按改动的成本事实源，固定为 unknown，不编一个数字。",
+            "type": "string"
+          },
+          "issue_uid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "revalidation_targets": {
+            "items": {
+              "$ref": "#/components/schemas/ImpactTargetView"
+            },
+            "type": "array"
+          },
+          "revision_diff": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImpactRevisionDiffView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "新旧修订标识差异；请求没有给 `compare_to` 时为 None。"
+          },
+          "unknowns": {
+            "description": "范围不完整的明确原因；空数组才表示这次预览没有发现缺口。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "work_package_revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "work_package_revision",
+          "affected_targets",
+          "revalidation_targets",
+          "cost_basis",
+          "unknowns"
+        ],
+        "title": "ImpactPreviewView",
+        "type": "object"
+      },
+      "ImpactRevisionDiffView": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance_changed": {
+            "type": "boolean"
+          },
+          "acceptance_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "compare_to": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "spec_changed": {
+            "type": "boolean"
+          },
+          "spec_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "compare_to",
+          "spec_changed",
+          "acceptance_changed",
+          "note"
+        ],
+        "type": "object"
+      },
+      "ImpactTargetView": {
+        "additionalProperties": false,
+        "properties": {
+          "basis": {
+            "description": "这条目标为什么出现在影响面里（工作包修订 + 关联依据）。",
+            "type": "string"
+          },
+          "revalidation": {
+            "description": "需要复核的原因；当前没有逐修订验证事实时固定为「需要按新修订复核」。",
+            "type": "string"
+          },
+          "status": {
+            "description": "`changed` / `certain` / `possible` / `candidate`。",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetRef"
+          },
+          "tracking_id": {
+            "type": "string"
+          },
+          "via": {
+            "default": [],
+            "description": "到达这条目标的边（人可读）；没有边时为空。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tracking_id",
+          "target",
+          "basis",
+          "status",
+          "revalidation"
+        ],
+        "type": "object"
+      },
       "InstallationReceiptView": {
         "additionalProperties": false,
         "properties": {
@@ -2502,6 +3715,264 @@
           "at",
           "authorized"
         ],
+        "type": "object"
+      },
+      "IntentDecision": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "decision": {
+                  "const": "allow",
+                  "type": "string"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "allow_expires_at"
+              ]
+            }
+          }
+        ],
+        "description": "宿主到节点的裁定，经下行通道（SSE 或长轮询）送达。节点执行后以 intent.decision 事件回执。",
+        "properties": {
+          "allow_expires_at": {
+            "$ref": "#/components/schemas/rfc3339"
+          },
+          "attempt": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "decided_at": {
+            "$ref": "#/components/schemas/rfc3339"
+          },
+          "decision": {
+            "enum": [
+              "allow",
+              "deny"
+            ],
+            "type": "string"
+          },
+          "generation": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "intent_id": {
+            "description": "由宿主分配的意图标识与幂等键。节点上报请求时不携带它。",
+            "maxLength": 128,
+            "minLength": 8,
+            "type": "string"
+          },
+          "message": {
+            "const": "IntentDecision",
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "reason_code": {
+            "enum": [
+              "approved",
+              "denied_by_user",
+              "denied_policy",
+              "denied_timeout",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          "request_digest": {
+            "$ref": "#/components/schemas/sha256ref",
+            "description": "宿主受理时对请求 action 计算的摘要。允许只对摘要完全一致的动作有效，节点不得把它套用到其他请求。"
+          },
+          "request_event_id": {
+            "description": "节点上报该意图的事件 event_id。",
+            "minLength": 8,
+            "type": "string"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          },
+          "run_id": {
+            "$ref": "#/components/schemas/runId"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id",
+          "run_id",
+          "attempt",
+          "generation",
+          "intent_id",
+          "request_event_id",
+          "request_digest",
+          "decision",
+          "reason_code",
+          "decided_at"
+        ],
+        "type": "object"
+      },
+      "IssueCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "expires_at_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "principal_kind": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_id"
+        ],
+        "title": "IssueCommand",
+        "type": "object"
+      },
+      "IssuedCredential": {
+        "properties": {
+          "created_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "credential": {
+            "description": "长期凭据明文。只在签发时出现一次。",
+            "type": "string"
+          },
+          "credential_id": {
+            "type": "string"
+          },
+          "expires_at_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "principal_kind": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "credential_id",
+          "principal_id",
+          "principal_kind",
+          "credential",
+          "created_at_ms"
+        ],
+        "title": "IssuedCredential",
+        "type": "object"
+      },
+      "ManagementAppointmentView": {
+        "additionalProperties": false,
+        "properties": {
+          "appointed_at": {
+            "type": "string"
+          },
+          "appointed_by": {
+            "type": "string"
+          },
+          "appointment_id": {
+            "type": "string"
+          },
+          "audience": {
+            "type": "string"
+          },
+          "authority_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "commands": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grant_ref": {
+            "type": "string"
+          },
+          "manager_agent_id": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "appointment_id",
+          "scope",
+          "manager_agent_id",
+          "grant_ref",
+          "authority_epoch",
+          "status",
+          "appointed_by",
+          "appointed_at",
+          "audience",
+          "commands",
+          "version"
+        ],
+        "title": "ManagementAppointmentView",
+        "type": "object"
+      },
+      "ManagementScopeView": {
+        "additionalProperties": false,
+        "properties": {
+          "appointments": {
+            "items": {
+              "$ref": "#/components/schemas/ManagementAppointmentView"
+            },
+            "type": "array"
+          },
+          "authority_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "current_appointment_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "appointments"
+        ],
+        "title": "ManagementScopeView",
         "type": "object"
       },
       "MaterialDisposalPreviewView": {
@@ -2769,6 +4240,1037 @@
         "title": "MaterialRecoveryResponse",
         "type": "object"
       },
+      "NodeArtifactTicket": {
+        "additionalProperties": false,
+        "properties": {
+          "expires_at": {
+            "$ref": "#/components/schemas/rfc3339"
+          },
+          "max_bytes": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "message": {
+            "const": "ArtifactTicket",
+            "type": "string"
+          },
+          "method": {
+            "const": "PUT",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/sha256hex"
+          },
+          "size": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "generation": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "project_id": {
+                "$ref": "#/components/schemas/projectId"
+              },
+              "run_id": {
+                "$ref": "#/components/schemas/runId"
+              }
+            },
+            "required": [
+              "project_id",
+              "run_id",
+              "attempt",
+              "generation"
+            ],
+            "type": "object"
+          },
+          "ticket_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "upload_credential": {
+            "description": "一次性上传凭据，只经 Authorization 请求头发送；不得写入 URL、事件或日志。",
+            "minLength": 16,
+            "type": "string"
+          },
+          "upload_url": {
+            "description": "不含任何凭据的上传地址；节点原样使用，不得改写。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "ticket_id",
+          "request_id",
+          "upload_url",
+          "method",
+          "upload_credential",
+          "expires_at",
+          "target",
+          "name",
+          "size",
+          "sha256",
+          "max_bytes"
+        ],
+        "type": "object"
+      },
+      "NodeArtifactTicketRequest": {
+        "additionalProperties": false,
+        "description": "节点为单个候选制品申请上传票。一个制品一张票，票与节点、运行、代次、文件名、大小和摘要绑定。",
+        "properties": {
+          "attempt": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "generation": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "media_type": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "message": {
+            "const": "ArtifactTicketRequest",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          },
+          "run_id": {
+            "$ref": "#/components/schemas/runId"
+          },
+          "sha256": {
+            "$ref": "#/components/schemas/sha256hex"
+          },
+          "size": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id",
+          "run_id",
+          "attempt",
+          "generation",
+          "name",
+          "size",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "NodeAssignment": {
+        "additionalProperties": false,
+        "properties": {
+          "adapter_id": {
+            "description": "宿主选定的适配器，必须属于该节点 Register 中声明的适配器；节点不支持时以 BOD_NODE_ASSIGNMENT_UNSUPPORTED 报告，不得自行换成隔离级别更低的适配器。",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "assignment_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "attempt": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "context": {
+            "additionalProperties": false,
+            "properties": {
+              "digest": {
+                "$ref": "#/components/schemas/sha256ref"
+              },
+              "format": {
+                "const": "bod-context/v1",
+                "type": "string"
+              },
+              "package_ref": {
+                "description": "任务上下文包的限域引用。节点经 GET /_bod/node/context/{run_id} 取回，凭运行令牌鉴权；包内含 manifest.json 与 payload/，可包含 base_revision 对应的 git bundle。取不到或摘要不符时不得启动智能体。",
+                "minLength": 1,
+                "type": "string"
+              },
+              "size": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "package_ref",
+              "digest",
+              "size",
+              "format"
+            ],
+            "type": "object"
+          },
+          "decision_timeout_ms": {
+            "description": "决策点意图的宿主裁定时限。节点在此时限内未收到裁定即按拒绝处理（fail-closed）并产生可观察事件。",
+            "minimum": 1000,
+            "type": "integer"
+          },
+          "generation": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "maxLength": 128,
+            "minLength": 8,
+            "type": "string"
+          },
+          "isolation_required": {
+            "$ref": "#/components/schemas/isolationLevel"
+          },
+          "lease": {
+            "additionalProperties": false,
+            "properties": {
+              "expires_at": {
+                "$ref": "#/components/schemas/rfc3339"
+              },
+              "lease_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "lease_id",
+              "expires_at"
+            ],
+            "type": "object"
+          },
+          "message": {
+            "const": "Assignment",
+            "type": "string"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/projectId"
+          },
+          "run_id": {
+            "$ref": "#/components/schemas/runId",
+            "description": "宿主在原子认领时分配的运行标识。节点随后的事件批次、结果与制品票申请都必须使用它。"
+          },
+          "run_token": {
+            "description": "按单次认领签发的运行令牌，只用于 Authorization 请求头。只进节点内存，不得写入 Agent 工作区、日志、事件载荷或持久文件；节点重启后由 Registered.assignments 重新签发。",
+            "minLength": 16,
+            "type": "string"
+          },
+          "run_token_expires_at": {
+            "$ref": "#/components/schemas/rfc3339"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "allowed_actions": {
+                "description": "执行级动作闭集。适配器闸门与决策点都以此为界；terminal.exec 仅约束 cwd，不对 argv 做白名单，获准即等价本机任意执行，高隔离任务必须调度到宿主可独立证明的环境。",
+                "items": {
+                  "enum": [
+                    "file.write",
+                    "file.delete",
+                    "terminal.exec",
+                    "network"
+                  ],
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "allowed_paths": {
+                "description": "工作区相对路径前缀，区分大小写。匹配规则：路径等于前缀，或以「前缀 + /」开头；拒绝绝对路径、含 .. 的路径和真实路径逃逸工作区的符号链接。不设通配符。",
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "allowed_paths",
+              "allowed_actions"
+            ],
+            "type": "object"
+          },
+          "session_strategy": {
+            "$ref": "#/components/schemas/sessionStrategy"
+          },
+          "trigger": {
+            "enum": [
+              "manual",
+              "schedule",
+              "event"
+            ],
+            "type": "string"
+          },
+          "work_package_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "work_package_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "workspace": {
+            "additionalProperties": false,
+            "properties": {
+              "base_revision": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "path_hint": {
+                "type": "string"
+              },
+              "repo_ref": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "base_revision"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "message",
+          "assignment_id",
+          "idempotency_key",
+          "run_id",
+          "project_id",
+          "work_package_id",
+          "work_package_revision",
+          "attempt",
+          "generation",
+          "lease",
+          "run_token",
+          "run_token_expires_at",
+          "workspace",
+          "context",
+          "scope",
+          "adapter_id",
+          "isolation_required",
+          "trigger",
+          "session_strategy",
+          "decision_timeout_ms"
+        ],
+        "type": "object"
+      },
+      "NodeBatchAck": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted_through": {
+            "description": "宿主已持久化确认的最高 source_sequence；缺序只补传不跳序。",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "$ref": "#/components/schemas/error"
+          },
+          "historical_through": {
+            "description": "旧代次批次的确认水位：宿主把这些事件记入历史并确认收到，但不推进当前代次。节点据此停止重发。",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "message": {
+            "const": "BatchAck",
+            "type": "string"
+          },
+          "next_expected": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "accepted_through",
+          "next_expected"
+        ],
+        "type": "object"
+      },
+      "NodeClaim": {
+        "additionalProperties": false,
+        "description": "节点主动领取。宿主原子认领后返回 Assignment；暂无可派任务返回 ClaimEmpty；越集合或鉴权失败返回 Error。",
+        "properties": {
+          "adapter_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "message": {
+            "const": "Claim",
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "project_ids": {
+            "description": "节点当前可接的项目，必须是 projects_offered 的子集；宿主再与当前授权取交集。",
+            "items": {
+              "$ref": "#/components/schemas/projectId"
+            },
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id",
+          "project_ids"
+        ],
+        "type": "object"
+      },
+      "NodeDownlinkPoll": {
+        "additionalProperties": false,
+        "description": "长轮询应答。SSE 复用同一信封与游标：event 名为消息名（cancel、revoke、intent-decision、assignment-available），data 为消息 JSON，id 为游标。",
+        "properties": {
+          "cursor": {
+            "description": "响应之后的最新游标。",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DownlinkItem"
+            },
+            "type": "array"
+          },
+          "message": {
+            "const": "DownlinkPoll",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "cursor",
+          "items"
+        ],
+        "type": "object"
+      },
+      "NodeKeyRotate": {
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "const": "KeyRotate",
+            "type": "string"
+          },
+          "new_key_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "new_public_key": {
+            "$ref": "#/components/schemas/ed25519PublicKey"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "old_key_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "proof": {
+            "$ref": "#/components/schemas/ed25519Signature",
+            "description": "用旧私钥对本消息（去掉 proof 字段）的规范 JSON 摘要签名；宿主同时校验设备令牌与该签名。"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id",
+          "old_key_id",
+          "new_key_id",
+          "new_public_key",
+          "proof"
+        ],
+        "type": "object"
+      },
+      "NodeKeyRotated": {
+        "additionalProperties": false,
+        "properties": {
+          "active_key_ids": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "message": {
+            "const": "KeyRotated",
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          },
+          "retired_key_ids": {
+            "description": "已退役但仍用于验签在途批次的旧 key；在途批次结清后由宿主撤销。",
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id",
+          "active_key_ids",
+          "retired_key_ids"
+        ],
+        "type": "object"
+      },
+      "NodeLeaseRenew": {
+        "additionalProperties": false,
+        "properties": {
+          "current_sequence": {
+            "description": "节点已持久化的事件水位；载荷不含业务状态。",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lease_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "message": {
+            "const": "LeaseRenew",
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id",
+          "lease_id",
+          "current_sequence"
+        ],
+        "type": "object"
+      },
+      "NodeLeaseRenewed": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted_through": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_at": {
+            "$ref": "#/components/schemas/rfc3339"
+          },
+          "lease_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "message": {
+            "const": "LeaseRenewed",
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          },
+          "run_token": {
+            "description": "续租时重新签发的运行令牌，替换节点内存中的旧令牌；只进内存。",
+            "minLength": 16,
+            "type": "string"
+          },
+          "run_token_expires_at": {
+            "$ref": "#/components/schemas/rfc3339"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id",
+          "lease_id",
+          "expires_at",
+          "accepted_through",
+          "run_token",
+          "run_token_expires_at"
+        ],
+        "type": "object"
+      },
+      "NodePairingRequest": {
+        "additionalProperties": false,
+        "description": "节点提交配对码与公钥，等待批准人端内确认。接入点地址只来自管理员写入的受信配置，不随配对码下发。",
+        "properties": {
+          "contract_revision": {
+            "$ref": "#/components/schemas/contractRevision"
+          },
+          "key_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "message": {
+            "const": "PairingRequest",
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "node_version": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "pairing_code": {
+            "maxLength": 256,
+            "minLength": 6,
+            "type": "string"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/platform"
+          },
+          "protocol_version": {
+            "const": "bod-execution/v1",
+            "type": "string"
+          },
+          "public_key": {
+            "$ref": "#/components/schemas/ed25519PublicKey"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id",
+          "node_version",
+          "protocol_version",
+          "contract_revision",
+          "platform",
+          "key_id",
+          "public_key",
+          "pairing_code"
+        ],
+        "type": "object"
+      },
+      "NodePairingStatus": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "approved",
+                  "type": "string"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "device_token",
+                "key_id",
+                "contract_revision"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "state": {
+                  "enum": [
+                    "rejected",
+                    "expired"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "error"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "contract_revision": {
+            "$ref": "#/components/schemas/contractRevision"
+          },
+          "device_token": {
+            "minLength": 16,
+            "type": "string"
+          },
+          "error": {
+            "$ref": "#/components/schemas/error"
+          },
+          "heartbeat_interval_secs": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "key_id": {
+            "type": "string"
+          },
+          "message": {
+            "const": "PairingStatus",
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          },
+          "server_time": {
+            "$ref": "#/components/schemas/rfc3339"
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "approved",
+              "rejected",
+              "expired"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id",
+          "state"
+        ],
+        "type": "object"
+      },
+      "NodeRegister": {
+        "additionalProperties": false,
+        "properties": {
+          "adapters": {
+            "items": {
+              "$ref": "#/components/schemas/adapterDescriptor"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "contract_revision": {
+            "$ref": "#/components/schemas/contractRevision"
+          },
+          "key_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "max_concurrent_runs": {
+            "default": 4,
+            "description": "修订号 2 起可用：节点可同时持有的在途 Assignment 上限（默认 4，配置可调）。宿主不得超过此上限派单。",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "message": {
+            "const": "Register",
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "node_version": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "parallel_project_scope": {
+            "description": "修订号 2 起可用：节点声明的并行项目范围。首版只允许 same-project；跨项目并行未获隔离证明前不得声明。",
+            "enum": [
+              "same-project"
+            ],
+            "type": "string"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/platform"
+          },
+          "projects_offered": {
+            "description": "节点声明的可服务项目集合；领取按集合与当前授权双向匹配，单方声明无效。",
+            "items": {
+              "$ref": "#/components/schemas/projectId"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "protocol_version": {
+            "const": "bod-execution/v1",
+            "type": "string"
+          },
+          "public_key": {
+            "$ref": "#/components/schemas/ed25519PublicKey",
+            "description": "只用于校验：必须与配对记录中该 node_id、key_id 已登记的公钥一致。Register 不登记也不替换公钥；轮换走 KeyRotate。"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id",
+          "node_version",
+          "protocol_version",
+          "contract_revision",
+          "platform",
+          "adapters",
+          "key_id",
+          "public_key",
+          "projects_offered"
+        ],
+        "type": "object"
+      },
+      "NodeRegistered": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "accepted": {
+                  "const": true,
+                  "type": "boolean"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "heartbeat_interval_secs",
+                "min_supported_node_revision"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "accepted": {
+                  "const": false,
+                  "type": "boolean"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "error"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "assignments": {
+            "description": "节点重新注册时，宿主把该节点仍在途的 Assignment 连同新签发的运行令牌一并返回；节点据此恢复，不需要另行的在途查询。",
+            "items": {
+              "$ref": "#/components/schemas/Assignment"
+            },
+            "type": "array"
+          },
+          "contract_revision": {
+            "$ref": "#/components/schemas/contractRevision",
+            "description": "宿主当前的契约修订号。"
+          },
+          "error": {
+            "$ref": "#/components/schemas/error"
+          },
+          "heartbeat_interval_secs": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "host_capabilities": {
+            "items": {
+              "$ref": "#/components/schemas/hostCapability"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "max_concurrent_runs": {
+            "description": "宿主确认后实际允许的在途 Assignment 上限；不高于节点 Register 声明值。r1 宿主不返回该字段。",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "message": {
+            "const": "Registered",
+            "type": "string"
+          },
+          "min_supported_node_revision": {
+            "$ref": "#/components/schemas/contractRevision"
+          },
+          "parallel_project_scope": {
+            "description": "宿主确认的并行项目范围；r1 宿主不返回该字段。",
+            "enum": [
+              "same-project"
+            ],
+            "type": "string"
+          },
+          "protocol_version": {
+            "const": "bod-execution/v1",
+            "type": "string"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          },
+          "server_time": {
+            "$ref": "#/components/schemas/rfc3339"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "protocol_version",
+          "contract_revision",
+          "accepted",
+          "host_capabilities",
+          "server_time"
+        ],
+        "type": "object"
+      },
+      "NodeResult": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "error": {
+            "$ref": "#/components/schemas/error"
+          },
+          "evidence_refs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "digest": {
+                  "$ref": "#/components/schemas/sha256ref"
+                },
+                "kind": {
+                  "enum": [
+                    "artifact-manifest",
+                    "log",
+                    "report"
+                  ],
+                  "type": "string"
+                },
+                "uri": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "digest"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "generation": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "message": {
+            "const": "Result",
+            "type": "string"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          },
+          "run_id": {
+            "$ref": "#/components/schemas/runId"
+          },
+          "status": {
+            "description": "Completed 不等于已接受；宿主未确认前各端仅显示待核实。Cancelled 表示节点已确认停止；无法确认是否停止时必须报 Unknown。",
+            "enum": [
+              "Completed",
+              "Failed",
+              "Cancelled",
+              "Unknown"
+            ],
+            "type": "string"
+          },
+          "usage": {
+            "additionalProperties": false,
+            "description": "按 OpenTelemetry GenAI 语义约定命名（gen_ai.usage.*）。取不到用量时省略本对象，表示未知；不得填 0 冒充实测。",
+            "properties": {
+              "gen_ai.usage.input_tokens": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "gen_ai.usage.output_tokens": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "run_id",
+          "attempt",
+          "generation",
+          "status",
+          "evidence_refs"
+        ],
+        "type": "object"
+      },
+      "NodeUploadAccepted": {
+        "properties": {
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
       "ObservationKind": {
         "description": "观察类别。回滚是**新的观察**，不是把部署观察改成失败。\n\n`manual-evidence` 指授权实施人提交的补证（离线安装、现场核对）；\n与连接器证据冲突时两份都保留，并进待核实。",
         "enum": [
@@ -2777,6 +5279,58 @@
           "manual-evidence"
         ],
         "type": "string"
+      },
+      "PlanItemRequest": {
+        "properties": {
+          "assignee": {
+            "type": "string"
+          },
+          "claims": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ClaimRequest"
+            },
+            "type": "array"
+          },
+          "package_id": {
+            "type": "string"
+          },
+          "requirements": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "package_id",
+          "assignee"
+        ],
+        "type": "object"
+      },
+      "PlanRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "inputs_digest": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PlanItemRequest"
+            },
+            "type": "array"
+          },
+          "revision_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision_id",
+          "inputs_digest",
+          "items"
+        ],
+        "type": "object"
       },
       "PrincipalChangeResponse": {
         "additionalProperties": false,
@@ -2980,6 +5534,211 @@
         ],
         "type": "object"
       },
+      "RegroupCommand": {
+        "additionalProperties": false,
+        "description": "一次改组命令。字符串字段由调用方给，宿主负责解析与拒绝。",
+        "properties": {
+          "allow_release": {
+            "default": false,
+            "type": "boolean"
+          },
+          "budget": {
+            "description": "`范围类:范围:维度[:币种]`。",
+            "type": "string"
+          },
+          "evidence_revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "expected_generation": {
+            "description": "调用方声明规划时看到的组织代次；缺省用本次装配的快照。",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gap": {
+            "description": "`主体类:主体:规则修订:触发来源:窗口`。",
+            "type": "string"
+          },
+          "in_flight_runs": {
+            "description": "在途 Run 数。缺省不是 0：库里没有这件事的单一权威口径，由调用方明确给。",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "next_revision": {
+            "type": "string"
+          },
+          "package": {
+            "type": "string"
+          },
+          "reinforcement_package": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "string"
+          },
+          "revoke_grants": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "run_trigger": {
+            "description": "运行记录来源（五种之一）；与 `trigger` 是两个值域，不互相映射。",
+            "type": "string"
+          },
+          "trigger": {
+            "description": "研判侧来源（十种之一）。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "package",
+          "revision",
+          "next_revision",
+          "evidence_revision",
+          "budget",
+          "trigger",
+          "run_trigger",
+          "gap"
+        ],
+        "title": "RegroupCommand",
+        "type": "object"
+      },
+      "RegroupErrorResponse": {
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message"
+        ],
+        "title": "RegroupErrorResponse",
+        "type": "object"
+      },
+      "RegroupReport": {
+        "description": "一次改组的可回读结论。字段与旧的 `--json` 输出逐项一致。",
+        "properties": {
+          "basis": {
+            "items": {
+              "$ref": "#/components/schemas/BasisObservation"
+            },
+            "type": "array"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/CandidateView"
+            },
+            "type": "array"
+          },
+          "commit_note": {
+            "type": "string"
+          },
+          "commit_outcome": {
+            "type": "string"
+          },
+          "company_id": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string"
+          },
+          "generation_after": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "generation_before": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "generation_declared": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "next_revision": {
+            "type": "string"
+          },
+          "package": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "revalidation_scope": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "run_trigger": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": "string"
+          },
+          "unmet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wiring": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "company_id",
+          "project_id",
+          "package",
+          "revision",
+          "next_revision",
+          "trigger",
+          "run_trigger",
+          "branch",
+          "wiring",
+          "decision",
+          "basis",
+          "candidates",
+          "commit_outcome",
+          "commit_note",
+          "generation_before",
+          "generation_after"
+        ],
+        "title": "RegroupReport",
+        "type": "object"
+      },
       "ReleaseOperatorRequest": {
         "additionalProperties": false,
         "description": "发布操作人登记（切片 1 / 5.3）。范围是公司，没有项目字段。",
@@ -2992,6 +5751,181 @@
           "principal_id"
         ],
         "title": "ReleaseOperatorRequest",
+        "type": "object"
+      },
+      "RepositoryCommandErrorResponse": {
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message"
+        ],
+        "title": "RepositoryCommandErrorResponse",
+        "type": "object"
+      },
+      "RepositoryCommandRequest": {
+        "additionalProperties": false,
+        "description": "一次仓库命令的请求体。单对象 + `operation` 分派，避免多类型联合。",
+        "properties": {
+          "base_target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "candidate_head": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "candidate_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/CheckRequest"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "claims": {
+            "items": {
+              "$ref": "#/components/schemas/ClaimRequest"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_version": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "json": {
+            "default": false,
+            "type": "boolean"
+          },
+          "merge_commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new_request": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operation": {
+            "type": "string"
+          },
+          "package_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlanRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "plan_revision_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_head": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeout_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "operation",
+          "project_id",
+          "repository_id"
+        ],
+        "title": "RepositoryCommandRequest",
+        "type": "object"
+      },
+      "RepositoryCommandResponse": {
+        "properties": {
+          "output": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "output"
+        ],
+        "title": "RepositoryCommandResponse",
         "type": "object"
       },
       "ResumeGap": {
@@ -3139,6 +6073,121 @@
         ],
         "type": "object"
       },
+      "RetentionReviewView": {
+        "additionalProperties": false,
+        "properties": {
+          "due_backups": {
+            "items": {
+              "$ref": "#/components/schemas/DueBackupView"
+            },
+            "type": "array"
+          },
+          "due_copies": {
+            "items": {
+              "$ref": "#/components/schemas/DueCopyView"
+            },
+            "type": "array"
+          },
+          "due_materials": {
+            "items": {
+              "$ref": "#/components/schemas/DueMaterialView"
+            },
+            "type": "array"
+          },
+          "reviewed_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unknowns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "reviewed_at_ms",
+          "due_materials",
+          "due_copies",
+          "due_backups",
+          "unknowns"
+        ],
+        "title": "RetentionReviewView",
+        "type": "object"
+      },
+      "Revoke": {
+        "additionalProperties": false,
+        "properties": {
+          "key_ids": {
+            "description": "存在时只撤销列出的签名公钥，设备与通道保留；该 key 签名的后续批次一律按 BOD_NODE_KEY_REVOKED 拒绝。缺省表示撤销整个设备并关闭通道。",
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "message": {
+            "const": "Revoke",
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/nodeId"
+          },
+          "reason": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "request_id": {
+            "$ref": "#/components/schemas/requestId"
+          }
+        },
+        "required": [
+          "message",
+          "request_id",
+          "node_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "RevokeCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "credential_id": {
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "credential_id"
+        ],
+        "title": "RevokeCommand",
+        "type": "object"
+      },
+      "RevokeManagerRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "RevokeManagerRequest",
+        "type": "object"
+      },
       "SendCheckRequest": {
         "additionalProperties": false,
         "description": "`POST /api/v1/delivery-send-intents/{id}/check` 的请求。\n\n只有审计语境可选：草稿、修订、证据、通道全由宿主从库里读。\n让调用方传「我认为发的是第几版」正是双点重验要挡的事。",
@@ -3257,6 +6306,31 @@
           "note"
         ],
         "title": "SendReconcileResponse",
+        "type": "object"
+      },
+      "SessionResponse": {
+        "properties": {
+          "credential_id": {
+            "type": "string"
+          },
+          "expires_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "principal_id": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "credential_id",
+          "principal_id",
+          "expires_at_ms"
+        ],
+        "title": "SessionResponse",
         "type": "object"
       },
       "ShutdownResponse": {
@@ -3419,6 +6493,14 @@
         "additionalProperties": false,
         "description": "目标详情。四项分开：制品 / 分发 / 验证 / 现场。\n\n合成一个「状态」会丢掉最关键的信息——外部执行完成、测试通过、现场仍是旧版，\n这三件事同时成立时，任何单一状态码都会说谎。",
         "properties": {
+          "acceptance_receipts": {
+            "default": [],
+            "description": "客户签收回执，按签署时刻从早到晚。空数组表示没有回执，不表示内部接受。",
+            "items": {
+              "$ref": "#/components/schemas/AcceptanceReceiptView"
+            },
+            "type": "array"
+          },
           "artifact": {
             "anyOf": [
               {
@@ -3429,6 +6511,14 @@
               }
             ],
             "description": "制品：最近一条带摘要的观察。没有观察时不出现——空串不是「没有制品」的表达。"
+          },
+          "attachments": {
+            "default": [],
+            "description": "附件元数据，按上传时刻从早到晚。空数组表示没有附件，不表示读不到。",
+            "items": {
+              "$ref": "#/components/schemas/AttachmentView"
+            },
+            "type": "array"
           },
           "distribution": {
             "anyOf": [
@@ -3592,6 +6682,244 @@
         },
         "required": [
           "conclusion"
+        ],
+        "type": "object"
+      },
+      "TierCommand": {
+        "additionalProperties": false,
+        "description": "一次档位判定命令。字符串字段由调用方给，宿主负责解析与拒绝。",
+        "properties": {
+          "autonomy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ceiling": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current": {
+            "description": "显式覆盖「当前档位」；缺省从库里读。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dry_run": {
+            "default": false,
+            "type": "boolean"
+          },
+          "fired": {
+            "default": [],
+            "description": "已成立的触发事实。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "issue_uid": {
+            "type": "string"
+          },
+          "missing": {
+            "default": [],
+            "description": "查过但没有这条记录的事实。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "observation_window": {
+            "description": "观察窗口。与策略版本一起构成 `StopOrEscalate` 的去重键。",
+            "type": "string"
+          },
+          "policy_revision": {
+            "default": "policy-r1",
+            "type": "string"
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required": {
+            "description": "任务事实要求的最低档位；缺省是「判不了」，不当成 G0。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resume_condition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resume_owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "risk": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unknown": {
+            "default": [],
+            "description": "记录在但不足以判定的事实。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "issue_uid",
+          "observation_window"
+        ],
+        "title": "TierCommand",
+        "type": "object"
+      },
+      "TierDecisionReport": {
+        "additionalProperties": false,
+        "description": "判定结果的宿主回执。字段只放界面需要展示的事实，不放内部输入结构。",
+        "properties": {
+          "basis": {
+            "type": "string"
+          },
+          "capped_by_ceiling": {
+            "type": "boolean"
+          },
+          "conversion": {
+            "type": "string"
+          },
+          "current": {
+            "description": "判定时认定的「当前档位」（显式覆盖或库里的值）。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dedupe_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disposition": {
+            "type": "string"
+          },
+          "keeps": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "resume_condition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skipped": {
+            "description": "`dry-run` 或 `pending` 时说明为什么没有写；写了库时缺省。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tier": {
+            "description": "结果档位。待决时缺省——待决不写库，也不该有一个「暂定档位」被读走。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "written": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TierWrittenRow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "conversion",
+          "disposition",
+          "capped_by_ceiling",
+          "basis",
+          "keeps",
+          "updates"
+        ],
+        "title": "TierDecisionReport",
+        "type": "object"
+      },
+      "TierErrorResponse": {
+        "additionalProperties": false,
+        "description": "拒绝体：`error` 是稳定码，`message` 是给人看的完整说明。",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "message"
+        ],
+        "title": "TierErrorResponse",
+        "type": "object"
+      },
+      "TierWrittenRow": {
+        "additionalProperties": false,
+        "properties": {
+          "compute_tier": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "issue_uid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "issue_uid",
+          "generation"
         ],
         "type": "object"
       },
@@ -3873,6 +7201,249 @@
         ],
         "title": "WorkbenchDecisionResponse",
         "type": "object"
+      },
+      "adapterDescriptor": {
+        "additionalProperties": false,
+        "properties": {
+          "adapter_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "capabilities": {
+            "items": {
+              "enum": [
+                "fs",
+                "terminal",
+                "observe",
+                "cancel",
+                "artifacts"
+              ],
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "digest": {
+            "description": "适配器二进制或安装包的 SHA-256（十六进制）。",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "evidence_level": {
+            "$ref": "#/components/schemas/evidenceLevel"
+          },
+          "isolation_level": {
+            "$ref": "#/components/schemas/isolationLevel"
+          },
+          "limitations": {
+            "items": {
+              "maxLength": 256,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/platform"
+          },
+          "protocol": {
+            "enum": [
+              "acp",
+              "a2a",
+              "cli"
+            ],
+            "type": "string"
+          },
+          "session_strategies": {
+            "items": {
+              "$ref": "#/components/schemas/sessionStrategy"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "signature": {
+            "additionalProperties": false,
+            "description": "可选。由适配器发布方私钥对描述符摘要签名；宿主只信任其根密钥清单内的 key_id，清单外或缺失按 evidence_level=declared 处理。",
+            "properties": {
+              "key_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "signature": {
+                "$ref": "#/components/schemas/ed25519Signature"
+              }
+            },
+            "required": [
+              "key_id",
+              "signature"
+            ],
+            "type": "object"
+          },
+          "version": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "adapter_id",
+          "version",
+          "protocol",
+          "capabilities",
+          "isolation_level",
+          "evidence_level"
+        ],
+        "type": "object"
+      },
+      "contractRevision": {
+        "description": "契约修订号。v1 内任何结构变更（含新增可选字段、消息或事件 kind）都必须升修订号；节点钉住确切修订号，宿主声明支持的区间。",
+        "minimum": 1,
+        "type": "integer"
+      },
+      "ed25519PublicKey": {
+        "description": "原始 32 字节公钥的标准 base64。",
+        "pattern": "^ed25519:[A-Za-z0-9+/]{43}=$",
+        "type": "string"
+      },
+      "ed25519Signature": {
+        "description": "原始 64 字节签名的标准 base64。",
+        "pattern": "^ed25519:[A-Za-z0-9+/]{86}==$",
+        "type": "string"
+      },
+      "error": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "enum": [
+              "BOD_NODE_PROTOCOL_INCOMPATIBLE",
+              "BOD_NODE_REVISION_UNSUPPORTED",
+              "BOD_NODE_NOT_PAIRED",
+              "BOD_NODE_PAIRING_REJECTED",
+              "BOD_NODE_PAIRING_EXPIRED",
+              "BOD_NODE_TOKEN_INVALID",
+              "BOD_NODE_TOKEN_EXPIRED",
+              "BOD_NODE_DEVICE_REVOKED",
+              "BOD_NODE_KEY_REVOKED",
+              "BOD_NODE_LEASE_EXPIRED",
+              "BOD_NODE_GENERATION_STALE",
+              "BOD_NODE_SCOPE_MISMATCH",
+              "BOD_NODE_SIGNATURE_INVALID",
+              "BOD_NODE_SEQUENCE_GAP",
+              "BOD_NODE_IDEMPOTENCY_CONFLICT",
+              "BOD_NODE_TICKET_EXPIRED",
+              "BOD_NODE_DIGEST_MISMATCH",
+              "BOD_NODE_PAYLOAD_TOO_LARGE",
+              "BOD_NODE_OVERLOADED",
+              "BOD_NODE_AUTH_REJECTED",
+              "BOD_NODE_ASSIGNMENT_UNSUPPORTED",
+              "BOD_NODE_CONTEXT_UNAVAILABLE",
+              "BOD_NODE_AGENT_AUTH_REQUIRED",
+              "BOD_NODE_RESOURCE_EXHAUSTED"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "maxLength": 512,
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "evidenceLevel": {
+        "description": "能力声明的证据等级。declared 只表示适配器自报；probed 表示节点 probe 实测通过；conformance 表示有一致性报告。宿主不得把 declared 的能力用于调度。",
+        "enum": [
+          "declared",
+          "probed",
+          "conformance"
+        ],
+        "type": "string"
+      },
+      "hostCapability": {
+        "description": "宿主在 Registered 中声明的能力。memory_readonly 属慢环阶段三能力，未声明时节点不得发起经验召回。",
+        "enum": [
+          "artifact_upload",
+          "decision_downlink",
+          "key_rotation",
+          "memory_readonly"
+        ],
+        "type": "string"
+      },
+      "isolationLevel": {
+        "description": "适配器实际提供的隔离级别，按强度排序：none(0) < process(1) < os-account(2) < sandbox-light(3) < sandbox-heavy(4)。任务的 isolation_required 取同一枚举；节点适配器级别不低于任务要求才可被调度。共享节点达不到要求时，任务调度到独立节点，不存在单独的「独立节点」级别。",
+        "enum": [
+          "none",
+          "process",
+          "os-account",
+          "sandbox-light",
+          "sandbox-heavy"
+        ],
+        "type": "string"
+      },
+      "nodeId": {
+        "pattern": "^node-[A-Za-z0-9._-]+$",
+        "type": "string"
+      },
+      "platform": {
+        "additionalProperties": false,
+        "properties": {
+          "arch": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          },
+          "os": {
+            "enum": [
+              "windows",
+              "macos",
+              "linux"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "os",
+          "arch"
+        ],
+        "type": "object"
+      },
+      "projectId": {
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "requestId": {
+        "description": "请求级幂等键，由发起方生成；同键重放返回已记录结果，同键异载荷拒绝。",
+        "maxLength": 128,
+        "minLength": 8,
+        "pattern": "^[A-Za-z0-9._:-]+$",
+        "type": "string"
+      },
+      "rfc3339": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "runId": {
+        "pattern": "^run-[A-Za-z0-9._-]+$",
+        "type": "string"
+      },
+      "sessionStrategy": {
+        "description": "修订号 1 只支持每次 Attempt 新建会话；其他策略待有需求来源与承载字段后以新的修订号新增。",
+        "enum": [
+          "per-attempt"
+        ],
+        "type": "string"
+      },
+      "sha256hex": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "sha256ref": {
+        "pattern": "^sha256:[0-9a-f]{64}$",
+        "type": "string"
       }
     },
     "securitySchemes": {
@@ -4066,6 +7637,1224 @@
         "x-bod-status": "served"
       }
     },
+    "/_bod/node/artifacts/ticket": {
+      "post": {
+        "description": "运行令牌；票据绑定节点、运行、代次、文件名、大小与摘要，上传凭据一次性",
+        "operationId": "post_bod_node_artifacts_ticket",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeArtifactTicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeArtifactTicket"
+                }
+              }
+            },
+            "description": "ArtifactTicket"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_TOKEN_INVALID"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "申请制品上传票据",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/artifacts/upload/{ticket_id}": {
+      "put": {
+        "description": "一次性上传凭据只经 Authorization 头；URL 本身不含凭据",
+        "operationId": "put_bod_node_artifacts_upload_ticket_id",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeUploadAccepted"
+                }
+              }
+            },
+            "description": "上传成功"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_TOKEN_INVALID"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "上传制品内容",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/assignments": {
+      "post": {
+        "description": "任务入队仍由宿主单写；节点只能通过 Claim 取得，不能自报项目或租约",
+        "operationId": "post_bod_node_assignments",
+        "responses": {
+          "201": {
+            "description": "已入队"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_ADMIN_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "为节点接入点排队一个 Assignment",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/assignments/{assignment_id}/cancel": {
+      "post": {
+        "description": "Cancel 只表示请求已送达；节点仍须以状态事件与 Result 确认是否停止",
+        "operationId": "post_bod_node_assignments_assignment_id_cancel",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "assignment_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cancel"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_ADMIN_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "请求取消节点任务",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/claim": {
+      "post": {
+        "description": "设备令牌；按项目与适配器交集原子认领，一台节点同时只有一个在途 Assignment",
+        "operationId": "post_bod_node_claim",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeClaim"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeAssignment"
+                }
+              }
+            },
+            "description": "Assignment 或 ClaimEmpty"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_TOKEN_INVALID"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "原子领取任务",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/context/{run_id}": {
+      "get": {
+        "description": "运行令牌；响应带 Bod-Content-Digest，非本运行或摘要不符拒绝",
+        "operationId": "get_bod_node_context_run_id",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "尝试号",
+            "in": "query",
+            "name": "attempt",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "代次",
+            "in": "query",
+            "name": "generation",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "application/octet-stream"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_TOKEN_INVALID"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "取回 bod-context/v1 上下文包",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/events": {
+      "post": {
+        "description": "运行令牌；先验批次与逐事件签名，再判幂等与四元组水位",
+        "operationId": "post_bod_node_events",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeBatchAck"
+                }
+              }
+            },
+            "description": "BatchAck"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_TOKEN_INVALID"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "提交签名事件批次",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/intents": {
+      "get": {
+        "description": "待决意图只读；裁定必须走下一端点，不能由节点自报",
+        "operationId": "get_bod_node_intents",
+        "parameters": [
+          {
+            "description": "按运行筛选",
+            "in": "query",
+            "name": "run_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "意图列表"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_ADMIN_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "列出意图",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/intents/{intent_id}/decide": {
+      "post": {
+        "description": "裁定由宿主分配 intent_id 并绑定 request_digest；allow 必须带到期时间",
+        "operationId": "post_bod_node_intents_intent_id_decide",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "intent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已裁定"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_ADMIN_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "裁定意图",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/keys/rotate": {
+      "post": {
+        "description": "设备令牌 + 旧私钥签名 proof；新公钥登记后旧钥结清，旧钥签名的批次此后拒绝",
+        "operationId": "post_bod_node_keys_rotate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeKeyRotate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeKeyRotated"
+                }
+              }
+            },
+            "description": "KeyRotated"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_TOKEN_INVALID"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "轮换节点签名公钥",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/lease/renew": {
+      "post": {
+        "description": "运行令牌；续租同时重签运行令牌，旧令牌立即失效",
+        "operationId": "post_bod_node_lease_renew",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeLeaseRenew"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeLeaseRenewed"
+                }
+              }
+            },
+            "description": "LeaseRenewed"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_TOKEN_INVALID"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "续租并重签运行令牌",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/nodes/{node_id}/revoke": {
+      "post": {
+        "description": "缺 key_ids 撤销整个设备并关闭通道；带 key_ids 只撤销列出的签名公钥",
+        "operationId": "post_bod_node_nodes_node_id_revoke",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoke"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_ADMIN_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "撤销节点或公钥",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/pairing": {
+      "post": {
+        "description": "配对码在请求体 pairing_code；校验通过后登记待批准公钥",
+        "operationId": "post_bod_node_pairing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodePairingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodePairingStatus"
+                }
+              }
+            },
+            "description": "PairingStatus"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_PAIRING_REJECTED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "提交节点配对请求",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/pairing-codes": {
+      "post": {
+        "description": "只有本机管理会话能生成配对码；码只返回一次，库中只存哈希",
+        "operationId": "post_bod_node_pairing_codes",
+        "responses": {
+          "200": {
+            "description": "配对码与到期时间"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_ADMIN_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "生成一次性配对码",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/pairing/{request_id}": {
+      "get": {
+        "description": "Authorization Bearer 携带配对码；批准后设备令牌只在一次响应里出现",
+        "operationId": "get_bod_node_pairing_request_id",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodePairingStatus"
+                }
+              }
+            },
+            "description": "PairingStatus"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_PAIRING_REJECTED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "查询配对状态",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/pairings": {
+      "get": {
+        "description": "待批准列表含公钥指纹，不含私钥或令牌",
+        "operationId": "get_bod_node_pairings",
+        "responses": {
+          "200": {
+            "description": "待批准列表"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_ADMIN_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "列出待批准配对",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/pairings/{request_id}/approve": {
+      "post": {
+        "description": "批准人核对公钥指纹后授权项目；设备令牌由节点轮询取走",
+        "operationId": "post_bod_node_pairings_request_id_approve",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已批准"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_ADMIN_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "批准配对",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/pairings/{request_id}/reject": {
+      "post": {
+        "description": "拒绝后节点停止，不自动重试",
+        "operationId": "post_bod_node_pairings_request_id_reject",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已拒绝"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_ADMIN_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "拒绝配对",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/poll": {
+      "get": {
+        "description": "设备令牌；长轮询应答与 SSE 共用同一游标",
+        "operationId": "get_bod_node_poll",
+        "parameters": [
+          {
+            "description": "最后确认游标",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeDownlinkPoll"
+                }
+              }
+            },
+            "description": "DownlinkPoll"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_TOKEN_INVALID"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "拉取下行消息",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/register": {
+      "post": {
+        "description": "设备令牌只经 Authorization 头；公钥必须与配对记录一致",
+        "operationId": "post_bod_node_register",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeRegister"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeRegistered"
+                }
+              }
+            },
+            "description": "Registered"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_TOKEN_INVALID"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "注册节点与适配器",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/result": {
+      "post": {
+        "description": "运行令牌；Completed 仍只是候选结果，宿主不在此处验收",
+        "operationId": "post_bod_node_result",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeResult"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeBatchAck"
+                }
+              }
+            },
+            "description": "已记录"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_TOKEN_INVALID"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "提交运行结果",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/_bod/node/stream": {
+      "get": {
+        "description": "设备令牌；SSE 与 poll 共用游标，事件名为消息名",
+        "operationId": "get_bod_node_stream",
+        "parameters": [
+          {
+            "description": "最后确认游标",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "text/event-stream"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NODE_TOKEN_INVALID"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "订阅节点下行消息",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
     "/_bod/shutdown": {
       "post": {
         "description": "只认 Authorization: Bearer 会话密钥，分发前统一校验",
@@ -4114,6 +8903,246 @@
           }
         ],
         "summary": "授权停止宿主",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/coordination/regroup": {
+      "post": {
+        "description": "会话密钥 + 会话主体；装配/研判/规划只读，提交在同一次写事务里落新一代。公司/主体由宿主装配时定，命令不接受自报；缺口/预算/触发值域由宿主解析拒绝",
+        "operationId": "post_api_v1_coordination_regroup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegroupCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegroupReport"
+                }
+              }
+            },
+            "description": "运行记录与结论：分支、接线、缺口、重验范围、依据、候选、提交结果与前后代次"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegroupErrorResponse"
+                }
+              }
+            },
+            "description": "提交被库层拒绝（稳定码与说明在响应体）"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegroupErrorResponse"
+                }
+              }
+            },
+            "description": "命令/缺口/预算/触发不合法（稳定码与说明在响应体）"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegroupErrorResponse"
+                }
+              }
+            },
+            "description": "装配或候选事实读不出来（稳定码与说明在响应体）"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "协调改组：装配、研判、规划并按结论提交",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/delivery-acceptance-receipts": {
+      "post": {
+        "description": "会话密钥 + 会话主体；登记客户签收回执。绑定跟踪项/目标/制品修订/摘要/签署人，经 access_record 判成员与目标粒度；不写内部接受、不改覆盖判定。同键异载荷 409；制品与已登记事实不符 409；目标不存在/不可见 404",
+        "operationId": "post_api_v1_delivery_acceptance_receipts",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryAcceptanceReceiptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryAcceptanceReceiptResponse"
+                }
+              }
+            },
+            "description": "回执；replayed=true 表示同一幂等键的重复提交"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "403": {
+            "description": "缺项目成员或目标授权"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "description": "同键异载荷或制品与已登记事实不符"
+          },
+          "422": {
+            "description": "字段缺失或签收时间不合法"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "登记一条客户签收回执",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/delivery-attachments": {
+      "post": {
+        "description": "会话密钥 + 会话主体；登记附件。宿主先把字节写入 CAS，再登记材料、目标引用与 幂等回执；经 access_record 判成员与目标粒度。CAS 未装配/失败 503 且零业务写入，超限 413，同键异载荷 409，目标不存在/不可见 404",
+        "operationId": "post_api_v1_delivery_attachments",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryAttachmentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryAttachmentResponse"
+                }
+              }
+            },
+            "description": "附件元数据；replayed=true 表示同一幂等键的重复提交"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "403": {
+            "description": "缺项目成员或目标授权"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "description": "同键异载荷"
+          },
+          "413": {
+            "description": "附件超过 8 MiB 上限"
+          },
+          "422": {
+            "description": "字段缺失或十六进制载荷不合法"
+          },
+          "503": {
+            "description": "宿主未装配 CAS 或 CAS 写入失败"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "登记一个附件引用",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }
@@ -5348,6 +10377,365 @@
         "x-bod-status": "served"
       }
     },
+    "/api/v1/file-channels": {
+      "post": {
+        "description": "会话密钥 + 会话主体；经 file_upload_channel 判项目成员与 ManageScope。路径只在 register 时接受，宿主现场采集目录身份（volume/file），不靠路径字符串；revoke 只按渠道 id 停用，带 path 直接 422。未装配写端口回 BOD_API_DENIED",
+        "operationId": "post_api_v1_file_channels",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileChannelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileChannelResponse"
+                }
+              }
+            },
+            "description": "登记/撤销结果；replay 表示重复登记同目录，revoked 表示重复撤销"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "403": {
+            "description": "调用者不是项目成员或缺 ManageScope"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "description": "同一目录已被另一渠道占用，或渠道已撤销"
+          },
+          "422": {
+            "description": "项目/渠道为空，或 register 缺路径、revoke 带路径"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "登记或撤销本地文件上传渠道",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/impact-edges": {
+      "post": {
+        "description": "会话密钥 + 会话主体；登记一条显式依赖边。项目成员才可写；方向固定 from 依赖 to；重复登记返回原记录，不改写",
+        "operationId": "post_api_v1_impact_edges",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImpactEdgeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImpactEdgeResponse"
+                }
+              }
+            },
+            "description": "依赖边；replayed=true 表示同一条边已登记"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "登记一条显式依赖边",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/management-appointments": {
+      "post": {
+        "description": "会话密钥 + 会话主体；经 management_api 判当前作用域 ManageScope。               `appointed_by` 只取会话主体；epoch 由宿主按头指针 +1 分配，请求没有该字段。               同一作用域已有在任负责人回 409，不产生第二主",
+        "operationId": "post_api_v1_management_appointments",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AppointManagerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementAppointmentView"
+                }
+              }
+            },
+            "description": "新任委任：epoch、状态、版本与命令集"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "403": {
+            "description": "调用者对该作用域没有 ManageScope"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "description": "作用域已有在任负责人，或并发头指针冲突"
+          },
+          "422": {
+            "description": "命令集/scope/时间为空或不合法"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "任命一个管理负责人（需要作用域 ManageScope）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/management-appointments/{id}/revoke": {
+      "post": {
+        "description": "会话密钥 + 会话主体；撤任需要该作用域 ManageScope。必须带期望版本；               撤任递增 epoch，撤任前签发的管理票证当场失效。已撤销不可恢复",
+        "operationId": "post_api_v1_management_appointments_id_revoke",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeManagerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementAppointmentView"
+                }
+              }
+            },
+            "description": "撤任后的委任：状态 revoked、版本与头指针已推进"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "403": {
+            "description": "调用者对该作用域没有 ManageScope"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "description": "期望版本不符，或委任已撤销"
+          },
+          "422": {
+            "description": "时间不是规范形式"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "撤任一个管理负责人",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/privacy/backups/{id}/retention": {
+      "post": {
+        "description": "公司范围 ManageScope 才能登记；保留期只写一次，改期拒绝。备份本身不改写。",
+        "operationId": "post_api_v1_privacy_backups_id_retention",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupRetentionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupRetentionView"
+                }
+              }
+            },
+            "description": "保留期登记；replayed=true 表示同一值重放"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "登记备份保留期",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
     "/api/v1/privacy/diagnostic-preview": {
       "get": {
         "description": "会话密钥 + 会话主体；只读预览，不写库、不入队列、不上传、不改判定",
@@ -5629,6 +11017,79 @@
         "x-bod-status": "served"
       }
     },
+    "/api/v1/privacy/materials/{id}/exported-copies": {
+      "post": {
+        "description": "只认内部项目成员；登记副本去向与保留窗口。副本离开本系统，登记不声称已删除。",
+        "operationId": "post_api_v1_privacy_materials_id_exported_copies",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExportedCopyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportedCopyView"
+                }
+              }
+            },
+            "description": "副本登记；replayed=true 表示同一副本已登记"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "登记一份已导出副本",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
     "/api/v1/privacy/materials/{id}/recovery": {
       "post": {
         "description": "内部项目成员且为发布操作人；水位不可确认时仍全量重放，但限制对外读取。",
@@ -5698,6 +11159,130 @@
           }
         ],
         "summary": "重放处置台账并按备份水位决定读取闸门",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/privacy/retention-review": {
+      "get": {
+        "description": "会话主体 + 项目成员；只读列出已到保留期的材料与已导出副本。不删除、不写复核回执；备份保留期没有事实源时写未知",
+        "operationId": "get_api_v1_privacy_retention_review",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionReviewView"
+                }
+              }
+            },
+            "description": "到期材料、到期副本与未知项"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "读取到期复核清单",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/projects/{id}/management-appointments": {
+      "get": {
+        "description": "会话密钥 + 会话主体；只读作用域历史与当前头指针。需要该作用域 ManageScope；               无管理权与不存在同答 404。`scope` 缺省为 project:<id>，专项用 issue:<project>/<root>",
+        "operationId": "get_api_v1_projects_id_management_appointments",
+        "parameters": [
+          {
+            "description": "路径参数原样透传，不做百分号解码；不得直接拼路径或 SQL",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "可选：project:<id> 或 issue:<project>/<root>；缺省 project:<路径 id>",
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementScopeView"
+                }
+              }
+            },
+            "description": "当前头指针与按 epoch 升序的委任历史"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "读取一个作用域的负责人委任历史",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }
@@ -6049,6 +11634,441 @@
           }
         ],
         "summary": "停用一个发布操作人（需要公司范围管理权）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/repository-commands": {
+      "post": {
+        "description": "会话密钥 + 会话主体；执行 17 个 repository 操作。宿主采集仓库观察、拥有 CAS、按 operation 校验必填字段；CLI 不打开可写业务库。未知 operation/缺字段 422，业务拒绝 409，CAS 未装配 503",
+        "operationId": "post_api_v1_repository_commands",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepositoryCommandRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryCommandResponse"
+                }
+              }
+            },
+            "description": "原文本或 JSON 输出，装在 `output` 字段里"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryCommandErrorResponse"
+                }
+              }
+            },
+            "description": "业务拒绝（稳定码与说明在响应体）"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryCommandErrorResponse"
+                }
+              }
+            },
+            "description": "未知 operation 或缺少字段（稳定码与说明在响应体）"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryCommandErrorResponse"
+                }
+              }
+            },
+            "description": "CAS 或写端口不可用（稳定码与说明在响应体）"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "执行一次 repository 命令（登记/撤销/队列/检查/绑定/计划）",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/sessions": {
+      "post": {
+        "description": "请求头 Bearer 携带长期主体凭据；换成短期令牌。不接受查询串令牌",
+        "operationId": "post_api_v1_sessions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionResponse"
+                }
+              }
+            },
+            "description": "短期令牌与到期时间；令牌只出现在响应体"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "summary": "用主体凭据换取短期会话令牌",
+        "x-bod-auth": "in-handler",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/subject-credentials": {
+      "get": {
+        "description": "只认宿主会话密钥；返回 id/主体/状态/到期，不含摘要与明文",
+        "operationId": "get_api_v1_subject_credentials",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialListResponse"
+                }
+              }
+            },
+            "description": "凭据视图列表；明文与摘要都不出现"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialErrorResponse"
+                }
+              }
+            },
+            "description": "凭据表读不出来（稳定码与说明在响应体）"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "列出主体凭据",
+        "x-bod-auth": "local-admin",
+        "x-bod-status": "served"
+      },
+      "post": {
+        "description": "只认宿主会话密钥（本机 OS 身份）；主体令牌不能自我签发。明文凭据只在 200 响应里出现一次，列表与审计都不含它",
+        "operationId": "post_api_v1_subject_credentials",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedCredential"
+                }
+              }
+            },
+            "description": "凭据 id、主体与一次性明文；之后任何读路径都不再返回明文"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialErrorResponse"
+                }
+              }
+            },
+            "description": "写库被拒绝（稳定码与说明在响应体）"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialErrorResponse"
+                }
+              }
+            },
+            "description": "主体为空、类型非 user/agent，或到期时间不合法"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "签发一条主体凭据",
+        "x-bod-auth": "local-admin",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/subject-credentials/revoke": {
+      "post": {
+        "description": "只认宿主会话密钥；撤销幂等（已撤销返回当前视图），旧令牌下一次请求即失效",
+        "operationId": "post_api_v1_subject_credentials_revoke",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialView"
+                }
+              }
+            },
+            "description": "撤销后的凭据视图（不含明文）"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialErrorResponse"
+                }
+              }
+            },
+            "description": "写库被拒绝（稳定码与说明在响应体）"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "撤销一条主体凭据",
+        "x-bod-auth": "local-admin",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/tier-decisions": {
+      "post": {
+        "description": "会话密钥 + 会话主体；判一次计算档位并在同一事务里写 work_package_tiers。公司/主体由宿主装配时定，命令不接受自报；判定用当前权威档位，显式 --current 只用于演练/纠正。被拒时回 409/422 与完整说明",
+        "operationId": "post_api_v1_tier_decisions",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TierCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TierDecisionReport"
+                }
+              }
+            },
+            "description": "判定结果：转换、处置、档位、依据、退出边界与写入行；dry-run/待决不写库"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TierErrorResponse"
+                }
+              }
+            },
+            "description": "写档位被库层拒绝（稳定码与说明在响应体）"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TierErrorResponse"
+                }
+              }
+            },
+            "description": "触发事实/档位/授权轴/恢复条件不合法（稳定码与说明在响应体）"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "判定计算档位并按结论写入",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }
@@ -6447,6 +12467,87 @@
           }
         ],
         "summary": "读取一个跟踪项按目标分列的交付详情与更正时间线",
+        "x-bod-auth": "bearer",
+        "x-bod-status": "served"
+      }
+    },
+    "/api/v1/workbench/impact-previews": {
+      "get": {
+        "description": "会话密钥 + 会话主体；只读影响预览。按工作包修订与交付目标关联列出候选影响面；没有依赖边时明确写范围可能不完整，不把未知说成不受影响；非项目成员 404",
+        "operationId": "get_api_v1_workbench_impact_previews",
+        "parameters": [
+          {
+            "description": "项目 ID",
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "发生变更的工作包修订 ID",
+            "in": "query",
+            "name": "work_package_revision",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "可选：比较的旧工作包修订 ID；只比较修订标识",
+            "in": "query",
+            "name": "compare_to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImpactPreviewView"
+                }
+              }
+            },
+            "description": "候选影响面、待复核目标与未知项"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_API_DENIED"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "未通过鉴权；`error` 为本端点固定的拒绝码，客户端按码分支"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BOD_NOT_FOUND"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "路径不存在或方法不匹配；两者对外同答 404"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "读取一次变更影响预览",
         "x-bod-auth": "bearer",
         "x-bod-status": "served"
       }

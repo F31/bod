@@ -1,0 +1,15 @@
+{
+  "description": "领取节点未声明的项目：拒绝并记录。",
+  "message": {
+    "message": "Claim",
+    "request_id": "req-20261210-0010",
+    "node_id": "node-builder-01",
+    "project_ids": [
+      "proj-other"
+    ]
+  },
+  "expect": {
+    "schema_valid": true,
+    "error": "BOD_NODE_SCOPE_MISMATCH"
+  }
+}

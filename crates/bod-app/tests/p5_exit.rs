@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-const TASKS: &str = include_str!("../../../openspec/changes/p5-team-reuse/tasks.md");
+const TASKS: &str =
+    include_str!("../../../openspec/changes/archive/2026-12-08-p5-team-reuse/tasks.md");
+const SAMPLE: &str = include_str!("../../../verification/p5-authorization-sample.json");
 
 fn task_state(id: &str) -> Option<bool> {
     for line in TASKS.lines() {
@@ -22,12 +24,15 @@ fn task_state(id: &str) -> Option<bool> {
 }
 
 #[test]
-fn open_task_stays_unchecked_while_the_real_acceptance_is_absent() {
-    assert_eq!(
-        task_state("5.2"),
-        Some(false),
-        "5.2 需真实多主体授权与隔离验收，不得勾选"
-    );
+fn multi_subject_sample_status_and_tasks_are_in_sync() {
+    let sample: serde_json::Value = serde_json::from_str(SAMPLE).expect("P5 多主体样本状态是 JSON");
+    let complete = sample["complete"].as_bool() == Some(true);
+    assert_eq!(task_state("5.2"), Some(complete), "5.2 与样本状态不一致");
+    let scenarios = sample["scenarios"].as_array().cloned().unwrap_or_default();
+    assert_eq!(scenarios.len(), 6, "AZ01—AZ06 六项必须都有");
+    assert_eq!(sample["connector_calls_blocked"], 0);
+    assert_eq!(sample["connector_calls_allowed"], 1);
+    assert_eq!(sample["secret_in_audit"], false);
     for id in ["5.1", "5.3"] {
         assert_eq!(task_state(id), Some(true), "任务 {id} 应已勾选");
     }

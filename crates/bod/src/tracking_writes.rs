@@ -29,31 +29,32 @@ fn arg(flags: &[String], index: usize, name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{name} 需要一个值\n\n{}", usage()))
 }
 
-/// 三类参数不是「不支持」，而是「不再由本命令决定」。
-///
-/// 只说「不支持」会让人以为换个写法还能用：`--db` 曾经能指定库，`--company` 曾经能
-/// 指定归属。现在两者都由宿主在装配时定下来，命令行再给一个值只会产生「看起来生效了」
-/// 的错觉。所以每条都明确拒绝，并给出替代动作。
-fn refuse_legacy_flag(command: &str, flag: &str) -> String {
+/// 写命令的旧开关拒绝文案。`label` 是完整命令名（如 `tracking import` / `channel register`）：
+/// 只说「不支持」会让人以为换个写法还能用，所以每条都给替代动作。
+pub(super) fn refuse_write_flag(label: &str, flag: &str) -> String {
     match flag {
         "--db" => format!(
-            "tracking {command} 不再直接打开数据库：写库的只有本机宿主。\n\
+            "{label} 不再直接打开数据库：写库的只有本机宿主。\n\
              先运行 `bod serve --db <库>`，再重跑本命令。宿主描述文件默认 \
              $BOD_HOME/host.endpoint.json，也可以用 --descriptor 指定。"
         ),
         "--company" => format!(
-            "tracking {command} 不接受 --company：公司归属由宿主的本机主体解析，\
+            "{label} 不接受 --company：公司归属由宿主的本机主体解析，\
              命令行上不得自报（请求体里也没有这个字段）"
         ),
         _ => format!(
-            "tracking {command} 不接受 --as：主体由宿主所在机器的账户确定，\
+            "{label} 不接受 --as：主体由宿主所在机器的账户确定，\
              命令行上不得自报"
         ),
     }
 }
 
+fn refuse_legacy_flag(command: &str, flag: &str) -> String {
+    refuse_write_flag(&format!("tracking {command}"), flag)
+}
+
 /// 连宿主 → 发一个 JSON 请求。各写命令共用，免得「没有宿主」的措辞漂成十几份。
-fn post_to_host(
+pub(super) fn post_to_host(
     descriptor: Option<PathBuf>,
     path: &str,
     payload: &serde_json::Value,
@@ -796,6 +797,891 @@ pub fn link(flags: &[String]) -> Result<String, String> {
         );
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// bod impact edge
+// ---------------------------------------------------------------------------
+
+/// `bod impact edge`：登记一条显式依赖边（from 依赖 to）。
+pub fn impact_edge(flags: &[String]) -> Result<String, String> {
+    use bod_app::impact_edges::{ImpactEdgeRequest, ImpactEdgeResponse};
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut project = String::new();
+    let mut from = String::new();
+    let mut to = String::new();
+    let mut kind = String::new();
+    let mut scope = String::new();
+    let mut basis = String::new();
+    let mut correlation: Option<String> = None;
+    let mut decided_at: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(flag_arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--project" => {
+                project = flag_arg(flags, index, "--project")?;
+                index += 2;
+            }
+            "--from" => {
+                from = flag_arg(flags, index, "--from")?;
+                index += 2;
+            }
+            "--to" => {
+                to = flag_arg(flags, index, "--to")?;
+                index += 2;
+            }
+            "--kind" => {
+                kind = flag_arg(flags, index, "--kind")?;
+                index += 2;
+            }
+            "--scope" => {
+                scope = flag_arg(flags, index, "--scope")?;
+                index += 2;
+            }
+            "--basis" => {
+                basis = flag_arg(flags, index, "--basis")?;
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--decided-at" => {
+                decided_at = Some(flag_arg(flags, index, "--decided-at")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--db" | "--company" | "--as" => {
+                return Err(refuse_write_flag("impact edge", flags[index].as_str()));
+            }
+            other => return Err(format!("impact edge 不支持参数 {other}")),
+        }
+    }
+    if project.trim().is_empty()
+        || from.trim().is_empty()
+        || to.trim().is_empty()
+        || basis.trim().is_empty()
+    {
+        return Err("impact edge 需要 --project、--from、--to 与 --basis".to_string());
+    }
+    if bod_app::impact_edges::ImpactEdgeKind::parse(kind.trim()).is_none() {
+        return Err(
+            "--kind 只接受 requires、implements、verifies、built_from、deployed_to".to_string(),
+        );
+    }
+    let request = ImpactEdgeRequest {
+        project_id: project,
+        from_revision: from,
+        to_revision: to,
+        kind,
+        scope,
+        basis,
+        correlation_id: correlation,
+        decided_at,
+    };
+    let payload = serde_json::to_value(&request).map_err(|err| format!("序列化失败：{err}"))?;
+    let (client, status, body) = post_to_host(descriptor, "/api/v1/impact-edges", &payload)?;
+    if status != 200 {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let code = parsed["error"].as_str().unwrap_or("IMPACT_EDGE_REJECTED");
+        let reason = parsed["message"].as_str().unwrap_or("");
+        return Err(if reason.is_empty() {
+            code.to_string()
+        } else {
+            format!("{code}：{reason}")
+        });
+    }
+    let response: ImpactEdgeResponse =
+        serde_json::from_str(&body).map_err(|err| format!("宿主回执不是合法 JSON：{err}"))?;
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string(&response).map_err(|err| format!("序列化失败：{err}"))?
+        ));
+    }
+    Ok(format!(
+        "宿主 {}（{}）\n依赖边 {}  {} -> {}  {}\n{}",
+        client.instance_id(),
+        client.address(),
+        response.edge.kind,
+        response.edge.from_revision,
+        response.edge.to_revision,
+        response.edge.basis,
+        if response.replayed {
+            "同一条边已登记：没有新增。"
+        } else {
+            "已登记显式依赖边。"
+        }
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// bod retention review
+// ---------------------------------------------------------------------------
+
+/// `bod retention review`：只读到期复核；可按 cron 反复跑，无副作用。
+pub fn retention_review(flags: &[String]) -> Result<String, String> {
+    let mut descriptor: Option<PathBuf> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(flag_arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--db" | "--company" | "--as" => {
+                return Err(refuse_write_flag("retention review", flags[index].as_str()));
+            }
+            other => return Err(format!("retention review 不支持参数 {other}")),
+        }
+    }
+    let descriptor = descriptor.unwrap_or_else(bod_app::host_handshake::default_descriptor_path);
+    let client = HostClient::attach(&descriptor, HostClient::DEFAULT_TIMEOUT)
+        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
+    let (status, body) = client
+        .get("/api/v1/privacy/retention-review")
+        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
+    if status != 200 {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let code = parsed["error"]
+            .as_str()
+            .unwrap_or("RETENTION_REVIEW_REJECTED");
+        return Err(code.to_string());
+    }
+    let view: bod_app::retention_review::RetentionReviewView =
+        serde_json::from_str(&body).map_err(|err| format!("宿主回执不是合法 JSON：{err}"))?;
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string(&view).map_err(|err| format!("序列化失败：{err}"))?
+        ));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "复核时刻 {}", view.reviewed_at_ms);
+    let _ = writeln!(out, "到期材料（{}）", view.due_materials.len());
+    for item in &view.due_materials {
+        let _ = writeln!(
+            out,
+            "  {}  项目 {}  保留至 {}",
+            item.material_id, item.project_id, item.retain_until_ms
+        );
+    }
+    let _ = writeln!(out, "到期副本（{}）", view.due_copies.len());
+    for item in &view.due_copies {
+        let _ = writeln!(
+            out,
+            "  {}  材料 {}  去向 {}  保留至 {}",
+            item.copy_id, item.material_id, item.destination, item.retain_until_ms
+        );
+    }
+    for unknown in &view.unknowns {
+        let _ = writeln!(out, "未知：{unknown}");
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// bod retention runs
+// ---------------------------------------------------------------------------
+
+/// `bod retention runs`：读取本地 JSONL 运行记录，列出最近运行并提示异常。
+///
+/// 不连宿主、不写库。`--fail-on-anomaly` 让 cron 在“上次有跳过/坏行”时非零退出。
+pub fn retention_runs(flags: &[String]) -> Result<String, String> {
+    let mut record: Option<PathBuf> = None;
+    let mut limit = 10usize;
+    let mut json = false;
+    let mut fail_on_anomaly = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--record" => {
+                record = Some(PathBuf::from(flag_arg(flags, index, "--record")?));
+                index += 2;
+            }
+            "--limit" => {
+                let raw = flag_arg(flags, index, "--limit")?;
+                limit = raw
+                    .parse::<usize>()
+                    .map_err(|_| "--limit 必须是正整数".to_string())?
+                    .max(1);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--fail-on-anomaly" => {
+                fail_on_anomaly = true;
+                index += 1;
+            }
+            "--db" | "--company" | "--as" | "--descriptor" => {
+                return Err(format!(
+                    "retention runs 只读本地记录，不接受 {}",
+                    flags[index]
+                ));
+            }
+            other => return Err(format!("retention runs 不支持参数 {other}")),
+        }
+    }
+    let path = record.ok_or("retention runs 需要 --record <JSONL 路径>")?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|err| format!("读取 {} 失败：{err}", path.display()))?;
+    let mut runs = Vec::new();
+    let mut anomalies = Vec::new();
+    for (line_no, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(value) => {
+                let applied = value["applied"].as_bool().unwrap_or(false);
+                let skipped = value["skipped"].as_u64().unwrap_or(0);
+                let digest = value["plan_digest"].as_str().unwrap_or("");
+                if digest.len() != 64 {
+                    anomalies.push(format!("第 {} 行缺少 64 位 plan_digest", line_no + 1));
+                }
+                if applied && skipped > 0 {
+                    anomalies.push(format!(
+                        "第 {} 行执行时跳过 {skipped} 项，需人工确认",
+                        line_no + 1
+                    ));
+                }
+                runs.push(value);
+            }
+            Err(err) => anomalies.push(format!("第 {} 行不是合法 JSON：{err}", line_no + 1)),
+        }
+    }
+    let start = runs.len().saturating_sub(limit);
+    let recent = &runs[start..];
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string(&serde_json::json!({
+                "runs": recent,
+                "anomalies": anomalies,
+            }))
+            .map_err(|err| format!("序列化失败：{err}"))?
+        ) + if fail_on_anomaly && !anomalies.is_empty() {
+            return Err(format!("运行记录有 {} 条异常", anomalies.len()));
+        } else {
+            ""
+        });
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "最近 {} 次运行（共 {} 行）", recent.len(), runs.len());
+    for run in recent {
+        let _ = writeln!(
+            out,
+            "  {}  摘要 {}  执行 {}  删除 {}  跳过 {}",
+            run["at_ms"].as_i64().unwrap_or(0),
+            run["plan_digest"].as_str().unwrap_or("?"),
+            run["applied"].as_bool().unwrap_or(false),
+            run["deleted"].as_u64().unwrap_or(0),
+            run["skipped"].as_u64().unwrap_or(0)
+        );
+    }
+    if anomalies.is_empty() {
+        let _ = writeln!(out, "异常：无");
+    } else {
+        let _ = writeln!(out, "异常（{}）", anomalies.len());
+        for item in &anomalies {
+            let _ = writeln!(out, "  {item}");
+        }
+    }
+    if fail_on_anomaly && !anomalies.is_empty() {
+        return Err(out + "\n运行记录有异常，按 --fail-on-anomaly 非零退出");
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// bod retention rotate
+// ---------------------------------------------------------------------------
+
+/// `bod retention rotate`：保留最近 N 行，其余写入 `<path>.1`。
+/// 不覆盖已有 `.1`；写新文件用临时文件再改名，避免半截记录。
+pub fn retention_rotate(flags: &[String]) -> Result<String, String> {
+    let mut record: Option<PathBuf> = None;
+    let mut keep = 1000usize;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--record" => {
+                record = Some(PathBuf::from(flag_arg(flags, index, "--record")?));
+                index += 2;
+            }
+            "--keep" => {
+                keep = flag_arg(flags, index, "--keep")?
+                    .parse::<usize>()
+                    .map_err(|_| "--keep 必须是正整数".to_string())?
+                    .max(1);
+                index += 2;
+            }
+            "--db" | "--company" | "--as" | "--descriptor" => {
+                return Err(format!("retention rotate 不接受 {}", flags[index]));
+            }
+            other => return Err(format!("retention rotate 不支持参数 {other}")),
+        }
+    }
+    let path = record.ok_or("retention rotate 需要 --record <JSONL 路径>")?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|err| format!("读取 {} 失败：{err}", path.display()))?;
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.len() <= keep {
+        return Ok(format!(
+            "{} 共 {} 行，未超过 {keep}，未轮转\n",
+            path.display(),
+            lines.len()
+        ));
+    }
+    let split = lines.len() - keep;
+    let archive = path.with_file_name(format!(
+        "{}.1",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("记录路径文件名不是 UTF-8")?
+    ));
+    if archive.exists() {
+        return Err(format!(
+            "轮转目标 {} 已存在；先人工处理旧归档，不覆盖",
+            archive.display()
+        ));
+    }
+    let old = lines[..split].join("\n") + "\n";
+    let fresh = lines[split..].join("\n") + "\n";
+    std::fs::write(&archive, old).map_err(|err| format!("写归档失败：{err}"))?;
+    let tmp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("runs")
+    ));
+    std::fs::write(&tmp, fresh).map_err(|err| format!("写临时文件失败：{err}"))?;
+    std::fs::rename(&tmp, &path).map_err(|err| format!("替换记录失败：{err}"))?;
+    Ok(format!(
+        "保留最近 {keep} 行；{} 行移入 {}\n",
+        split,
+        archive.display()
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// bod retention sweep
+// ---------------------------------------------------------------------------
+
+/// 追加一行本地运行记录；调度器据此查上次结果。写失败不掩盖已发生的删除。
+fn append_sweep_record(
+    path: &std::path::Path,
+    plan_digest: &str,
+    applied: bool,
+    deleted: usize,
+    skipped: usize,
+    lines: &mut Vec<String>,
+) {
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let entry = serde_json::json!({
+        "at_ms": at_ms,
+        "applied": applied,
+        "plan_digest": plan_digest,
+        "deleted": deleted,
+        "skipped": skipped,
+        "lines": lines.clone(),
+    });
+    let write = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(&entry).unwrap_or_default()
+            )
+        });
+    if let Err(err) = write {
+        lines.push(format!("运行记录写入 {} 失败：{err}", path.display()));
+    }
+}
+
+/// `bod retention sweep`：到期材料的**人工确认**删除入口，可交给 cron 调用。
+///
+/// 没有 `--apply` 只打印计划；有 `--apply` 时逐项读处置预览，仍被门禁挡住就跳过。
+/// 这不是后台定时器：调度由操作系统负责，删除仍走既有 `delete-material` 门禁。
+pub fn retention_sweep(flags: &[String]) -> Result<String, String> {
+    use bod_app::material_disposal_api::{MaterialDisposalRequest, MaterialDisposalResponse};
+    use bod_app::retention_review::RetentionReviewView;
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut apply = false;
+    let mut confirm = String::new();
+    let mut record: Option<PathBuf> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(flag_arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--apply" => {
+                apply = true;
+                index += 1;
+            }
+            "--confirm" => {
+                confirm = flag_arg(flags, index, "--confirm")?;
+                index += 2;
+            }
+            "--record" => {
+                record = Some(PathBuf::from(flag_arg(flags, index, "--record")?));
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--db" | "--company" | "--as" => {
+                return Err(refuse_write_flag("retention sweep", flags[index].as_str()));
+            }
+            other => return Err(format!("retention sweep 不支持参数 {other}")),
+        }
+    }
+    let descriptor = descriptor.unwrap_or_else(bod_app::host_handshake::default_descriptor_path);
+    let client = HostClient::attach(&descriptor, HostClient::DEFAULT_TIMEOUT)
+        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
+    let (status, body) = client
+        .get("/api/v1/privacy/retention-review")
+        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
+    if status != 200 {
+        return Err(format!("读取到期复核失败（HTTP {status}）"));
+    }
+    let review: RetentionReviewView =
+        serde_json::from_str(&body).map_err(|err| format!("复核回执不是合法 JSON：{err}"))?;
+    let mut due_materials = review.due_materials.clone();
+    due_materials.sort_by(|a, b| a.material_id.cmp(&b.material_id));
+    let mut plan = String::from("retention-sweep/v1\n");
+    for item in &due_materials {
+        plan.push_str(&format!(
+            "{}|{}|{}\n",
+            item.material_id, item.project_id, item.retain_until_ms
+        ));
+    }
+    let plan_digest = bod_core::artifact::sha256_hex(plan.as_bytes());
+    if apply && confirm.trim().is_empty() {
+        return Err(format!(
+            "retention sweep --apply 需要 --confirm <plan_digest>；先不加 --apply 跑一次取得 {plan_digest}"
+        ));
+    }
+    if !apply && !confirm.trim().is_empty() {
+        return Err("--confirm 只能与 --apply 一起使用".to_string());
+    }
+    if apply && confirm.trim() != plan_digest {
+        return Err(format!(
+            "确认摘要不匹配：当前计划是 {plan_digest}；确认值 {} 对应的计划已变化，拒绝删除",
+            confirm.trim()
+        ));
+    }
+
+    let mut lines = vec![format!(
+        "到期材料 {} 项；到期副本 {} 项；到期备份 {} 项",
+        due_materials.len(),
+        review.due_copies.len(),
+        review.due_backups.len()
+    )];
+    if !apply {
+        for item in &due_materials {
+            lines.push(format!(
+                "计划删除 {}（项目 {}，保留至 {}）",
+                item.material_id, item.project_id, item.retain_until_ms
+            ));
+        }
+        lines.push(format!(
+            "计划摘要 {plan_digest}；未加 --apply，没有删除任何东西"
+        ));
+        if let Some(path) = &record {
+            append_sweep_record(path, &plan_digest, false, 0, 0, &mut lines);
+        }
+        if json {
+            return Ok(format!(
+                "{}\n",
+                serde_json::to_string(&serde_json::json!({
+                    "applied": false,
+                    "plan_digest": plan_digest,
+                    "lines": lines
+                }))
+                .map_err(|err| format!("序列化失败：{err}"))?
+            ));
+        }
+        return Ok(lines.join("\n") + "\n");
+    }
+
+    let mut deleted = 0usize;
+    let mut skipped = 0usize;
+    for item in &due_materials {
+        let preview_path = format!(
+            "/api/v1/privacy/materials/{}/disposal-preview?action=delete-material&target_id=__retention__",
+            item.material_id
+        );
+        let (status, preview_body) = client
+            .get(&preview_path)
+            .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
+        if status != 200 {
+            skipped += 1;
+            lines.push(format!("跳过 {}：处置预览 HTTP {status}", item.material_id));
+            continue;
+        }
+        let preview: serde_json::Value = serde_json::from_str(&preview_body)
+            .map_err(|err| format!("处置预览不是合法 JSON：{err}"))?;
+        let blockers = preview["blockers"].as_array().cloned().unwrap_or_default();
+        if !blockers.is_empty() {
+            skipped += 1;
+            lines.push(format!(
+                "跳过 {}：{}",
+                item.material_id,
+                blockers
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("；")
+            ));
+            continue;
+        }
+        let request = MaterialDisposalRequest {
+            action: "delete-material".to_string(),
+            target_id: "__retention__".to_string(),
+            principal_id: String::new(),
+            disposal_id: format!("auto-{}-{}", item.material_id, item.retain_until_ms),
+            reason: "到期复核：保留期已过且门禁无阻断，按确认计划删除".to_string(),
+        };
+        let payload = serde_json::to_value(&request).map_err(|err| format!("序列化失败：{err}"))?;
+        let path = format!("/api/v1/privacy/materials/{}/disposals", item.material_id);
+        let (status, response_body) = post_to_host(Some(descriptor.clone()), &path, &payload)
+            .map(|(_, status, body)| (status, body))?;
+        if status != 200 {
+            skipped += 1;
+            lines.push(format!("删除 {} 被拒（HTTP {status}）", item.material_id));
+            continue;
+        }
+        let response: MaterialDisposalResponse = serde_json::from_str(&response_body)
+            .map_err(|err| format!("删除回执不是合法 JSON：{err}"))?;
+        if response.applied {
+            deleted += 1;
+            lines.push(format!("已删除 {}", item.material_id));
+        } else {
+            skipped += 1;
+            lines.push(format!("未改变 {}：{}", item.material_id, response.note));
+        }
+    }
+    lines.push(format!(
+        "完成：删除 {deleted}，跳过 {skipped}；到期副本/备份不能按材料删除，未处理"
+    ));
+    if let Some(path) = &record {
+        append_sweep_record(path, &plan_digest, true, deleted, skipped, &mut lines);
+    }
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string(&serde_json::json!({
+                "applied": true,
+                "plan_digest": plan_digest,
+                "deleted": deleted,
+                "skipped": skipped,
+                "lines": lines
+            }))
+            .map_err(|err| format!("序列化失败：{err}"))?
+        ));
+    }
+    Ok(lines.join("\n") + "\n")
+}
+
+// ---------------------------------------------------------------------------
+// bod impact preview
+// ---------------------------------------------------------------------------
+
+/// `bod impact preview`：只读影响预览。不是写命令；它连宿主读现有事实。
+pub fn impact_preview(flags: &[String]) -> Result<String, String> {
+    let mut descriptor: Option<PathBuf> = None;
+    let mut project = String::new();
+    let mut revision = String::new();
+    let mut compare_to = String::new();
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(flag_arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--project" => {
+                project = flag_arg(flags, index, "--project")?;
+                index += 2;
+            }
+            "--revision" => {
+                revision = flag_arg(flags, index, "--revision")?;
+                index += 2;
+            }
+            "--compare-to" => {
+                compare_to = flag_arg(flags, index, "--compare-to")?;
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--db" | "--company" | "--as" => {
+                return Err(refuse_write_flag("impact preview", flags[index].as_str()));
+            }
+            other => return Err(format!("impact preview 不支持参数 {other}")),
+        }
+    }
+    if project.trim().is_empty() || revision.trim().is_empty() {
+        return Err("impact preview 需要 --project 与 --revision".to_string());
+    }
+    let descriptor = descriptor.unwrap_or_else(bod_app::host_handshake::default_descriptor_path);
+    let client = HostClient::attach(&descriptor, HostClient::DEFAULT_TIMEOUT)
+        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
+    let mut path = format!(
+        "/api/v1/workbench/impact-previews?project_id={project}&work_package_revision={revision}"
+    );
+    if !compare_to.trim().is_empty() {
+        path.push_str(&format!("&compare_to={compare_to}"));
+    }
+    let (status, body) = client
+        .get(&path)
+        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?;
+    if status != 200 {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let code = parsed["error"]
+            .as_str()
+            .unwrap_or("IMPACT_PREVIEW_REJECTED");
+        let reason = parsed["message"].as_str().unwrap_or("");
+        return Err(if reason.is_empty() {
+            code.to_string()
+        } else {
+            format!("{code}：{reason}")
+        });
+    }
+    let view: bod_app::impact_preview::ImpactPreviewView =
+        serde_json::from_str(&body).map_err(|err| format!("宿主回执不是合法 JSON：{err}"))?;
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string(&view).map_err(|err| format!("序列化失败：{err}"))?
+        ));
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "宿主 {}（{}）", client.instance_id(), client.address());
+    let _ = writeln!(
+        out,
+        "项目 {}  工作包修订 {}",
+        view.project_id, view.work_package_revision
+    );
+    if view.affected_targets.is_empty() {
+        let _ = writeln!(out, "候选影响目标：没有");
+    } else {
+        let _ = writeln!(out, "候选影响目标（{}）", view.affected_targets.len());
+        for target in &view.affected_targets {
+            let unit = target
+                .target
+                .deployment_unit
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .unwrap_or("整个环境");
+            let _ = writeln!(
+                out,
+                "  {}  {} / {} / {}  [{}] {}",
+                target.tracking_id,
+                target.target.customer_id,
+                target.target.environment,
+                unit,
+                target.status,
+                target.revalidation
+            );
+        }
+    }
+    if let Some(diff) = &view.revision_diff {
+        let _ = writeln!(
+            out,
+            "新旧修订：{}（spec {}，acceptance {}；{}）",
+            diff.compare_to,
+            diff.spec_revision.as_deref().unwrap_or("未知"),
+            diff.acceptance_revision.as_deref().unwrap_or("未知"),
+            diff.note
+        );
+    }
+    let _ = writeln!(out, "成本依据：{}", view.cost_basis);
+    for unknown in &view.unknowns {
+        let _ = writeln!(out, "未知：{unknown}");
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// bod tracking attach
+// ---------------------------------------------------------------------------
+
+/// `bod tracking attach`：把本地文件交给宿主写入 CAS，再登记目标引用。
+///
+/// 客户端不判断成员/目标授权；它只把字节与展示元数据交给宿主。宿主的 CAS 摘要
+/// 才是内容证明，命令行上的 `--digest` 之类自报值不存在。
+pub fn attach(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_api::{DeliveryAttachmentRequest, DeliveryAttachmentResponse};
+
+    let mut descriptor: Option<PathBuf> = None;
+    let mut tracking_id: Option<String> = None;
+    let mut target = None;
+    let mut file: Option<PathBuf> = None;
+    let mut file_name = String::new();
+    let mut content_type = "application/octet-stream".to_string();
+    let mut key: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(PathBuf::from(flag_arg(flags, index, "--descriptor")?));
+                index += 2;
+            }
+            "--id" => {
+                tracking_id = Some(flag_arg(flags, index, "--id")?);
+                index += 2;
+            }
+            "--target" => {
+                target = Some(parse_target(&flag_arg(flags, index, "--target")?)?);
+                index += 2;
+            }
+            "--file" => {
+                file = Some(PathBuf::from(flag_arg(flags, index, "--file")?));
+                index += 2;
+            }
+            "--file-name" => {
+                file_name = flag_arg(flags, index, "--file-name")?;
+                index += 2;
+            }
+            "--content-type" => {
+                content_type = flag_arg(flags, index, "--content-type")?;
+                index += 2;
+            }
+            "--key" => {
+                key = Some(flag_arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--db" | "--company" | "--as" => {
+                return Err(refuse_write_flag("tracking attach", flags[index].as_str()));
+            }
+            other => return Err(format!("tracking attach 不支持参数 {other}")),
+        }
+    }
+    let path = file.ok_or("tracking attach 需要 --file <本地文件>")?;
+    let bytes =
+        std::fs::read(&path).map_err(|err| format!("读取 {} 失败：{err}", path.display()))?;
+    if bytes.len() > bod_app::delivery_attachment::MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "附件上限 {} 字节，{} 是 {} 字节",
+            bod_app::delivery_attachment::MAX_ATTACHMENT_BYTES,
+            path.display(),
+            bytes.len()
+        ));
+    }
+    let name = if file_name.trim().is_empty() {
+        path.file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| "无法从路径取得文件名，请用 --file-name".to_string())?
+            .to_string()
+    } else {
+        file_name
+    };
+    let request = DeliveryAttachmentRequest {
+        tracking_id: tracking_id.ok_or("tracking attach 需要 --id <跟踪项>")?,
+        target: target.ok_or("tracking attach 需要 --target <客户>:<环境>[:<部署单元>]")?,
+        file_name: name,
+        content_type,
+        content_hex: bod_app::delivery_attachment::encode_hex(&bytes),
+        idempotency_key: key.ok_or("tracking attach 需要 --key <幂等键>")?,
+        correlation_id: correlation,
+    };
+    let payload = serde_json::to_value(&request).map_err(|err| format!("序列化失败：{err}"))?;
+    let (client, status, body) =
+        post_to_host(descriptor, "/api/v1/delivery-attachments", &payload)?;
+    if status != 200 {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let code = parsed["error"]
+            .as_str()
+            .unwrap_or("DELIVERY_ATTACHMENT_REJECTED");
+        let reason = parsed["message"].as_str().unwrap_or("");
+        return Err(if reason.is_empty() {
+            code.to_string()
+        } else {
+            format!("{code}：{reason}")
+        });
+    }
+    let response: DeliveryAttachmentResponse =
+        serde_json::from_str(&body).map_err(|err| format!("宿主回执不是合法 JSON：{err}"))?;
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string(&response).map_err(|err| format!("序列化失败：{err}"))?
+        ));
+    }
+    let unit = response
+        .attachment
+        .target
+        .deployment_unit
+        .as_deref()
+        .filter(|unit| !unit.is_empty())
+        .unwrap_or("整个环境");
+    Ok(format!(
+        "宿主 {}（{}）\n跟踪项 {}  目标（{} / {} / {}）\n附件 {}  {}  {} 字节  {}\n{}",
+        client.instance_id(),
+        client.address(),
+        request.tracking_id,
+        response.attachment.target.customer_id,
+        response.attachment.target.environment,
+        unit,
+        response.attachment.attachment_id,
+        response.attachment.file_name,
+        response.attachment.size_bytes,
+        response.attachment.content_digest,
+        if response.replayed {
+            "同一幂等键的重放：附件没有新增。"
+        } else {
+            "已写入 CAS 并登记目标引用；未改写内部接受或覆盖判定。"
+        }
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2732,7 +3618,7 @@ pub fn observe(flags: &[String]) -> Result<String, String> {
         ArtifactRef, DeliveryObservationRequest, DeliveryObservationResponse,
         ObservationKind as ApiObservationKind, SourceRef, TargetRef,
     };
-    use bod_app::delivery_tracking::ObservationKind;
+    use bod_app::delivery_tracking::{ContentKind, ObservationKind};
     use bod_app::host_client::HostClient;
 
     let mut descriptor: Option<std::path::PathBuf> = None;
@@ -2740,6 +3626,7 @@ pub fn observe(flags: &[String]) -> Result<String, String> {
     let mut key: Option<String> = None;
     let mut targets: Vec<TargetRef> = Vec::new();
     let mut kind: Option<ObservationKind> = None;
+    let mut content_kind: Option<ContentKind> = None;
     let mut observed_at_raw: Option<String> = None;
     let mut source_kind: Option<&'static str> = None;
     let mut source_ref = String::new();
@@ -2783,6 +3670,14 @@ pub fn observe(flags: &[String]) -> Result<String, String> {
                 let raw = flag_arg(flags, index, "--kind")?;
                 kind = Some(
                     ObservationKind::parse(&raw)
+                        .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?,
+                );
+                index += 2;
+            }
+            "--content-kind" => {
+                let raw = flag_arg(flags, index, "--content-kind")?;
+                content_kind = Some(
+                    ContentKind::parse(&raw)
                         .map_err(|err| format!("{}（{}）", err.explain(), err.code()))?,
                 );
                 index += 2;
@@ -2928,6 +3823,7 @@ pub fn observe(flags: &[String]) -> Result<String, String> {
             ObservationKind::Rollback => ApiObservationKind::Rollback,
             ObservationKind::ManualEvidence => ApiObservationKind::ManualEvidence,
         },
+        content_kind,
         source_kind: source_kind.map(str::to_string),
         revision: revision.clone(),
         source_ref: (!source_ref.trim().is_empty()).then(|| source_ref.clone()),
@@ -3093,4 +3989,146 @@ fn observation_rejection(
         format!("；{reason}")
     };
     format!("宿主拒绝写入（{code}{suffix}）{hint}")
+}
+
+/// `bod tracking accept`：登记客户签收回执（经宿主，不写内部接受）。
+pub fn accept(flags: &[String]) -> Result<String, String> {
+    use bod_app::delivery_api::{
+        DeliveryAcceptanceReceiptRequest, DeliveryAcceptanceReceiptResponse, TargetRef,
+    };
+
+    let mut descriptor: Option<std::path::PathBuf> = None;
+    let mut tracking_id: Option<String> = None;
+    let mut target: Option<TargetRef> = None;
+    let mut artifact_revision: Option<String> = None;
+    let mut digest: Option<String> = None;
+    let mut accepted_at: Option<String> = None;
+    let mut signer: Option<String> = None;
+    let mut signer_role = String::new();
+    let mut note = String::new();
+    let mut key: Option<String> = None;
+    let mut correlation: Option<String> = None;
+    let mut json = false;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--descriptor" => {
+                descriptor = Some(std::path::PathBuf::from(flag_arg(
+                    flags,
+                    index,
+                    "--descriptor",
+                )?));
+                index += 2;
+            }
+            "--id" => {
+                tracking_id = Some(flag_arg(flags, index, "--id")?);
+                index += 2;
+            }
+            "--target" => {
+                target = Some(parse_target(&flag_arg(flags, index, "--target")?)?);
+                index += 2;
+            }
+            "--artifact-revision" => {
+                artifact_revision = Some(flag_arg(flags, index, "--artifact-revision")?);
+                index += 2;
+            }
+            "--digest" => {
+                digest = Some(flag_arg(flags, index, "--digest")?);
+                index += 2;
+            }
+            "--accepted-at" => {
+                accepted_at = Some(flag_arg(flags, index, "--accepted-at")?);
+                index += 2;
+            }
+            "--signer" => {
+                signer = Some(flag_arg(flags, index, "--signer")?);
+                index += 2;
+            }
+            "--signer-role" => {
+                signer_role = flag_arg(flags, index, "--signer-role")?;
+                index += 2;
+            }
+            "--note" => {
+                note = flag_arg(flags, index, "--note")?;
+                index += 2;
+            }
+            "--key" => {
+                key = Some(flag_arg(flags, index, "--key")?);
+                index += 2;
+            }
+            "--correlation" => {
+                correlation = Some(flag_arg(flags, index, "--correlation")?);
+                index += 2;
+            }
+            "--json" => {
+                json = true;
+                index += 1;
+            }
+            "--db" | "--company" | "--as" => {
+                return Err(refuse_write_flag("tracking accept", flags[index].as_str()));
+            }
+            other => return Err(format!("tracking accept 不支持参数 {other}")),
+        }
+    }
+    let request = DeliveryAcceptanceReceiptRequest {
+        tracking_id: tracking_id.ok_or("tracking accept 需要 --id <跟踪项>")?,
+        target: target.ok_or("tracking accept 需要 --target <客户>:<环境>[:<部署单元>]")?,
+        artifact_revision: artifact_revision
+            .ok_or("tracking accept 需要 --artifact-revision <修订>")?,
+        digest: digest.ok_or("tracking accept 需要 --digest <摘要>")?,
+        accepted_at: accepted_at.ok_or("tracking accept 需要 --accepted-at <RFC3339>")?,
+        signer: signer.ok_or("tracking accept 需要 --signer <签署人>")?,
+        signer_role,
+        note,
+        correlation_id: correlation,
+        idempotency_key: key.ok_or("tracking accept 需要 --key <幂等键>")?,
+    };
+    let payload = serde_json::to_value(&request).map_err(|err| format!("序列化失败：{err}"))?;
+    let (client, status, body) =
+        post_to_host(descriptor, "/api/v1/delivery-acceptance-receipts", &payload)?;
+    if status != 200 {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let code = parsed["error"]
+            .as_str()
+            .unwrap_or("CUSTOMER_ACCEPTANCE_REJECTED");
+        let reason = parsed["message"].as_str().unwrap_or("");
+        return Err(if reason.is_empty() {
+            code.to_string()
+        } else {
+            format!("{code}：{reason}")
+        });
+    }
+    let response: DeliveryAcceptanceReceiptResponse =
+        serde_json::from_str(&body).map_err(|err| format!("宿主回执不是合法 JSON：{err}"))?;
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string(&response).map_err(|err| format!("序列化失败：{err}"))?
+        ));
+    }
+    let unit = response
+        .receipt
+        .target
+        .deployment_unit
+        .as_deref()
+        .filter(|unit| !unit.is_empty())
+        .unwrap_or("整个环境");
+    Ok(format!(
+        "宿主 {}（{}）\n跟踪项 {}  目标（{} / {} / {}）\n回执 {}  签署人 {}  签收于 {}\n{}",
+        client.instance_id(),
+        client.address(),
+        request.tracking_id,
+        response.receipt.target.customer_id,
+        response.receipt.target.environment,
+        unit,
+        response.receipt.receipt_id,
+        response.receipt.signer,
+        response.receipt.accepted_at,
+        if response.replayed {
+            "同一幂等键的重放：回执没有新增。"
+        } else {
+            "已登记客户签收；未改写内部接受或覆盖判定。"
+        }
+    ))
 }

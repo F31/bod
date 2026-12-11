@@ -23,6 +23,8 @@ use crate::coverage_receipt::{
 };
 use crate::delivery_api::{self, DeliveryTrackingView, EvidenceStamp, TargetCoverage, TargetRef};
 use crate::delivery_link::WorkPackageLink;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 // ---------------------------------------------------------------------------
@@ -51,6 +53,7 @@ pub enum DeliveryError {
     UnknownTrackingState(String),
     UnknownObservationKind(String),
     UnknownSourceKind(String),
+    UnknownContentKind(String),
     UnknownSwitchState(String),
     UnknownVerificationState(String),
     /// 观察的目标不属于该跟踪项（复合外键之外的显式校验，给出可读原因）。
@@ -70,6 +73,18 @@ pub enum DeliveryError {
         tracking_id: String,
         target_id: String,
     },
+    /// 客户签收请求字段不合法（缺签署人/修订/摘要/时间）。
+    AcceptanceInvalidInput(String),
+    /// 附件字段/载荷不合法（空文件名、非法摘要、超限等）。
+    AttachmentInvalidInput(String),
+    /// 同一材料已用另一个幂等键登记过；用原键重放，或换目标/文件身份。
+    AttachmentAlreadyRegistered(String),
+    /// 依赖边字段不合法（空项目/修订、from 与 to 相同、控制字符）。
+    ImpactEdgeInvalidInput(String),
+    /// 客户签收绑定的制品修订与摘要不在该目标已登记的事实里。
+    AcceptanceArtifactMismatch {
+        target_id: String,
+    },
     /// 资源版本无法表示为无符号版本号。
     InvalidVersion(i64),
     /// 更正行里的 `affected_json` 不是 ID 数组。
@@ -85,12 +100,18 @@ impl DeliveryError {
             Self::UnknownTrackingState(_) => "DELIVERY_UNKNOWN_STATE",
             Self::UnknownObservationKind(_) => "DELIVERY_UNKNOWN_KIND",
             Self::UnknownSourceKind(_) => "DELIVERY_UNKNOWN_SOURCE_KIND",
+            Self::UnknownContentKind(_) => "DELIVERY_UNKNOWN_CONTENT_KIND",
             Self::UnknownSwitchState(_) => "DELIVERY_UNKNOWN_SWITCH_STATE",
             Self::UnknownVerificationState(_) => "DELIVERY_UNKNOWN_VERIFICATION_STATE",
             Self::TargetNotInTracking { .. } => "DELIVERY_TARGET_NOT_IN_TRACKING",
             Self::EmptyManualEvidenceNote => "DELIVERY_MANUAL_EVIDENCE_WITHOUT_NOTE",
             Self::TrackingNotFound(_) => "DELIVERY_TRACKING_NOT_FOUND",
             Self::TargetNotFound { .. } => "DELIVERY_TARGET_NOT_FOUND",
+            Self::AcceptanceInvalidInput(_) => "CUSTOMER_ACCEPTANCE_INVALID_INPUT",
+            Self::AttachmentInvalidInput(_) => "DELIVERY_ATTACHMENT_INVALID_INPUT",
+            Self::AttachmentAlreadyRegistered(_) => "DELIVERY_ATTACHMENT_ALREADY_REGISTERED",
+            Self::ImpactEdgeInvalidInput(_) => "IMPACT_EDGE_INVALID_INPUT",
+            Self::AcceptanceArtifactMismatch { .. } => "CUSTOMER_ACCEPTANCE_ARTIFACT_MISMATCH",
             Self::InvalidVersion(_) => "DELIVERY_INVALID_VERSION",
             Self::UnreadableCorrection(_) => "DELIVERY_UNREADABLE_CORRECTION",
         }
@@ -106,6 +127,9 @@ impl DeliveryError {
             }
             Self::UnknownSourceKind(value) => {
                 format!("delivery_observations.source_kind 出现表外值：{value}")
+            }
+            Self::UnknownContentKind(value) => {
+                format!("delivery_observation_semantics.content_kind 出现表外值：{value}")
             }
             Self::UnknownSwitchState(value) => {
                 format!("delivery_targets.switch_state 出现表外值：{value}")
@@ -125,6 +149,15 @@ impl DeliveryError {
                 tracking_id,
                 target_id,
             } => format!("跟踪项 {tracking_id} 下没有目标 {target_id}"),
+            Self::AcceptanceInvalidInput(detail) => format!("客户签收字段不合法：{detail}"),
+            Self::AcceptanceArtifactMismatch { target_id } => {
+                format!("客户签收绑定的制品修订/摘要不在目标 {target_id} 已登记的事实里")
+            }
+            Self::AttachmentInvalidInput(detail) => format!("附件登记被拒：{detail}"),
+            Self::AttachmentAlreadyRegistered(material_id) => {
+                format!("附件材料 {material_id} 已用另一个幂等键登记；用原键重放")
+            }
+            Self::ImpactEdgeInvalidInput(detail) => format!("依赖边登记被拒：{detail}"),
             Self::InvalidVersion(value) => format!("资源版本 {value} 不是正数"),
             Self::UnreadableCorrection(detail) => {
                 format!("更正行的 affected 不是 ID 数组：{detail}")
@@ -269,6 +302,37 @@ impl ObservationKind {
     }
 }
 
+/// 证据内容语义：独立于来源渠道，回答「这条证据证明了什么」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContentKind {
+    ExecutionReport,
+    TestResult,
+    CustomerEnvironmentObservation,
+    CustomerSignoff,
+}
+
+impl ContentKind {
+    pub fn parse(text: &str) -> Result<Self, DeliveryError> {
+        match text {
+            "execution-report" => Ok(Self::ExecutionReport),
+            "test-result" => Ok(Self::TestResult),
+            "customer-environment-observation" => Ok(Self::CustomerEnvironmentObservation),
+            "customer-signoff" => Ok(Self::CustomerSignoff),
+            other => Err(DeliveryError::UnknownContentKind(other.to_string())),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ExecutionReport => "execution-report",
+            Self::TestResult => "test-result",
+            Self::CustomerEnvironmentObservation => "customer-environment-observation",
+            Self::CustomerSignoff => "customer-signoff",
+        }
+    }
+}
+
 /// 证据来源类别，直接对应 `EvidenceStamp.source` 的三个取值。
 pub fn parse_source_kind(text: &str) -> Result<&'static str, DeliveryError> {
     match text {
@@ -289,6 +353,8 @@ pub struct ObservationRow {
     pub kind: ObservationKind,
     /// `connector` / `manual` / `internal`，已校验过的稳定取值。
     pub source_kind: &'static str,
+    /// 内容语义；`None` = 未分类（旧观察或调用方没给），绝不从来源渠道推断。
+    pub content_kind: Option<ContentKind>,
     /// 人类可读定位（如 `owner/repo#318`）。**不参与判定**：它没有稳定 ID，
     /// 只是给人看的坐标；身份在 `delivery_source`（五元组）。
     pub source_ref: String,
@@ -501,6 +567,7 @@ pub fn evidence_stamps(observations: &[ObservationRow]) -> Vec<EvidenceStamp> {
         .map(|observation| EvidenceStamp {
             revision: evidence_reference(observation).to_string(),
             source: observation.source_kind.to_string(),
+            content_kind: observation.content_kind,
             observed_at: observation.observed_at.clone(),
             // 读模型产出的是完整事实；是否对某个主体裁剪由调用面决定
             // （`delivery_api` 在按目标放行时改写 `source` / `observed_at`）。
@@ -940,6 +1007,7 @@ mod tests {
             tracking_id: "dt1".to_string(),
             target_id: "t1".to_string(),
             kind,
+            content_kind: None,
             source_kind: if kind == ObservationKind::ManualEvidence {
                 "manual"
             } else {
@@ -1315,6 +1383,7 @@ mod tests {
             evidence: vec![EvidenceStamp {
                 revision: "o1".to_string(),
                 source: "connector".to_string(),
+                content_kind: None,
                 observed_at: "2026-11-21T00:01:40Z".to_string(),
                 restricted: false,
             }],
@@ -1365,6 +1434,25 @@ mod tests {
         assert!(ObservationKind::parse("deploy").is_err());
         assert!(parse_source_kind("webhook").is_err());
         assert!(verification_conclusion("probably-fine").is_err());
+    }
+
+    /// 内容语义与来源渠道并列，且缺省不推断。
+    #[test]
+    fn evidence_content_is_independent_of_channel() {
+        let mut row = observation("o-content", ObservationKind::Deployment, 100, "sha256:abc");
+        row.content_kind = Some(ContentKind::ExecutionReport);
+        let stamps = evidence_stamps(&[row]);
+        assert_eq!(stamps[0].source, "connector");
+        assert_eq!(stamps[0].content_kind, Some(ContentKind::ExecutionReport));
+
+        let unclassified = observation(
+            "o-unclassified",
+            ObservationKind::Deployment,
+            100,
+            "sha256:abc",
+        );
+        assert_eq!(unclassified.content_kind, None);
+        assert!(ContentKind::parse("guessed").is_err());
     }
 
     /// 豁免不等于验过：`waived` 只能是 `Unknown`。

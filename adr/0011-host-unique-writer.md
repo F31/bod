@@ -88,3 +88,10 @@ P8 proposal 的「不建第二业务写入者」改为：**业务库只有控制
 - `crates/bod-app/src/delivery_api.rs`：五条 `POST` 的 `status` 与 handler。
 - `crates/bod/src/main.rs`：交付 CLI 改为宿主客户端。
 - `adr/0009-writer-ownership.md`：状态已改为 `superseded by 0011`。
+
+## 2026-12-10 补充：执行节点不是第二写者
+
+v1.6.5 引入执行节点（bod-node，见 ADR-0015）后，节点只保存本地 spool、工作区与制品候选，
+经控制面回传事件与制品引用；不打开业务库、不创建 Attempt/Accept、不做预算与验收判定。
+业务状态仍只由宿主经单一 UnitOfWork 写入，节点属于客户端/执行端，不是第二写者。
+节点侧任何「直接写业务库才可满足」的需求，先改产品边界，不据此放宽本 ADR。

@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 
-const TASKS: &str = include_str!("../../../openspec/changes/p3-change-collaboration/tasks.md");
+const TASKS: &str =
+    include_str!("../../../openspec/changes/archive/2026-12-07-p3-change-collaboration/tasks.md");
 
 #[test]
 fn tasks_2_1_to_2_6_are_checked_with_a_real_sample_for_2_6() {

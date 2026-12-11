@@ -17,8 +17,9 @@
 use bod_app::config::BodConfig;
 use bod_app::store::SqliteStore;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const COMPANY: &str = "company-default";
 const PROJECT: &str = "project-alpha";
@@ -32,6 +33,59 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 fn db_path() -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("bod-d08-{}-{n}.sqlite", std::process::id()))
+}
+
+struct Host {
+    child: std::process::Child,
+    descriptor: PathBuf,
+    dir: PathBuf,
+}
+
+impl Host {
+    fn start(db: &Path) -> Self {
+        let dir = db.with_extension("host");
+        std::fs::create_dir_all(&dir).expect("建宿主目录");
+        let descriptor = dir.join("host.endpoint.json");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bod"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--descriptor"])
+            .arg(&descriptor)
+            .arg("--db")
+            .arg(db)
+            .env("USERNAME", ACTOR)
+            .env("USER", ACTOR)
+            .env("LOGNAME", ACTOR)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("应能启动 bod serve");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if descriptor.is_file() {
+                return Self {
+                    child,
+                    descriptor,
+                    dir,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("宿主未在 20 s 内写出描述文件");
+    }
+
+    fn descriptor(&self) -> &str {
+        self.descriptor.to_str().expect("描述文件路径是 UTF-8")
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
@@ -129,8 +183,8 @@ fn trail(path: &Path) -> Vec<(String, String, String)> {
     .collect()
 }
 
-fn decide(db: &str, extra: &[&str]) -> (i32, String, String) {
-    let mut args = vec!["tier", "decide", "--db", db, "--issue", ISSUE];
+fn decide(desc: &str, extra: &[&str]) -> (i32, String, String) {
+    let mut args = vec!["tier", "decide", "--descriptor", desc, "--issue", ISSUE];
     args.extend_from_slice(extra);
     run(&args)
 }
@@ -138,8 +192,9 @@ fn decide(db: &str, extra: &[&str]) -> (i32, String, String) {
 #[test]
 fn the_same_target_goes_g0_then_rises_then_revalidates_then_descopes() {
     let path = db_path();
-    let db = path.to_str().expect("路径应是合法 UTF-8");
     seed(&path);
+    let _host = Host::start(&path);
+    let desc = _host.descriptor().to_string();
 
     let budget_rows_before = number(&path, "SELECT COUNT(*) FROM budget_limits");
     let budget_value_before = text(
@@ -149,7 +204,7 @@ fn the_same_target_goes_g0_then_rises_then_revalidates_then_descopes() {
 
     // ① 确定性输入：输入确定 + 证据有效 + 必需检查具备 → 快路径 G0。
     let (code, stdout, stderr) = decide(
-        db,
+        &desc,
         &[
             "--trigger",
             "deterministic-input",
@@ -173,7 +228,7 @@ fn the_same_target_goes_g0_then_rises_then_revalidates_then_descopes() {
 
     // ② 冲突新输入：反证 + 现任适格，要求的档位是 G3 → 按证据升档。
     let (code, stdout, stderr) = decide(
-        db,
+        &desc,
         &[
             "--trigger",
             "counter-evidence",
@@ -208,7 +263,7 @@ fn the_same_target_goes_g0_then_rises_then_revalidates_then_descopes() {
 
     // ③ 补证后重验：证据补齐，但反证仍在 → 仍是局部重验，档位不掉。
     let (code, stdout, stderr) = decide(
-        db,
+        &desc,
         &[
             "--trigger",
             "counter-evidence",
@@ -228,7 +283,7 @@ fn the_same_target_goes_g0_then_rises_then_revalidates_then_descopes() {
 
     // ④ 允许收缩：新证据有效 + 额外检查的价值下降 → 降一档。
     let (code, stdout, stderr) = decide(
-        db,
+        &desc,
         &[
             "--trigger",
             "check-value-declining",

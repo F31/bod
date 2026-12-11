@@ -7,7 +7,8 @@
  * 哪次写入没被受理。所以这里只放两件事：
  *
  * 1. 可公开的连接事实（`connection_status`）——给人看的；
- * 2. 会话密钥（`host_session`）——只进请求头。
+ * 2. 宿主会话密钥（`host_session`）——只进请求头；
+ * 3. 短期主体令牌（`subject_session`）——壳用长期凭据换来的，只进请求头。
  *
  * 业务写（交办、保存草稿、提交、决定）一律走 `api.ts` 的宿主 HTTP 接口，
  * 不在这里开口子。`bridge.test.ts` 里有一条静态扫描用例守着这条（业务文件里出现
@@ -16,7 +17,11 @@
  */
 
 /** 允许被前端调用的命令。改这里之前先想清楚：它会让业务写绕过宿主。 */
-export const BRIDGE_COMMANDS = ["connection_status", "host_session"] as const;
+export const BRIDGE_COMMANDS = [
+  "connection_status",
+  "host_session",
+  "subject_session",
+] as const;
 
 export type BridgeCommand = (typeof BRIDGE_COMMANDS)[number];
 
@@ -35,6 +40,12 @@ export interface RawHostSession {
   session_key: string;
 }
 
+/** `subject_session` 的形状。没有配置长期凭据时返回 `null`。 */
+export interface RawSubjectSession {
+  token: string;
+  expires_at_ms: number;
+}
+
 interface TauriInternals {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
 }
@@ -42,6 +53,7 @@ interface TauriInternals {
 export interface HostBridge {
   status(): Promise<RawConnectionStatus>;
   session(): Promise<RawHostSession>;
+  subjectSession(): Promise<RawSubjectSession | null>;
 }
 
 /**
@@ -82,5 +94,7 @@ export function connectBridge(
   return {
     status: () => call<RawConnectionStatus>(source, "connection_status"),
     session: () => call<RawHostSession>(source, "host_session"),
+    subjectSession: () =>
+      call<RawSubjectSession | null>(source, "subject_session"),
   };
 }

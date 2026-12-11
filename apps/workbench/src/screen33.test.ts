@@ -130,7 +130,7 @@ test("现场未生效时不给「客户已使用」，且把理由写出来", ()
 
   // 现场已观察也只能说部署，不能说验收：本仓没有客户回执来源。
   const a = at(targetCards(detail()), 0);
-  assert.match(a.claimNote, /没有客户验收回执的来源/);
+  assert.match(a.claimNote, /没有客户签收回执/);
 });
 
 test("没有分发时要显式说「没有事实」，而不是省略这一行", () => {
@@ -232,3 +232,54 @@ test("枚举文案表覆盖契约里的每个取值，未收录的码照实显�
 // 关于「字段名漂移」这条不再单独写用例：`screen33.ts` 的字段全部来自
 // `generated/api.ts` 的具名类型，改名后 `vue-tsc` 直接编译失败（6.3 已实跑证明过），
 // 而生成物与契约的一致性由 `[G-1c]` 守。这里再读一遍 JSON 只会多一条依赖文件路径的脆断言。
+
+test("附件按目标显示；没有附件也明确说没有", () => {
+  const withAttachment = detail();
+  const target = withAttachment.targets[0];
+  assert.ok(target);
+  target.attachments = [
+    {
+      attachment_id: "mat-1",
+      target: { customer_id: "customer-a", environment: "prod" },
+      file_name: "run.log",
+      content_type: "text/plain",
+      size_bytes: 11,
+      content_digest: "a".repeat(64),
+      uploaded_at: "2026-12-07T00:00:00Z",
+    },
+  ];
+  const cards = targetCards(withAttachment);
+  const a = cards[0];
+  const b = cards[1];
+  assert.ok(a && b);
+  assert.match(a.attachments, /run.log/);
+  assert.match(a.attachments, /11 字节/);
+  assert.match(b.attachments, /没有附件引用/);
+});
+
+test("客户签收按目标显示；没有回执就说没有", () => {
+  const withReceipt = detail();
+  const target = withReceipt.targets[0];
+  assert.ok(target);
+  target.acceptance_receipts = [
+    {
+      receipt_id: "rcpt-1",
+      target: { customer_id: "customer-a", environment: "prod" },
+      artifact_revision: "rev-1",
+      digest: "sha256:aaa",
+      accepted_at: "2026-11-21T00:40:00Z",
+      signer: "customer-a",
+      signer_role: "owner",
+      note: "确认可用",
+    },
+  ];
+  const cards = targetCards(withReceipt);
+  const a = cards[0];
+  const b = cards[1];
+  assert.ok(a && b);
+  assert.match(a.acceptance, /customer-a/);
+  assert.match(a.acceptance, /rev-1/);
+  assert.match(a.claimNote, /1 条客户签收回执/);
+  assert.match(b.acceptance, /没有客户签收回执/);
+  assert.match(b.acceptance, /不用部署观察/);
+});

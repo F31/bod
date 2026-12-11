@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 
-const TASKS: &str = include_str!("../../../openspec/changes/p4-runtime-delivery/tasks.md");
+const TASKS: &str =
+    include_str!("../../../openspec/changes/archive/2026-12-08-p4-runtime-delivery/tasks.md");
 
 fn task_state(id: &str) -> Option<bool> {
     for line in TASKS.lines() {
@@ -21,18 +22,25 @@ fn task_state(id: &str) -> Option<bool> {
     None
 }
 
+const FLOW: &str = include_str!("../../../verification/p4-real-flow.json");
+
 #[test]
-fn open_tasks_stay_unchecked_while_the_real_flow_is_absent() {
+fn real_flow_status_and_tasks_are_in_sync() {
+    let flow: serde_json::Value = serde_json::from_str(FLOW).expect("真实流程状态是 JSON");
+    let complete = flow["complete"].as_bool() == Some(true);
     assert_eq!(
         task_state("5.2"),
-        Some(false),
-        "5.2 需真实业务流程，不得勾选"
+        Some(complete),
+        "5.2 与真实流程状态不一致"
     );
     assert_eq!(
         task_state("5.3"),
-        Some(false),
-        "5.3 需三类对照基线，不得勾选"
+        Some(complete),
+        "5.3 与真实流程状态不一致"
     );
+    let baselines = flow["baselines"].as_array().cloned().unwrap_or_default();
+    assert_eq!(baselines.len(), 3, "三类基线必须各有一条");
+    assert_eq!(flow["tests_failed"], 0, "真实流程不得有测试失败");
     for id in ["5.1", "5.4"] {
         assert_eq!(task_state(id), Some(true), "任务 {id} 应已勾选");
     }

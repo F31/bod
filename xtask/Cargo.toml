@@ -15,3 +15,8 @@ path = "src/main.rs"
 bod-app = { path = "../crates/bod-app" }
 # 解析 `cargo check --message-format=json`：漏项核对要靠 rustc 自己的重编事实。
 serde_json = "1.0.154"
+# 契约守卫：schema 校验与签名/摘要向量验证（开发工具专用）。
+base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+jsonschema = { version = "0.58", default-features = false }
+sha2 = "0.10"

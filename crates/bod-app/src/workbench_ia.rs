@@ -1261,6 +1261,7 @@ mod tests {
         view.evidence.push(EvidenceStamp {
             revision: "rev-1".to_string(),
             source: "manual".to_string(),
+            content_kind: None,
             observed_at: "2026-12-05T09:00:00Z".to_string(),
             restricted: false,
         });
@@ -1365,6 +1366,7 @@ mod tests {
         view.evidence.push(EvidenceStamp {
             revision: "rev-1".to_string(),
             source: "manual".to_string(),
+            content_kind: None,
             observed_at: "2026-12-05T09:00:00Z".to_string(),
             restricted: true,
         });

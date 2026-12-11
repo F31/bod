@@ -7,6 +7,7 @@
 use std::path::Path;
 
 const GATES: &str = include_str!("../../../verification/gates.yaml");
+const STATUS: &str = include_str!("../../../verification/p4-gates-status.json");
 
 struct Case {
     gate: &'static str,
@@ -117,10 +118,8 @@ fn each_case_carries_real_assertions() {
 }
 
 #[test]
-fn p4_gates_are_not_bound_as_implemented_yet() {
-    // A1 起 P2—P7 的 I/G 引用全部登记到 gates.yaml，未达出口的门禁以 planned
-    // 显式占位，但绝不能提前标成 implemented。G-9 是 P0 的旧绑定，只允许它
-    // 继续指向 artifact_acceptance 的既有用例。
+fn p4_gate_status_matches_the_evidence_file() {
+    let status: serde_json::Value = serde_json::from_str(STATUS).expect("P4 门禁状态是 JSON");
     let entry = |gate: &str| {
         let marker = format!("- id: {gate}");
         let start = GATES.find(&marker)?;
@@ -128,10 +127,16 @@ fn p4_gates_are_not_bound_as_implemented_yet() {
         Some(&rest[..rest.find("\n- id: ").unwrap_or(rest.len())])
     };
     for gate in ["G-24", "G-32", "G-33", "G-35"] {
-        if let Some(block) = entry(gate) {
+        let block = entry(gate).expect("P4 门禁必须登记");
+        let expected = status["gates"][gate].as_str().expect("状态必须是字符串");
+        assert!(
+            block.contains(&format!("status: {expected}")),
+            "{gate} 应为 {expected}：{block}"
+        );
+        if expected == "implemented" {
             assert!(
-                block.contains("status: planned"),
-                "{gate} 在出口前应保持 planned：{block}"
+                block.contains("  tests: "),
+                "{gate} implemented 必须有 tests"
             );
         }
     }

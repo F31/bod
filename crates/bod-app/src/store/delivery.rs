@@ -29,10 +29,12 @@ const OBSERVATION_SELECT: &str =
     "SELECT o.observation_id, o.company_id, o.tracking_id, o.target_id,
             o.kind, o.source_kind, o.source_ref, o.artifact_revision, o.digest, o.revision,
             o.note, o.actor_id, o.authorized, o.observed_at, o.observed_at_ms,
-            o.recorded_at_ms, l.source_revision_id
+            o.recorded_at_ms, l.source_revision_id, sem.content_kind
      FROM delivery_observations o
      LEFT JOIN delivery_observation_sources l
-       ON l.observation_id = o.observation_id AND l.company_id = o.company_id";
+       ON l.observation_id = o.observation_id AND l.company_id = o.company_id
+     LEFT JOIN delivery_observation_semantics sem
+       ON sem.observation_id = o.observation_id AND sem.company_id = o.company_id";
 
 /// 交付跟踪的读侧取值错误。与审计一致：库里出现表外取值就炸，不静默回退。
 fn delivery_row_error(
@@ -100,17 +102,22 @@ fn map_target_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TargetRow> {
 }
 
 fn map_observation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ObservationRow> {
-    use crate::delivery_tracking::{ObservationKind, parse_source_kind};
+    use crate::delivery_tracking::{ContentKind, ObservationKind, parse_source_kind};
     let kind_text: String = row.get(4)?;
     let kind = ObservationKind::parse(&kind_text).map_err(|err| delivery_row_error(4, err))?;
     let source_text: String = row.get(5)?;
     let source_kind = parse_source_kind(&source_text).map_err(|err| delivery_row_error(5, err))?;
+    let content_text: Option<String> = row.get(17)?;
+    let content_kind = content_text
+        .map(|text| ContentKind::parse(&text).map_err(|err| delivery_row_error(17, err)))
+        .transpose()?;
     Ok(ObservationRow {
         observation_id: row.get(0)?,
         company_id: row.get(1)?,
         tracking_id: row.get(2)?,
         target_id: row.get(3)?,
         kind,
+        content_kind,
         source_kind,
         source_ref: row.get(6)?,
         source_revision_id: row.get(16)?,
@@ -568,6 +575,9 @@ pub(crate) fn delivery_detail_rows(
 
     // 签署历史一次取全量，按目标分组交给投影。查询条数固定（+1），不按目标数增长。
     let signoffs = super::signoff::signoffs_for(conn, company_id, tracking_id)?;
+    let acceptance_receipts =
+        super::acceptance::acceptance_receipts_for(conn, company_id, tracking_id)?;
+    let attachments = super::attachment::attachments_for(conn, company_id, tracking_id)?;
     Ok(Some(DetailRows {
         view,
         facts,
@@ -575,6 +585,8 @@ pub(crate) fn delivery_detail_rows(
         intents,
         corrections,
         signoffs,
+        acceptance_receipts,
+        attachments,
     }))
 }
 
@@ -1039,6 +1051,34 @@ fn verify_delegation_for_observation(
             principal_id: snapshot.principal_id,
         }
         .into());
+    }
+    let authority: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT scope_key, authority_epoch FROM observation_delegation_authority
+             WHERE company_id = ?1 AND delegation_id = ?2",
+            params![company_id, delegation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((scope_key, recorded)) = authority {
+        let current: Option<i64> = conn
+            .query_row(
+                "SELECT authority_epoch FROM management_scope_heads
+                 WHERE company_id = ?1 AND scope_key = ?2",
+                params![company_id, scope_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current = current.unwrap_or(0).max(0) as u64;
+        let recorded = recorded.max(0) as u64;
+        if current > recorded {
+            return Err(DelegationError::AuthorityEpochChanged {
+                delegation_id: delegation_id.to_string(),
+                recorded,
+                current,
+            }
+            .into());
+        }
     }
     Ok(())
 }
@@ -1555,6 +1595,19 @@ impl<'a> UnitOfWork<'a> {
                 row.recorded_at_ms,
             ],
         )?;
+        if let Some(content_kind) = row.content_kind {
+            self.conn.execute(
+                "INSERT INTO delivery_observation_semantics (
+                    observation_id, company_id, content_kind, recorded_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    row.observation_id,
+                    row.company_id,
+                    content_kind.as_str(),
+                    row.recorded_at_ms,
+                ],
+            )?;
+        }
         if let Some(revision_id) = &row.source_revision_id {
             self.conn.execute(
                 "INSERT INTO delivery_observation_sources (
@@ -4413,6 +4466,28 @@ impl<'a> UnitOfWork<'a> {
             let snapshot = delegation_snapshot_by_id(self.conn, &command.company_id, &id)?
                 .ok_or_else(|| DelegationError::NotFound(id.clone()))?;
             let state = snapshot.state(now_ms);
+
+            if recorded {
+                let scope_key = format!("project:{project_id}");
+                let authority_epoch = self
+                    .get_scope_head(&command.company_id, &scope_key)?
+                    .map(|head| head.authority_epoch)
+                    .unwrap_or(0);
+                self.conn.execute(
+                    "INSERT INTO observation_delegation_authority (
+                        delegation_id, company_id, project_id, scope_key, authority_epoch,
+                        recorded_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        id,
+                        command.company_id,
+                        project_id,
+                        scope_key,
+                        authority_epoch as i64,
+                        now_ms
+                    ],
+                )?;
+            }
 
             if recorded {
                 let event = AuditEvent::for_write(

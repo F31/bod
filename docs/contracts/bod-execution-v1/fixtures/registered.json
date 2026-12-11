@@ -1,0 +1,17 @@
+{
+  "message": "Registered",
+  "request_id": "req-20261210-0001",
+  "protocol_version": "bod-execution/v1",
+  "contract_revision": 2,
+  "accepted": true,
+  "host_capabilities": [
+    "artifact_upload",
+    "decision_downlink",
+    "key_rotation"
+  ],
+  "heartbeat_interval_secs": 30,
+  "min_supported_node_revision": 1,
+  "server_time": "2026-12-10T08:00:00Z",
+  "max_concurrent_runs": 4,
+  "parallel_project_scope": "same-project"
+}

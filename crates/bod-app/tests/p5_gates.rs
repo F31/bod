@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 const GATES: &str = include_str!("../../../verification/gates.yaml");
+const STATUS: &str = include_str!("../../../verification/p5-gates-status.json");
 
 struct Case {
     gate: &'static str,
@@ -117,9 +118,8 @@ fn each_case_carries_real_assertions() {
 }
 
 #[test]
-fn p5_gates_are_not_bound_before_the_exit_is_met() {
-    // A1 起 P5 门禁以 planned 登记，覆盖规格引用但绝不提前标 implemented。
-    // G-21 是 P0 的旧绑定，只允许它继续指向 control_api 的既有用例。
+fn p5_gate_status_matches_the_evidence_file() {
+    let status: serde_json::Value = serde_json::from_str(STATUS).expect("P5 门禁状态是 JSON");
     let entry = |gate: &str| {
         let marker = format!("- id: {gate}");
         let start = GATES.find(&marker)?;
@@ -127,10 +127,16 @@ fn p5_gates_are_not_bound_before_the_exit_is_met() {
         Some(&rest[..rest.find("\n- id: ").unwrap_or(rest.len())])
     };
     for gate in ["G-13", "G-22", "G-25"] {
-        if let Some(block) = entry(gate) {
+        let block = entry(gate).expect("P5 门禁必须登记");
+        let expected = status["gates"][gate].as_str().expect("状态必须是字符串");
+        assert!(
+            block.contains(&format!("status: {expected}")),
+            "{gate} 应为 {expected}：{block}"
+        );
+        if expected == "implemented" {
             assert!(
-                block.contains("status: planned"),
-                "{gate} 在出口前应保持 planned：{block}"
+                block.contains("  tests: "),
+                "{gate} implemented 必须有 tests"
             );
         }
     }

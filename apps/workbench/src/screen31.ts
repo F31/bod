@@ -18,6 +18,7 @@ import type {
   SourceRef,
   TargetRef,
   WorkbenchAssignmentRequest,
+  ImpactPreviewView,
   WorkbenchAssignmentResponse,
 } from "./generated/api.js";
 import type { Built } from "./result.js";
@@ -384,4 +385,44 @@ export function describeDraft(response: DraftResponse): string {
 export function describeSend(response: DraftSendResponse): string {
   const replay = response.replayed ? " · 同一幂等键重放" : "";
   return `已受理 · 意图 ${response.send_intent_id} · 送达状态 ${response.delivery_status}${replay}`;
+}
+
+
+/** 影响预览的只读路径；项目与修订都做 URL 编码，不让分隔符伪造参数。 */
+export function impactPreviewPath(
+  projectId: string,
+  workPackageRevision: string,
+  compareTo = "",
+): string {
+  const base = `/api/v1/workbench/impact-previews?project_id=${encodeURIComponent(projectId)}&work_package_revision=${encodeURIComponent(workPackageRevision)}`;
+  return compareTo.trim() === ""
+    ? base
+    : `${base}&compare_to=${encodeURIComponent(compareTo.trim())}`;
+}
+
+/** 预览文案：候选目标可为空；未知项必须原样显示，不写成「没有影响」。 */
+export function describeImpactPreview(view: ImpactPreviewView): string[] {
+  const lines: string[] = [];
+  if (view.affected_targets.length === 0) {
+    lines.push("候选影响目标：没有列出任何目标；这不等于没有影响。");
+  } else {
+    lines.push(`候选影响目标（${view.affected_targets.length}）：`);
+    for (const item of view.affected_targets) {
+      const unit = item.target.deployment_unit || "整个环境";
+      lines.push(
+        `${item.tracking_id} · ${item.target.customer_id}/${item.target.environment}/${unit} · ${item.status}`,
+      );
+    }
+  }
+  if (view.revision_diff) {
+    lines.push(
+      `新旧修订：${view.revision_diff.compare_to}（spec ${view.revision_diff.spec_revision ?? "未知"}，acceptance ${view.revision_diff.acceptance_revision ?? "未知"}；${view.revision_diff.note}）`,
+    );
+  }
+  lines.push(`成本依据：${view.cost_basis}`);
+  for (const unknown of view.unknowns) {
+    lines.push(`未知：${unknown}`);
+  }
+  lines.push("新旧内容差异：本切片没有差异事实源，界面不显示差异结论。");
+  return lines;
 }

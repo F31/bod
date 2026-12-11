@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 const LIB: &str = include_str!("../src/lib.rs");
-const TASKS: &str = include_str!("../../../openspec/changes/p4-runtime-delivery/tasks.md");
+const TASKS: &str =
+    include_str!("../../../openspec/changes/archive/2026-12-08-p4-runtime-delivery/tasks.md");
 
 #[test]
 fn modules_are_registered_in_the_app_layer() {

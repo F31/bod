@@ -1,0 +1,9 @@
+{
+  "message": "Claim",
+  "request_id": "req-20261210-0002",
+  "node_id": "node-builder-01",
+  "project_ids": [
+    "proj-demo"
+  ],
+  "adapter_id": "workbuddy-acp"
+}

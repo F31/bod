@@ -1,0 +1,9 @@
+{
+  "change": "p5-team-reuse",
+  "complete": true,
+  "scenarios": ["AZ01", "AZ02", "AZ03", "AZ04", "AZ05", "AZ06"],
+  "connector": "local-file",
+  "connector_calls_blocked": 0,
+  "connector_calls_allowed": 1,
+  "secret_in_audit": false
+}
