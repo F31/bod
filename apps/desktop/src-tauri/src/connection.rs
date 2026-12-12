@@ -189,7 +189,8 @@ impl HostSpawner for StdHostSpawner {
     fn spawn_and_wait(&mut self) -> Result<(HostDescriptor, String), ConnectError> {
         // 明确由本次启动掌管的路径：旧描述一定是过期的，删掉避免读到别人的地址。
         let _ = std::fs::remove_file(&self.descriptor_path);
-        let mut child = std::process::Command::new(&self.bod_bin)
+        let mut command = std::process::Command::new(&self.bod_bin);
+        command
             .arg("serve")
             .arg("--listen")
             .arg("127.0.0.1:0")
@@ -197,11 +198,16 @@ impl HostSpawner for StdHostSpawner {
             .arg(&self.descriptor_path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|err| {
-                ConnectError::SpawnFailed(format!("{}: {err}", self.bod_bin.display()))
-            })?;
+            .stderr(std::process::Stdio::null());
+        // 宿主是 CUI 程序；从无控制台的桌面壳启动时，不加这个标志会弹出一个黑窗口。
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let mut child = command.spawn().map_err(|err| {
+            ConnectError::SpawnFailed(format!("{}: {err}", self.bod_bin.display()))
+        })?;
 
         let started = std::time::Instant::now();
         let probe = StdHostProbe {

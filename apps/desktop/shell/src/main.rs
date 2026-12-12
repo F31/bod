@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! bod 桌面壳的窗口本体（P0 任务 8.1）。
 //!
 //! 职责刻意很窄：**只有窗口与生命周期**。连接、握手、`close_action` 的决策全部在
